@@ -9,11 +9,11 @@
 > [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
 
 The requirements of the two production features this work defines live with
-those features: RVB-AREQ11–13 in
+those features: RVB-REQ11–13 in
 [Reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#requirements),
-and RVB-AREQ16 in [Review plans](../Code-Review-Agents/Review-Plans.md#requirements).
+and RVB-REQ16 in [Review plans](../Code-Review-Agents/Review-Plans.md#requirements).
 
-## RVB-AREQ1: One review run can put several models on the same subject, reproducibly
+## RVB-REQ1: One review run can put several models on the same subject, reproducibly
 
 An operator can configure one production `ah review` run to fill its reviewer
 slots with different contestants, including more than one contestant in the
@@ -36,7 +36,7 @@ sets, slots of one role carry byte-identical recorded prompt digests, subject
 commit and ah-lib digest, and every reviewer session appears under the run in
 `ah session children`.
 
-## RVB-AREQ2: Every finding is adjudicated by the review supervisor, yielding per-model counts
+## RVB-REQ2: Every finding is adjudicated by the review supervisor, yielding per-model counts
 
 The judge is the review supervisor: the review manager that merges the
 reviewers' work. Reviewers find and fix issues, and confirm each issue first
@@ -57,7 +57,7 @@ measured review, the four counts per contestant sum to the number of its
 findings, every decision cites the finding it rules on and states a reason,
 and every undecided finding names why.
 
-## RVB-AREQ3: The supervisor's decisions are checked for bias automatically
+## RVB-REQ3: The supervisor's decisions are checked for bias automatically
 
 The supervisor's decisions are checked, never replaced, and the checks spend no
 tokens. In measured runs the supervisor does not see which contestant produced
@@ -82,7 +82,7 @@ effect with its basis (randomized or observational), with sample sizes. No
 check launches an agent session. A snapshot is published with no operator
 label in its window.
 
-## RVB-AREQ4: Each model receives a score with stated uncertainty
+## RVB-REQ4: Each model receives a score with stated uncertainty
 
 AH derives a per-contestant score from its valid and invalid counts, using one
 documented scoring function. It publishes the score with an uncertainty
@@ -94,7 +94,7 @@ contestants are reported as ordered only when the interval of their difference
 excludes zero. A contestant below the evidence threshold is published as
 `insufficient`.
 
-## RVB-AREQ5: Scores are published in a stable, documented contract for account selection
+## RVB-REQ5: Scores are published in a stable, documented contract for account selection
 
 AH publishes score snapshots in a versioned, documented form. The account
 selection initiative can read from it, per model, how valuable that model's
@@ -107,7 +107,7 @@ snapshot from an older minor version still validates against the newer schema,
 and every entry's keys resolve to an agent and limit provider of registry
 accounts, and to window kinds and scopes of the account limits store.
 
-## RVB-AREQ6: Production reviews are the primary evidence, and answer "does adversarial review help?" over time
+## RVB-REQ6: Production reviews are the primary evidence, and answer "does adversarial review help?" over time
 
 The reviews that already happen while the operator develops their products are
 the only source of findings and scores. Measurement spends no tokens on
@@ -126,7 +126,7 @@ cross-family minus same-family difference in valid findings per review, with a
 confidence interval and the review count behind it. The write-up's limitations
 section names the absence of a formal benchmark.
 
-## RVB-AREQ7: Every score is traceable to the findings and decisions behind it
+## RVB-REQ7: Every score is traceable to the findings and decisions behind it
 
 From any published score, an operator can reach the reviews, findings,
 supervisor decisions and checks that produced it. Rationale: a score that
@@ -135,7 +135,7 @@ snapshot entry, `ah review bench explain` lists the reviews and decisions that
 it counts, and recomputing the score from those records reproduces the
 published value.
 
-## RVB-AREQ8: The cost of each contestant's reviews is recorded
+## RVB-REQ8: The cost of each contestant's reviews is recorded
 
 For each contestant, AH records what its reviews consumed: wall time, and
 tokens or provider quota units where the launcher or the limits store reports
@@ -146,7 +146,7 @@ findings. Observed: each contestant run in the record carries its duration and
 its consumption, or an explicit `unknown` for a measure the provider does not
 report.
 
-## RVB-AREQ9: Measurement never changes the code under review, and never leaks
+## RVB-REQ9: Measurement never changes the code under review, and never leaks
 
 Measuring a review adds no change to the subject repository. Mechanical checks
 work in checkouts of their own. A production review lands what its own merge
@@ -161,7 +161,7 @@ after the checks, the subject repository's branches are as the reviewed run
 left them. An excluded contestant or supervisor is recorded as `ineligible`.
 Contract snapshots contain no source text, paths or finding prose.
 
-## RVB-AREQ10: Non-goals
+## RVB-REQ10: Non-goals
 
 This initiative does not implement or change the account-selection policy, its
 weights or the reset planner. It does not forecast demand: forecasting is a
@@ -175,10 +175,10 @@ too uncertain to be worth its cost. Observed: the selection
 tests and reviewer prompt files are unchanged by this initiative's milestones,
 except where a milestone states otherwise and the developer approved it.
 
-## RVB-AREQ14: Two leaderboards rank models by the quality of their reviews: the operator's own, and a global one
+## RVB-REQ14: Two leaderboards rank models by the quality of their reviews: the operator's own, and a global one
 
 AH publishes leaderboards that rank models by review quality, using the scores
-of RVB-AREQ4. There are two kinds, and their data is never pooled:
+of RVB-REQ4. There are two kinds, and their data is never pooled:
 
 - an **operator leaderboard**, computed only from the operator's own work. It
   shows which models review best on the operator's projects, and serves as the
@@ -186,12 +186,12 @@ of RVB-AREQ4. There are two kinds, and their data is never pooled:
   Its per-project view and every other breakdown are visible to the operator
   only;
 - a **global leaderboard**, computed from contributions of TEE instances
-  (RVB-AREQ15).
+  (RVB-REQ15).
 
 Every ranking states the evidence behind it: the data source, the supervisor
 configurations and their measured error, the review and finding counts, the
 intervals, and the board's provenance. Models are ordered only as the scoring
-rules allow (RVB-AREQ4). Rationale: the operator wants to know which agents
+rules allow (RVB-REQ4). Rationale: the operator wants to know which agents
 perform best on their own projects, which a global average cannot say. Their
 own work reflects proper, expert use, while TEE data carries noise the operator
 cannot control. Pooling the two would lose both answers. Breakdowns by project
@@ -201,7 +201,7 @@ of them counts a judgment from the other's source. The public operator board
 shows the aggregate ranking only. An operator signed in sees the per-project
 and per-role views, and an anonymous request for them is refused.
 
-## RVB-AREQ15: The global leaderboard counts only contributions from attested, untampered software
+## RVB-REQ15: The global leaderboard counts only contributions from attested, untampered software
 
 A contribution counts toward the global leaderboard only when it was produced
 by a TEE instance whose attestation shows that it ran the published, unmodified
@@ -220,7 +220,7 @@ contribution carries no source text, paths or finding prose. Each model entry
 states its number of contributors and the largest contributor's share, which
 is capped.
 
-## RVB-AREQ17: Every published board links to a dedicated write-up of its methodology
+## RVB-REQ17: Every published board links to a dedicated write-up of its methodology
 
 Every published leaderboard page links to a dedicated, versioned write-up of
 the methodology that produced it: data sources, review plans, adjudication,
@@ -232,7 +232,7 @@ to the write-up, and shows the methodology version of the snapshot displayed.
 The write-up version a snapshot names can be retrieved as it was when the
 snapshot was published.
 
-## RVB-AREQ18: Production reviews record judgments from the fleet's move to Agent Harbor
+## RVB-REQ18: Production reviews record judgments from the fleet's move to Agent Harbor
 
 Production reviews start producing finding records and judgments soon after
 the operator's fleet moves to Agent Harbor, which happens when launching
@@ -244,7 +244,7 @@ within the transition window the milestones define, every production
 `ah review` run writes finding records, and every run with a supervisor writes
 its decision record.
 
-## RVB-AREQ19: Measurement runs autonomously end to end
+## RVB-REQ19: Measurement runs autonomously end to end
 
 From a review's completion to a published snapshot, no step waits for a person:
 decision records, supervisor checks, scoring and publication are
@@ -256,7 +256,7 @@ and a step that waits on people stalls without notice. Observed: on a host with
 no operator interaction, reviews flow to published snapshots on schedule, and
 every withheld snapshot carries a machine-readable reason.
 
-## RVB-AREQ20: Competing work in the same match is compared, rating models on quality
+## RVB-REQ20: Competing work in the same match is compared, rating models on quality
 
 When several contestants' fixes address the same defect, or several
 contestants reviewed the same subject in the same role, the review supervisor

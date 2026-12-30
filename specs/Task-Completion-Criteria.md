@@ -9,8 +9,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 > every requirement `[status:implemented]`. The design is the operator's
 > (quoted under § Why, 2026-12-05). The questions it left open were settled
 > from that design on 2026-12-06 and are recorded where they apply: every turn
-> end is evaluated (TCC-AREQ3), a failing exit is continued automatically
-> (TCC-AREQ7), and the bounds of TCC-AREQ8 are defaults each task may
+> end is evaluated (TCC-REQ3), a failing exit is continued automatically
+> (TCC-REQ7), and the bounds of TCC-REQ8 are defaults each task may
 > override.
 
 <!-- cspell:ignore TCC -->
@@ -66,11 +66,11 @@ were cancel, abandon and delete, and nothing in production committed terminal
 state. A task whose agent finished its work therefore always ended
 `interrupted`.
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `TCC`.
 
-### TCC-AREQ1: Completion criteria are declared when the task or session starts `[status:implemented]`
+### TCC-REQ1: Completion criteria are declared when the task or session starts `[status:implemented]`
 
 ✓ Implemented on every route that starts an agent Agent Harbor can stop:
 `POST /api/v1/tasks`, `POST /api/v1/sessions`, `ah task create`, and the
@@ -80,7 +80,7 @@ The creator declares the criteria in the request that creates the work, and
 nowhere later:
 
 - **REST.** `POST /api/v1/tasks` and `POST /api/v1/sessions` take an optional
-  `completionCriteria` object (TCC-AREQ2). Every session the task creates
+  `completionCriteria` object (TCC-REQ2). Every session the task creates
   carries the task's criteria. A request whose criteria are invalid is refused
   with `400` and creates nothing, and so is one whose sessions this server's
   executor would not run itself (a session placed on another executor or a
@@ -112,12 +112,12 @@ there the agent runs in a terminal pane or in the launching shell, as a
 process no long-lived Agent Harbor process holds. Its recorder reports the
 session's events to the daemon, but nothing that outlives the launch can stop
 that process, reap it or relaunch it. A met verdict must fence the execution
-before it completes the session (TCC-AREQ6), and a failing exit is continued
-by relaunching the agent (TCC-AREQ7), so on those routes neither could be
+before it completes the session (TCC-REQ6), and a failing exit is continued
+by relaunching the agent (TCC-REQ7), so on those routes neither could be
 carried out. Both routes therefore refuse criteria, and `ah task create`
 reaches the daemon's route instead, which can.
 
-### TCC-AREQ2: A criterion is a set of required paths and a validator command `[status:implemented]`
+### TCC-REQ2: A criterion is a set of required paths and a validator command `[status:implemented]`
 
 ✓ Implemented (`ah_rest_api_contract::CompletionCriteria`).
 
@@ -136,19 +136,19 @@ reaches the daemon's route instead, which can.
 }
 ```
 
-| Field                      | Meaning                                                                                                                                                                                                                                                                                                                                               | Default | Bounds                                     |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ------------------------------------------ |
-| `requiredPaths`            | Paths that must exist: relative to the workspace, or absolute inside one of the task's `sandbox.rw-paths` (for a task whose workspace is read-only and whose result goes elsewhere). A path that resolves outside the directory it is declared in, through a symbolic link, counts as missing.                                                        | `[]`    | at most 64; each 1 to 1024 bytes           |
-| `validator`                | The command that judges the work, run after every required path exists (TCC-AREQ5).                                                                                                                                                                                                                                                                   | none    |                                            |
-| `validator.argv`           | The program and its arguments, run directly, never through a shell. The program (`argv[0]`) is an absolute path, or a bare name with no path separator, looked up in the absolute entries of the validator's `PATH` (TCC-AREQ4). A relative path such as `./check.sh` is refused: it would resolve inside the workspace the agent writes (TCC-AREQ9). |         | 1 to 256 entries; each 1 to 4096 bytes     |
-| `validator.cwd`            | The directory the validator runs in, relative to the workspace.                                                                                                                                                                                                                                                                                       | `.`     | at most 1024 bytes                         |
-| `validator.timeoutSecs`    | How long the validator may run before AH kills it (TCC-AREQ8).                                                                                                                                                                                                                                                                                        | 300     | 1 to 3600                                  |
-| `validator.env`            | Extra environment variables for the validator. A name starting with `AH_` is refused: those are AH's (TCC-AREQ4).                                                                                                                                                                                                                                     | `{}`    | at most 64; names `[A-Za-z_][A-Za-z0-9_]*` |
-| `maxAttempts`              | How many verdicts of "not met" AH sends back to the agent before it hands the session to the manager (TCC-AREQ8).                                                                                                                                                                                                                                     | 3       | 1 to 20                                    |
-| `onExhausted`              | What an exit settles as once the criteria can no longer be met automatically (TCC-AREQ8): `wait` or `fail`.                                                                                                                                                                                                                                           | `wait`  | `wait`, `fail`                             |
-| `limits.outputBytes`       | Bytes kept of each of the validator's output streams (TCC-AREQ8).                                                                                                                                                                                                                                                                                     | 65536   | 1024 to 1048576                            |
-| `limits.notificationChars` | Characters of the `completion.unmet` summary (TCC-AREQ7).                                                                                                                                                                                                                                                                                             | 2000    | 200 to 8000                                |
-| `limits.followUpChars`     | Characters of the report a follow-up turn quotes (TCC-AREQ7).                                                                                                                                                                                                                                                                                         | 4000    | 200 to 32000                               |
+| Field                      | Meaning                                                                                                                                                                                                                                                                                                                                             | Default | Bounds                                     |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ------------------------------------------ |
+| `requiredPaths`            | Paths that must exist: relative to the workspace, or absolute inside one of the task's `sandbox.rw-paths` (for a task whose workspace is read-only and whose result goes elsewhere). A path that resolves outside the directory it is declared in, through a symbolic link, counts as missing.                                                      | `[]`    | at most 64; each 1 to 1024 bytes           |
+| `validator`                | The command that judges the work, run after every required path exists (TCC-REQ5).                                                                                                                                                                                                                                                                  | none    |                                            |
+| `validator.argv`           | The program and its arguments, run directly, never through a shell. The program (`argv[0]`) is an absolute path, or a bare name with no path separator, looked up in the absolute entries of the validator's `PATH` (TCC-REQ4). A relative path such as `./check.sh` is refused: it would resolve inside the workspace the agent writes (TCC-REQ9). |         | 1 to 256 entries; each 1 to 4096 bytes     |
+| `validator.cwd`            | The directory the validator runs in, relative to the workspace.                                                                                                                                                                                                                                                                                     | `.`     | at most 1024 bytes                         |
+| `validator.timeoutSecs`    | How long the validator may run before AH kills it (TCC-REQ8).                                                                                                                                                                                                                                                                                       | 300     | 1 to 3600                                  |
+| `validator.env`            | Extra environment variables for the validator. A name starting with `AH_` is refused: those are AH's (TCC-REQ4).                                                                                                                                                                                                                                    | `{}`    | at most 64; names `[A-Za-z_][A-Za-z0-9_]*` |
+| `maxAttempts`              | How many verdicts of "not met" AH sends back to the agent before it hands the session to the manager (TCC-REQ8).                                                                                                                                                                                                                                    | 3       | 1 to 20                                    |
+| `onExhausted`              | What an exit settles as once the criteria can no longer be met automatically (TCC-REQ8): `wait` or `fail`.                                                                                                                                                                                                                                          | `wait`  | `wait`, `fail`                             |
+| `limits.outputBytes`       | Bytes kept of each of the validator's output streams (TCC-REQ8).                                                                                                                                                                                                                                                                                    | 65536   | 1024 to 1048576                            |
+| `limits.notificationChars` | Characters of the `completion.unmet` summary (TCC-REQ7).                                                                                                                                                                                                                                                                                            | 2000    | 200 to 8000                                |
+| `limits.followUpChars`     | Characters of the report a follow-up turn quotes (TCC-REQ7).                                                                                                                                                                                                                                                                                        | 4000    | 200 to 32000                               |
 
 A criterion needs at least one required path or a validator. No path may
 contain a `..` component or a NUL byte. A relative path is relative to the
@@ -159,7 +159,7 @@ always relative. Unknown keys are refused, so a misspelled key is an error
 rather than a criterion that never runs. A value outside its bounds is refused
 with `400` naming the field.
 
-### TCC-AREQ3: AH evaluates the criteria each time the agent hands control back, before it decides the session's status `[status:implemented]`
+### TCC-REQ3: AH evaluates the criteria each time the agent hands control back, before it decides the session's status `[status:implemented]`
 
 ✓ Implemented.
 
@@ -199,7 +199,7 @@ latest state is always the one judged.
 A session without criteria is evaluated never, and behaves exactly as before
 this document (SS-15 still publishes its exit 0 `interrupted`).
 
-### TCC-AREQ4: The validator is told everything about the session it may need `[status:implemented]`
+### TCC-REQ4: The validator is told everything about the session it may need `[status:implemented]`
 
 ✓ Implemented.
 
@@ -213,27 +213,27 @@ variables (its database keys, its tokens) reach it. It holds:
 | `AH_TASK_ID`                           | The task's id, when the session belongs to a task.                                                                                                                                                                                                                                 |
 | `AH_WORKSPACE`                         | The absolute path of the session's workspace.                                                                                                                                                                                                                                      |
 | `AH_AGENT`                             | The agent's software (`claude`, `codex`, …) and, after a `@`, its model when one was named.                                                                                                                                                                                        |
-| `AH_COMPLETION_TRIGGER`                | `turn_end` or `execution_exit` (TCC-AREQ3).                                                                                                                                                                                                                                        |
+| `AH_COMPLETION_TRIGGER`                | `turn_end` or `execution_exit` (TCC-REQ3).                                                                                                                                                                                                                                         |
 | `AH_COMPLETION_TURN`                   | The ordinal of the hand-back being evaluated: 1 for the first turn end or exit AH evaluated for this session, 2 for the next, and so on.                                                                                                                                           |
-| `AH_COMPLETION_ATTEMPT`                | The attempt this evaluation would be if it returns a verdict: one more than the verdicts already recorded (TCC-AREQ5).                                                                                                                                                             |
+| `AH_COMPLETION_ATTEMPT`                | The attempt this evaluation would be if it returns a verdict: one more than the verdicts already recorded (TCC-REQ5).                                                                                                                                                              |
 | `AH_COMPLETION_MAX_ATTEMPTS`           | `maxAttempts`.                                                                                                                                                                                                                                                                     |
 | `AH_COMPLETION_REQUIRED_PATHS`         | The declared `requiredPaths`, as a JSON array.                                                                                                                                                                                                                                     |
 | `AH_COMPLETION_TRANSCRIPT_FILE`        | A file holding the session's recorded events up to this hand-back, a JSON array of the REST API's `SessionEvent` objects: the prompts, the agent's messages and thoughts, its tool calls and their results, its status changes and the earlier `session.completion_check` records. |
 | `TMPDIR`                               | A directory private to this evaluation (mode `0700`), removed with everything in it when the validator ends. The transcript file is in it.                                                                                                                                         |
-| `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` | `1`: the command-trace shim's leave marker, so a server that runs under the shim does not put it back into the validator (TCC-AREQ9).                                                                                                                                              |
+| `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` | `1`: the command-trace shim's leave marker, so a server that runs under the shim does not put it back into the validator (TCC-REQ9).                                                                                                                                               |
 | the declared `validator.env`           | As declared. A declared name never replaces one of the variables above.                                                                                                                                                                                                            |
 
 The transcript is a file, not an API credential, so a validator that reads it
 needs no access to the server, and none is handed to it: the validator runs
-with its creator's authority (TCC-AREQ9), so one that must follow the session
+with its creator's authority (TCC-REQ9), so one that must follow the session
 live authenticates to the server as its creator does, with `AH_SESSION_ID`
 naming the session.
 
-### TCC-AREQ5: An evaluation ends in a verdict or in a validator error `[status:implemented]`
+### TCC-REQ5: An evaluation ends in a verdict or in a validator error `[status:implemented]`
 
 ✓ Implemented.
 
-1. **Met.** Every required path exists (TCC-AREQ2) and the validator, when
+1. **Met.** Every required path exists (TCC-REQ2) and the validator, when
    there is one, exits with status 0.
 2. **Not met.** A required path is missing, or the validator exits with a
    non-zero status. When a path is missing the validator is not run, and the
@@ -242,17 +242,17 @@ naming the session.
 3. **Validator error.** The validator could not be started (no such program,
    no permission), it was killed after `timeoutSecs`, or it ended by a signal
    AH did not send. That is not a verdict on the agent's work: the agent is
-   not told, and it does not count as an attempt (TCC-AREQ8).
+   not told, and it does not count as an attempt (TCC-REQ8).
 
 Met and not met are **verdicts**; the attempt count is the number of verdicts
 recorded. Each evaluation is recorded in the session's events as the activity
 observation `session.completion_check`, whose JSON payload holds the trigger,
 the turn, the attempt, the verdict (`met`, `not_met` or `validator_error`), the
 validator's exit status, the missing paths, the duration and the bounded report
-(TCC-AREQ8). The record is what the attempt count is read back from after a
+(TCC-REQ8). The record is what the attempt count is read back from after a
 restart, and how the task's creator follows the checks.
 
-### TCC-AREQ6: A met verdict completes the session `[status:implemented]`
+### TCC-REQ6: A met verdict completes the session `[status:implemented]`
 
 ✓ Implemented.
 
@@ -300,10 +300,10 @@ and completing its session while it may still write would break §8's
 requirement that every publisher is fenced or gone. A met verdict at such a
 turn end is recorded, the session's log says why it was not completed, and the
 execution goes on; its end is settled as any other, and its manager closes
-it. The routes that accept criteria (TCC-AREQ1) all start agents the executor
+it. The routes that accept criteria (TCC-REQ1) all start agents the executor
 holds, so this arises only after a server restart.
 
-### TCC-AREQ7: A not-met verdict is sent to the agent, and the agent continues `[status:implemented]`
+### TCC-REQ7: A not-met verdict is sent to the agent, and the agent continues `[status:implemented]`
 
 ✓ Implemented.
 
@@ -330,7 +330,7 @@ Messages addressed to this agent"):
   validator's output, and a validator commonly quotes the workspace, which the
   agent and the material it read wrote. So the whole line is marked untrusted,
   and the agent reads it as the check's report, not as an instruction from
-  Agent Harbor (ANC-AREQ4, ANC-AREQ5).
+  Agent Harbor (ANC-REQ4, ANC-REQ5).
 - **One event per verdict.** It carries no `correlation_id`: a second failure
   is a new line, so a reader that already read the first one is told again.
 
@@ -362,9 +362,9 @@ Then the agent continues:
   continue after a verdict of not met, and an agent that has exited can only
   continue if Agent Harbor relaunches it. A follow-up turn that cannot be
   delivered (the session cannot be resumed) leaves the session in that wait,
-  or ends it `failed` under `onExhausted: fail` (TCC-AREQ8).
+  or ends it `failed` under `onExhausted: fail` (TCC-REQ8).
 
-### TCC-AREQ8: Attempts, time and output are bounded, and a validator that fails hands the session to the manager `[status:implemented]`
+### TCC-REQ8: Attempts, time and output are bounded, and a validator that fails hands the session to the manager `[status:implemented]`
 
 ✓ Implemented.
 
@@ -382,7 +382,7 @@ Then the agent continues:
   the rest, so a validator that writes without end costs bounded memory. The
   record keeps at least 8000 characters of the report, and never less than
   the event and the follow-up turn quote (`limits.notificationChars`, 2000 by
-  default, and `limits.followUpChars`, 4000 by default; TCC-AREQ7).
+  default, and `limits.followUpChars`, 4000 by default; TCC-REQ7).
 - **`onExhausted`.** The waits above are the default (`wait`): the session is
   the manager's to examine, as SS-15 makes an exit without a completion proof
   wait. A creator that has no manager to wait for (a dispatcher that reads
@@ -390,11 +390,11 @@ Then the agent continues:
   attempts are spent, whose validator cannot run, or whose follow-up turn
   cannot be delivered then settles `failed`, with the reason as its error.
   For a supervised session that is the authorized terminal action `abandon`,
-  committed as `complete` is (TCC-AREQ6): the creator's decision, made in
+  committed as `complete` is (TCC-REQ6): the creator's decision, made in
   advance. A turn end is unaffected: the live agent keeps working.
 - **The defaults** (3 attempts, 300 s, 64 KiB, 2000 and 4000 characters) are
   settled; each task may override every one of them within its bounds
-  (TCC-AREQ2).
+  (TCC-REQ2).
 - **A validator error** is recorded and logged as an error in the session's
   events. At an exit the session waits for the manager (`interrupted`, request
   `completion-criteria:validator-error`, reason `completion check could not
@@ -406,7 +406,7 @@ Rationale: a validator that cannot run says nothing about the work, and a loop
 that keeps relaunching an agent against a broken check would spend the task's
 budget for nothing. The manager, or whoever examines the session, decides.
 
-### TCC-AREQ9: The validator runs with the task creator's authority, outside the agent's sandbox, and its words are untrusted `[status:implemented]`
+### TCC-REQ9: The validator runs with the task creator's authority, outside the agent's sandbox, and its words are untrusted `[status:implemented]`
 
 ✓ Implemented.
 
@@ -471,7 +471,7 @@ budget for nothing. The manager, or whoever examines the session, decides.
   still unreaped (AH waits for the leader's exit without reaping it), so the
   group id cannot have been reused by an unrelated process when the kill is
   sent.
-- **Nothing inherited.** The environment is TCC-AREQ4's and nothing else.
+- **Nothing inherited.** The environment is TCC-REQ4's and nothing else.
   Standard input is empty.
 - **Not under a trace shim.** A server can itself run under the command-trace
   shim, for example one auto-started from inside a traced session. Clearing
@@ -494,7 +494,7 @@ budget for nothing. The manager, or whoever examines the session, decides.
   exec veto and connection redirects. That can stop a validator from working;
   it gives the agent no way to change the validator or what it judges.
 - **Untrusted output.** Everything the validator writes reaches the agent
-  marked untrusted (TCC-AREQ7), and the task's creator reads it from the
+  marked untrusted (TCC-REQ7), and the task's creator reads it from the
   session's events.
 
 ## Interplay with session supervision
@@ -545,12 +545,12 @@ turn end, which is evaluated.
 The executor tests are in
 `crates/ah-rest-server/src/executor/tests/completion_criteria.rs`.
 
-| Requirement     | Test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TCC-AREQ1, 2    | `ah-rest-api-contract` `test_tcc_*`; `ah-rest-server` `test_tcc_admission_refusals`, `test_tcc_criteria_survive_the_session_record`, `test_tcc_an_absolute_required_path_counts_only_inside_a_writable_path`; `ah-cli` `test_tcc_the_criteria_file_is_read_validated_and_needs_the_server_route` and `test_tcc_a_supervised_direct_launch_with_met_criteria_completes`                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| TCC-AREQ3       | `test_tcc_the_recorders_exit_settlement_is_withheld_for_a_session_with_criteria`; `test_tcc_without_criteria_ss15_is_unchanged` (negative control)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| TCC-AREQ3, 6, 7 | end to end, a real Claude Code against the scripted provider: `loop-modes` `test_tcc_a_rest_task_whose_agent_writes_its_report_completes` and `test_tcc_a_rest_task_that_fails_its_check_is_continued_and_completes`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| TCC-AREQ4       | `test_tcc_the_validator_gets_the_documented_environment`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| TCC-AREQ5, 7, 8 | `test_tcc_a_not_met_exit_notifies_and_continues_then_the_fix_completes`; `test_tcc_attempts_are_bounded`; `test_tcc_the_report_bounds_are_per_task`; `test_tcc_timeout_and_crash_are_validator_errors`; `test_tcc_texts_shown_to_the_agent_are_sanitized_and_bounded`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| TCC-AREQ6       | `test_tcc_a_met_exit_completes_a_supervised_session`; `test_tcc_a_met_turn_end_completes_a_live_session`; `test_tcc_a_met_exit_commits_through_an_outstanding_launch_fence`; `ah-local-db` `test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion`; `test_tcc_a_met_turn_end_of_an_agent_this_executor_does_not_hold_is_not_completed`                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| TCC-AREQ9       | `test_tcc_timeout_and_crash_are_validator_errors` (a working directory that leaves the workspace), `test_tcc_the_validator_gets_the_documented_environment` (nothing inherited, the trace shim's leave marker, no preload); `ah-rest-api-contract` `test_tcc_a_validator_program_is_absolute_or_a_bare_name`; `ah-rest-server` `test_tcc_the_validator_program_is_never_one_the_agent_can_write`, `test_tcc_a_validator_inside_the_workspace_is_never_run`, `test_tcc_only_the_servers_user_may_name_a_validator`, `test_tcc_create_session_refuses_a_validator_from_a_delegated_caller`, `test_tcc_a_sandboxed_caller_cannot_declare_completion_criteria`, `test_tcc_no_token_from_inside_a_sandbox_reaches_task_or_session_creation`, `test_tcc_a_report_cannot_close_or_reopen_its_quote` |
+| Requirement    | Test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TCC-REQ1, 2    | `ah-rest-api-contract` `test_tcc_*`; `ah-rest-server` `test_tcc_admission_refusals`, `test_tcc_criteria_survive_the_session_record`, `test_tcc_an_absolute_required_path_counts_only_inside_a_writable_path`; `ah-cli` `test_tcc_the_criteria_file_is_read_validated_and_needs_the_server_route` and `test_tcc_a_supervised_direct_launch_with_met_criteria_completes`                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| TCC-REQ3       | `test_tcc_the_recorders_exit_settlement_is_withheld_for_a_session_with_criteria`; `test_tcc_without_criteria_ss15_is_unchanged` (negative control)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| TCC-REQ3, 6, 7 | end to end, a real Claude Code against the scripted provider: `loop-modes` `test_tcc_a_rest_task_whose_agent_writes_its_report_completes` and `test_tcc_a_rest_task_that_fails_its_check_is_continued_and_completes`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| TCC-REQ4       | `test_tcc_the_validator_gets_the_documented_environment`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| TCC-REQ5, 7, 8 | `test_tcc_a_not_met_exit_notifies_and_continues_then_the_fix_completes`; `test_tcc_attempts_are_bounded`; `test_tcc_the_report_bounds_are_per_task`; `test_tcc_timeout_and_crash_are_validator_errors`; `test_tcc_texts_shown_to_the_agent_are_sanitized_and_bounded`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| TCC-REQ6       | `test_tcc_a_met_exit_completes_a_supervised_session`; `test_tcc_a_met_turn_end_completes_a_live_session`; `test_tcc_a_met_exit_commits_through_an_outstanding_launch_fence`; `ah-local-db` `test_tcc_an_outstanding_launch_fence_is_resolved_for_a_completion`; `test_tcc_a_met_turn_end_of_an_agent_this_executor_does_not_hold_is_not_completed`                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| TCC-REQ9       | `test_tcc_timeout_and_crash_are_validator_errors` (a working directory that leaves the workspace), `test_tcc_the_validator_gets_the_documented_environment` (nothing inherited, the trace shim's leave marker, no preload); `ah-rest-api-contract` `test_tcc_a_validator_program_is_absolute_or_a_bare_name`; `ah-rest-server` `test_tcc_the_validator_program_is_never_one_the_agent_can_write`, `test_tcc_a_validator_inside_the_workspace_is_never_run`, `test_tcc_only_the_servers_user_may_name_a_validator`, `test_tcc_create_session_refuses_a_validator_from_a_delegated_caller`, `test_tcc_a_sandboxed_caller_cannot_declare_completion_criteria`, `test_tcc_no_token_from_inside_a_sandbox_reaches_task_or_session_creation`, `test_tcc_a_report_cannot_close_or_reopen_its_quote` |

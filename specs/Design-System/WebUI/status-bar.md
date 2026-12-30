@@ -18,14 +18,14 @@ portals into the footer's slots; `StatusBarInbox`/`InboxNavigation`
 (`components/common/InboxNavigation.tsx`) and `InputRequiredIndicator`;
 `InboxItemStrip` and the inbox chips (`Components/Inbox/*`). The old header
 dropdown of feedback requests, `FeedbackInbox`, was removed (2026-11-24):
-questions are rows at the top of the centre column (TDP-AREQ22) and the
+questions are rows at the top of the centre column (TDP-REQ22) and the
 status bar's inbox lists them.
 
-Specs: [TDP-AREQ21](../../WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)
+Specs: [TDP-REQ21](../../WebUI-Task-Details-Page.md#tdp-req21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)
 (the authoritative one), [WebUI-PRD.md → Keyboard Shortcuts Footer](../../WebUI-PRD.md#keyboard-shortcuts-footer),
 [Inbox-Prioritization.md → Navigation: Prev and Next beside the Bell](../../Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell),
 and, for the TUI mirror and the shared-popup rules it borrows,
-[Session-Viewer-Status-Bar.md → SVSB-AREQ14](../../Session-Viewer-Status-Bar.md#svsb-areq14-global-shortcuts-left-indicators-centred-contextual-shortcuts-right)
+[Session-Viewer-Status-Bar.md → SVSB-REQ14](../../Session-Viewer-Status-Bar.md#svsb-req14-global-shortcuts-left-indicators-centred-contextual-shortcuts-right)
 and [§ The shared status-row popup](../../Session-Viewer-Status-Bar.md#the-shared-status-row-popup).
 
 ## 1. Purpose and top workflows
@@ -64,7 +64,7 @@ shown and clickable, "like Lazygit"). Top workflows:
   feedback indicator, no branch name, no recorded-changes, cost, context,
   halts, agent or priority chip, no starting-point chips, no launch-editor
   picker, no "N docs", **no session handle chip, no upgrade badges and no
-  session selector** (TDP-AREQ21 "Not in it"; the Header model). The one page
+  session selector** (TDP-REQ21 "Not in it"; the Header model). The one page
   chip is the inbox strip of STAT-22, shown only after arriving through Next.
   The compact inbox position beside the bell ("1 of 3",
   below 1536 px while an inbox item is current; STAT-22) is part of the
@@ -96,11 +96,12 @@ shown and clickable, "like Lazygit"). Top workflows:
 - **STAT-8** Contextual hints per focus state, as the PRD lists them (task
   feed: `↑↓ Navigate • Enter Select Task`; draft text area: `Enter Launch
 Agent(s) • Shift+Enter New Line • Tab Next Field`; task page:
-  `Ctrl+M Message manager`; an instructions composer: `Enter Send •
-Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
-open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
+  `Ctrl+M Message manager`, and with the activity feed focused also
+  `↑↓ Navigate • Enter Expand • Ctrl+F Search` (FEED-78); an
+  instructions composer: `Enter Send • Shift+Enter Insert newline`, on the new-conversation page `Enter Send and
+open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-REQ10);
   modal open: `Esc Cancel • Tab Next • Shift+Tab Previous`; the LLM and
-  terminal keys of LTV-AREQ6). "Agent(s)"
+  terminal keys of LTV-REQ6). "Agent(s)"
   follows the selected count. Hints change without the row's height or the
   left group moving.
 
@@ -139,7 +140,7 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
   to the viewport so the bar does not clip it; 448 px wide
   (≤ viewport − 16 px); no taller than the room above the bar less 8 px;
   content scrolls inside with the quiet scrollbar. Shared popup surface
-  (WUI-AREQ2), `role="menu"`, labelled "Waiting for you".
+  (WUI-REQ2), `role="menu"`, labelled "Waiting for you".
 - **STAT-15** Rows in the server's order, each a `menuitem` ≥ 44 px: the
   position (`1.`, mono 11 px, muted at AA), the session label (13 px,
   `--text-primary`, truncated), `on <server>` for a hub item (11 px mono),
@@ -158,7 +159,7 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
 - **STAT-18** Keyboard: Enter/Space/↓ on the bell open it with the first item
   focused; ↑/↓ move, Home/End, Enter opens the item and closes the list,
   Escape closes and returns focus to the bell; a click outside closes it.
-  Opening an item closes the list before the page swaps (TDP-AREQ1).
+  Opening an item closes the list before the page swaps (TDP-REQ1).
 
 ### 2.5 All shortcuts panel
 
@@ -169,7 +170,7 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
   than anchored to its trigger — acceptable only if the trigger is the
   leftmost hint at that width.
 - **STAT-20** Groups (Global, Inbox — including Alt+[ Prev —, Composer
-  (the send keys, send and stay, the completion keys of WAC-AREQ4), Task
+  (the send keys, send and stay, the completion keys of WAC-REQ4), Task
   page, LLM view, …) with 11 px 600 uppercase group labels; rows as a two-
   column grid: the keys as `kbd` keycaps (11 px mono, 16 px tall, 1 px
   border at ≥ 3:1) right-aligned in a ≥ 112 px column, the action label at
@@ -222,14 +223,14 @@ open • ⌘Enter Send and stay • Shift+Enter Insert newline` (WHOME-AREQ10);
 - **STAT-28** Vertical economy: 32 px total; the bar never grows for a
   status line, a two-digit count or a focused hint set (on a coarse pointer
   it is 44 px, STAT-29).
-- **STAT-29 On a phone** ([WebUI-PRD.md WUI-PHONE-AREQ1](../../WebUI-PRD.md#wui-phone-areq1-the-shell-on-a-phone)).
+- **STAT-29 On a phone** ([WebUI-PRD.md WUI-PHONE-REQ1](../../WebUI-PRD.md#wui-phone-req1-the-shell-on-a-phone)).
   On a coarse pointer the bar, and the running-items line above it, are 44 px
   tall (`--touch-target`), so each hint is a full touch target. The bottom
-  band (TDP-AREQ21: call bar, running-items line, status bar) pads its last
+  band (TDP-REQ21: call bar, running-items line, status bar) pads its last
   row by `env(safe-area-inset-bottom)`, once for the band, and its sides by
   the left and right insets. The band hides while the on-screen keyboard is
   up, except a live call's bar, which stays on the keyboard's top edge
-  (WebUI-PRD WUI-PHONE-AREQ1, WCALL-AREQ4).
+  (WebUI-PRD WUI-PHONE-REQ1, WCALL-REQ4).
 
 ## 4. Typography
 

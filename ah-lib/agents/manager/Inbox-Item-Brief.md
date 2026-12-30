@@ -1,7 +1,7 @@
 # Manager — Inbox Item Brief (the inbox voice mode needs an item's call brief)
 
 > Overridable prompt template (textual function). Specified by `specs/Manager-Agent.md`
-> `FM-AREQ25` (the `inbox_item_brief_needed` event) and `specs/Voice-Channel.md` § The Inbox
+> `FM-REQ25` (the `inbox_item_brief_needed` event) and `specs/Voice-Channel.md` § The Inbox
 > Voice Mode (Briefs) and § The call brief. Static instruction body first (cache-stable);
 > injected context last.
 

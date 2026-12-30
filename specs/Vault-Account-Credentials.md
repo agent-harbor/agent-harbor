@@ -2,7 +2,7 @@
 
 # Vault Accounts and Their Credentials
 
-> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), with every item of
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2), with every item of
 > [§ For the operator's approval](#for-the-operators-approval). Phase 1 of 3
 > is implemented: the two-level data model and object layout (Q81,
 > Q83), identity (Q82), status objects (Q87), the merge rules (Q71, Q88), the
@@ -25,8 +25,8 @@
 > Vault-Account-Registry.md with a marker, and
 > [§ What changes in Q67-Q79](#what-changes-in-q67-q79) lists each change.
 >
-> Serves [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault)
-> and [VAR-AREQ2](Credentials-Management.md#var-areq2-one-account-can-be-used-on-several-devices-at-once).
+> Serves [VAR-REQ1](Credentials-Management.md#var-req1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault)
+> and [VAR-REQ2](Credentials-Management.md#var-req2-one-account-can-be-used-on-several-devices-at-once).
 >
 > Companion files:
 > [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)
@@ -37,7 +37,7 @@
 
 ## For the operator's approval
 
-✓ Approved 2026-10-27, every item below (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2).
+✓ Approved 2026-10-27, every item below (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2).
 
 **What changed against `bd53ba150`.** The approved registry kept one record
 per login and called it an account. This revision splits it in two: the
@@ -48,13 +48,13 @@ non-reusable one with exactly one holder). The approved decisions stay in
 where this revision changes them; [§ What changes in Q67-Q79](#what-changes-in-q67-q79)
 lists every change. Nothing approved is reworded silently.
 
-**Areq changes**
+**Requirement changes**
 ([Credentials-Management.md § Vault Account Registry](Credentials-Management.md#vault-account-registry)):
 
-- VAR-AREQ1, one phrase. Approved: "and for each one which device holds its
+- VAR-REQ1, one phrase. Approved: "and for each one which device holds its
   secret"; approved 2026-10-27: "and for each one its credentials and which device
   holds each one's secret". The outcome is unchanged.
-- VAR-AREQ2, new: "One account can be used on several devices at once",
+- VAR-REQ2, new: "One account can be used on several devices at once",
   with the operator's means (a credential minted per device) recorded as a
   non-negotiable constraint.
 
@@ -92,7 +92,7 @@ non-reusable credentials minted in a particular account. It's possible to use
 the same account on multiple computers and our system should allow for this
 by minting multiple credential files when the third-party agent/client needs
 them." It is recorded as
-[VAR-AREQ2](Credentials-Management.md#var-areq2-one-account-can-be-used-on-several-devices-at-once).
+[VAR-REQ2](Credentials-Management.md#var-req2-one-account-can-be-used-on-several-devices-at-once).
 
 The approved design keeps one record per login and calls it an account. A
 second sign-in to the same ChatGPT account on another computer is then either
@@ -101,7 +101,7 @@ they are not) or a conflict (`credential_held_elsewhere`). Both are wrong:
 the provider counts usage per account, and a new sign-in starts a new token
 family that conflicts with no other
 ([Credential-Minting-and-Sync.md § ChatGPT Sign-In](Credential-Minting-and-Sync.md#chatgpt-sign-in-codex-opencode-and-amp-compared),
-item 2). [CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
+item 2). [CRED-REQ6](Credential-Automation.md#cred-req6-multi-executor-lineage-and-device-binding-safety)
 already names the unit of safety a per-`(agent, account, executor)` lineage;
 this design gives that lineage a record of its own.
 
@@ -153,7 +153,7 @@ this design gives that lineage a record of its own.
     It has exactly one **holder** device;
   - **reusable**: any credential several devices may use at once (an API
     key, a setup token, a Google OAuth login). It is sealed for every
-    device, as today (CRED-AREQ2), and has no holder.
+    device, as today (CRED-REQ2), and has no holder.
 - **Holder**: the vault device whose store keeps a non-reusable
   credential's token pair. Every enrolled device can be a holder, of any
   number of credentials.
@@ -167,7 +167,7 @@ this design gives that lineage a record of its own.
 
 ## Data model and vault objects (Q83)
 
-Serves: VAR-AREQ1, VAR-AREQ2.
+Serves: VAR-REQ1, VAR-REQ2.
 
 | Object                                             | One per                 | Written by                                   | Secret                                                                    |
 | -------------------------------------------------- | ----------------------- | -------------------------------------------- | ------------------------------------------------------------------------- |
@@ -346,7 +346,7 @@ stay local (they reach other devices in the status object).
 
 ## Account identity (Q82)
 
-Serves: VAR-AREQ1, VAR-AREQ2.
+Serves: VAR-REQ1, VAR-REQ2.
 
 **Where it comes from.** A credential's identity is read from its own
 claims, never from a user's input, when the credential is recorded and
@@ -432,7 +432,7 @@ what keeps one account's credentials from serving another's sessions.
 
 ## Several credentials, one holder each (Q84)
 
-Serves: VAR-AREQ2, CRED-AREQ6.
+Serves: VAR-REQ2, CRED-REQ6.
 
 - An account has any number of credentials. A non-reusable credential has
   exactly one holder, always; a handover (Q72) moves it, and nothing
@@ -462,7 +462,7 @@ Serves: VAR-AREQ2, CRED-AREQ6.
 
 ## Status per credential (Q87)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 The approved account status object (Q70) has one writer, the holder. With
 several holders per account it would have several, so it becomes one object
@@ -488,7 +488,7 @@ account itself, as today.
 
 ## Merging concurrent edits (Q88)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 The merge of Q71 applies per object, with its sealed `revision` and its
 rollback limits unchanged:
@@ -525,7 +525,7 @@ tombstone), so the merge, on a push conflict and on a pull alike, keeps
 one account with the earlier `created`, and the credential entries recorded
 under the later creation are listed under it with `conflict =
 "concurrent_creation"` on every device. No credential of either creation
-stops being listed (VAR-AREQ1), and no device reads its own login as a copy
+stops being listed (VAR-REQ1), and no device reads its own login as a copy
 of its own credential. When the two creations' identities differ, the
 later one's credentials are listed `account_identity_mismatch`, for the
 operator to remove or re-add under another name (Phase 2's `remove` of a
@@ -541,7 +541,7 @@ refresh token for every device over a held, retired or removed entry.
 
 ## Custody operations act on credentials (Q92)
 
-Serves: VAR-AREQ1, VAR-AREQ2, CRED-AREQ6.
+Serves: VAR-REQ1, VAR-REQ2, CRED-REQ6.
 
 - **Claim (Q69)**: a device claims a non-reusable login already in its
   store by recording it as a credential of the account with its identity
@@ -570,7 +570,7 @@ Serves: VAR-AREQ1, VAR-AREQ2, CRED-AREQ6.
 
 ## When the vault and the secrets disagree (Q76, per credential)
 
-Serves: VAR-AREQ1.
+Serves: VAR-REQ1.
 
 The table of
 [Vault-Account-Registry.md § When the vault and the secrets disagree](Vault-Account-Registry.md#when-the-vault-and-the-secrets-disagree-q76)
@@ -614,14 +614,14 @@ stands.
 
 ## Decisions
 
-Approved 2026-10-27 with this revision (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); the index is in
+Approved 2026-10-27 with this revision (approved by the operator's instruction to implement VAR-REQ1 and VAR-REQ2); the index is in
 [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions). Q85, Q86,
 Q89 and Q90 are specified in
 [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md),
 Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md).
 
 - **Q81. An account and the credentials minted in it are separate records.**
-  _Rationale:_ the operator's refinement (VAR-AREQ2); the provider counts
+  _Rationale:_ the operator's refinement (VAR-REQ2); the provider counts
   usage per account and rotates tokens per sign-in, so a record that is both
   either double-counts limits or forbids a second device.
 - **Q82. An account's identity is the hash of the provider's account
@@ -639,7 +639,7 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
   _Rationale:_ older releases keep acting safely on `acct/` objects, and a
   credential's custody changes without rewriting its account.
 - **Q84. Several credentials per account, one holder per non-reusable
-  credential, none a copy of another.** _Rationale:_ CRED-AREQ6's
+  credential, none a copy of another.** _Rationale:_ CRED-REQ6's
   per-executor lineage, made a record; refusing a token whose hash any
   record names, and recording a login Agent Harbor did not sign in only on
   the operator's confirmation, is what keeps refresh-token reuse out of
@@ -662,7 +662,7 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
 - **Q92. Claim, handover, adoption and holder tombstones act on
   credentials.** _Rationale:_ custody is a property of a token family, not
   of an account.
-- **Q120. The pool changes admissibility, not dispatch (VAR-AREQ3).**
+- **Q120. The pool changes admissibility, not dispatch (VAR-REQ3).**
   _Approved 2026-11-16 by Zahary Karadjov._ An account whose tried credential
   is exhausted or limited is admissible while the pool holds a currently unused,
   usable member. The admission stage is the existing one (step 4 of the selection
@@ -710,7 +710,7 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
 
 The AWS account contract
 ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md),
-AWC-AREQ2) adds a credential kind that is not an agent login: the long-lived
+AWC-REQ2) adds a credential kind that is not an agent login: the long-lived
 material from which launches mint short-lived AWS sessions. It is not an
 account of the two-level model above (no agent, no subscription, no limits
 or selection): it is a **named service credential** of the personal vault,
@@ -732,14 +732,14 @@ machinery:
 - **Rotation:** `ah credentials aws rotate` (the contract's
   [rotation](Cloud-VM-AWS-Account-Contract.md#rotation)).
 
-## Pooled credentials, admission and central assignment (VAR-AREQ3)
+## Pooled credentials, admission and central assignment (VAR-REQ3)
 
 _Approved 2026-11-16 by Zahary Karadjov, on the terms of Q120-Q126. Partly
 implemented (2026-11-19): membership (milestone M27.1), the reserve-to-consume
 claim (M27.3), the claim owner's authority (M27.4) and the admission hook
-(M27.2), see § Implementation notes (VAR-AREQ3). HA failover (M27.5) is not
+(M27.2), see § Implementation notes (VAR-REQ3). HA failover (M27.5) is not
 started. It serves
-[VAR-AREQ3](Credentials-Management.md#var-areq3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)._
+[VAR-REQ3](Credentials-Management.md#var-req3-an-accounts-pool-of-credentials-decides-which-accounts-are-admissible)._
 
 Today a credential has one holder, and an account may list several credentials,
 but a device uses one at a time (§ Several credentials, one holder each, Q84).
@@ -770,7 +770,7 @@ is the standby takeover of Q123; member order is not a decision (Q125); an empty
 pool has no reusable-credential fallback (Q126); and the lease and fencing values
 are the existing defaults of the HA spec (Q123).
 
-### Implementation notes (VAR-AREQ3)
+### Implementation notes (VAR-REQ3)
 
 Recorded for review, 2026-11-19; each is an interpretation of the approved
 text, not a new decision:
@@ -927,7 +927,7 @@ text, not a new decision:
 2. **The push side of custody reads the vault first.** Before this phase a
    live login of an account the proxy's registration lists as held failed
    every push (`credential_held_by_llm_proxy`), which made a workstation's
-   own credential of such an account (VAR-AREQ2) impossible to record and a
+   own credential of such an account (VAR-REQ2) impossible to record and a
    copy impossible to retire through the push. Now a login the vault's
    account of its name records as a copy of another device's credential is
    retired by the push's publish, and a login that is this device's own

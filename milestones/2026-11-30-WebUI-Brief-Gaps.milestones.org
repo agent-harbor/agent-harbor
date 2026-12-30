@@ -6,15 +6,15 @@
 * Document
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
-  :last_updated: 2026-12-05
-  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M15).
+  :last_updated: 2026-12-29
+  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M17).
   :current_milestone: WBG-M1
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the code meet what the WebUI design briefs and their behaviour specs state, where a spec review found the two apart.
-  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]]
+  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]], [[file:../specs/Design-System/WebUI/right-sidebar.md][right-sidebar.md]], [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]
   :END:
   Each milestone names the spec section that defines the behaviour; the
   milestone says only what is built and how it is verified. WebUI tests use
@@ -286,7 +286,7 @@
    :END:
 
 *** Deliverables
-    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and a requirement's section.
 
 *** Verification
     - test_name: a_truncated_issue_list_shows_the_index_limit
@@ -351,7 +351,7 @@
    :END:
 
 *** Deliverables
-    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-REQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
     - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
 
 *** Verification
@@ -389,3 +389,50 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.
+
+** WBG-M16: The activity feed searches the whole session
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Ctrl+F or =/= in the feed opens the search bar; it matches over all of the session's events, including the members of collapsed groups and the rows the GUI style or verbosity hides; moving to a match expands its group or reveals the hidden run, scrolls its row into the virtual list's window and highlights it; Escape returns focus to the row it came from; "N of M" counts matches ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-58).
+    - [ ] The bar's look and its controls (POP-33 in [[file:../specs/Design-System/WebUI/modals-and-popups.md][modals-and-popups.md]]), drawn with tokens, and the status bar's shortcut list naming Ctrl+F / =/= (activity-feed.md FEED-78, TDP-REQ21).
+    - [ ] The stories =components-taskdetails-activityfeed--session-search-{matches,no-matches,match-in-collapsed-group,bad-regex}= (activity-feed.md § 9).
+
+*** Verification
+    - test_name: searching_a_long_session_finds_an_event_outside_the_rendered_window
+      file: webui/app/src/components/activity-feed/__tests__/
+      description: A 5,000-event session in the feed; Ctrl+F, a query that matches only an event far above the rendered window, one inside a collapsed Compact group and one technical event that Compact hides; "1 of 3", moving to each match puts its row in the DOM with the highlight token, expands the group and reveals the hidden event, and the GUI style stays Compact. Control: a query matching a row already rendered finds it.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - the feed view (no search handler today).
+    - webui/shared/src/viewmodel/activity-timeline-vm.ts - =TimelineSearchState=, which no view reads.
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the task page's feed.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first, with =test.fails=; it fails on today's feed, which has no search.
+
+** WBG-M17: Approve during an inline edit approves the edited text
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =AreqCard= saves an unsaved edit before it approves, and approves with the saved card as the expected value; a save that fails or conflicts approves nothing and shows the failure on the card; Reject while editing discards the edit ([[file:../specs/Design-System/WebUI/right-sidebar.md][right-sidebar.md]] RSB-16, RSB-17).
+
+*** Verification
+    - test_name: approve_during_an_edit_approves_the_edited_text
+      file: webui/app/src/components/changes-sidebar/__tests__/AreqCard.test.tsx
+      description: A proposed REQ with its title in the editor holding an unsaved edit; Approve rewords the REQ with the edit, then approves it, and the approval's expected value is the saved card. A reword that fails, and one that conflicts, each send no approval, leave the REQ proposed and show the failure. Reject during an edit sends no reword and rejects the saved card. Control: Approve with no edit approves the card as it is, with no reword.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/changes-sidebar/AreqCard.tsx - Approve and Reject drop the unsaved edit today.
+    - webui/app/src/components/changes-sidebar/__tests__/AreqCard.test.tsx - "does not save when focus moves to Approve, and the click approves" asserts that the click approves without saving; its click half changes with this milestone (focus moving to Approve still does not save).
+
+*** Outstanding Tasks
+    - [ ] Write the test above first, with =test.fails=; it fails on today's card, which approves the saved text.

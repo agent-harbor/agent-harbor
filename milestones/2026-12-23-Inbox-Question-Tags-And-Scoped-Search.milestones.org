@@ -1,0 +1,204 @@
+#+TITLE: Inbox Question Tags and Scoped Search Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-26
+  :current_milestone: IQT-M0
+  :next_steps: IQT-M0..IQT-M3 land together on origin/agents; then the post-implementation review of the spec prose, which gates closing each milestone with `ah milestone complete`.
+  :executive_summary: Feedback requests carry free-form tags that agents set at creation and change at any time (REST, REST client, CLI). The inbox is searched by tag or originating session on every surface, Next and Back walk only the matches, and every displayed question shows its tags and originating session as clickable pills that open the search for them.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Free-form question tags mutable at any time; tag/session search of the inbox; search-scoped Next/Back; clickable tag and originating-session indicators on every displayed question.
+  :related_specs: [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] (AFB-REQ8, § Tags), [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] (§ Searching the inbox), [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] (WINBOX-REQ4), [[file:../specs/Design-System/WebUI/inbox-page.md][inbox-page.md]] (INBP-14..INBP-19), [[file:../specs/CLI/inbox.md][CLI/inbox.md]], [[file:../specs/CLI/snapshot.md][CLI/snapshot.md]] (§ ah feedback), [[file:../specs/REST-Service/API.md][REST-Service/API.md]] (§ Inbox, § Feedback)
+  :END:
+
+  Requirements live in the specs above; this file only plans and verifies them.
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Workspace | Depends on |
+   |-----------+--------------------------------+-----------+------------|
+   | IQT-M0 Spec changes | <ci-host>:inbox-tags | ~/campaigns/inbox-tags | none |
+   | IQT-M1 Store, REST, inbox search and stream | <ci-host>:inbox-tags | ~/campaigns/inbox-tags | IQT-M0 |
+   | IQT-M2 CLI tagging and filtered listing | <ci-host>:inbox-tags | ~/campaigns/inbox-tags | IQT-M1 |
+   | IQT-M3 WebUI search, scoped Next/Back, clickable pills | <ci-host>:inbox-tags | ~/campaigns/inbox-tags | IQT-M1 |
+
+* Milestones
+
+** IQT-M0: Spec changes
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+   IQT-M0..IQT-M3 land together on origin/agents, in one change, grounded in
+   the operator's verbatim directive of 2026-12-23 (quoted in AFB-REQ8 and
+   WINBOX-REQ4). The operator approved both on
+   2026-12-26. Every milestone stays `in_progress` when it lands; it is closed with
+   `ah milestone complete` only after the spec prose it implements passes its
+   post-implementation review.
+
+   The spec part: AFB-REQ8 and § Tags in Agent-Feedback.md, § Searching the
+   inbox in Inbox-Prioritization.md (the one grammar every surface uses),
+   WINBOX-REQ4 in WebUI-PRD.md, INBP-14..INBP-19 in the inbox page brief, the
+   REST contract (tags on requests and items, the tags routes, `q`/`tag`/`session`
+   on the inbox and cursor routes, `tag`/`q` on the feedback list), and the CLI
+   pages (`ah feedback tag`, `ah inbox tag`, `--search`/`--tag`/`--session` on
+   `ah inbox list`, `--server` with `--hub` withdrawn, the parity tables). The
+   tags routes stay off the restricted Manager-token allowlist pending an
+   operator decision on that scope.
+
+*** Deliverables
+    - [X] Spec text for AFB-REQ8, § Tags, § Searching the inbox, WINBOX-REQ4, INBP-14..INBP-19, API.md § Inbox / § Feedback, CLI/inbox.md, CLI/snapshot.md.
+    - [ ] Post-implementation review of the spec prose (AFB-REQ8 and WINBOX-REQ4 are approved).
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: Requirements (AFB-REQ8); Tags; Wire contract (create body); Persistence and audit
+      summary: Free-form tags on feedback requests (the operator's verbatim words), their normalization and bounds, the PATCH tags routes, the stream wake-up, where tags show, tags from other servers, the Manager-token exclusion.
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 as written)
+    - spec: specs/Inbox-Prioritization.md
+      sections: Searching the inbox
+      summary: The search grammar (quotes with `\"` and `\\` escapes, the whitespace set) and matcher (whole-token `session:`) shared by server, CLI and WebUI; search-scoped Next/Back; where the WebUI keeps the search; tag changes forwarded for fleet items.
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
+    - spec: specs/WebUI-PRD.md
+      sections: WINBOX-REQ4; Input Required Modal
+      summary: The operator's verbatim requirement for search, scoped Next/Back, and clickable tag and originating-session indicators; the design is in inbox-page.md.
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: WINBOX-REQ4 as written)
+    - spec: specs/Design-System/WebUI/inbox-page.md
+      sections: 3. Search, tags and the originating session
+      summary: INBP-14..INBP-19 (the search field, Back/Next, the empty match, the pills and their first-match focus, live tags, the bell's list).
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
+    - spec: specs/REST-Service/API.md
+      sections: Inbox; Feedback (create, list, tags routes); CLI/REST parity table
+      summary: Tags on requests and inbox items, `q`/`tag`/`session` filters, PATCH tags routes (no-op, Manager-token 403, fleet forwarding, tags from other servers).
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
+    - spec: specs/CLI/inbox.md
+      sections: ah inbox list; ah inbox tag; ah inbox next / prev; parity table
+      summary: The inbox CLI surface for tags and search; `--server` documented and `--hub` marked NOT IMPLEMENTED.
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 and WINBOX-REQ4 as written)
+    - spec: specs/CLI/snapshot.md
+      sections: ah feedback
+      summary: `ah feedback tag` and `ah feedback list --tag`.
+      commits: (this change)
+      approval: approved 2026-12-26 by ZK (q-20261225T160304-4e9da7: AFB-REQ8 as written)
+
+*** Verification
+    #+begin_src yaml
+    - test_name: iqt_m0_spec_and_milestone_lint
+      description: `ah lint` of this file passes; the new rows in `verify_cli_rest_parity` and `cli_doc_flag_parity` agree across API.md, CLI/snapshot.md, server.rs and the binary (pre-existing base gaps recorded separately).
+      status: pending
+    #+end_src
+
+** IQT-M1: Store, REST, inbox search and stream
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: IQT-M0
+   :END:
+
+*** Deliverables
+    - [ ] `ah-local-db`: a `tags` column on `feedback_requests` (SQLite and PostgreSQL migrations, existing rows `[]`), on the record, the create params, a `set_tags` write and a `tag` list filter.
+    - [ ] `ah-rest-api-contract`: `normalize_tags`, `FeedbackTagsChange` (apply order clear/set, remove, add), `tags` on `CreateFeedbackRequest`, `FeedbackResponse` and `InboxItem`; the `inbox_search` module (parse and match) and the shared case table.
+    - [ ] `ah-rest-server`: tags stored on create; `PATCH /api/v1/tasks/{id}/feedback/{fid}/tags` and `PATCH /api/v1/sessions/{id}/feedback/{request}/tags` (a true no-op when nothing changes; not on the Manager-token allowlist; on a daemon, forwarded for a fleet session); `tag`/`q` on the feedback list; tags on inbox items, cleaned when a connected server or a hand-off mirror sends them; `q`/`tag`/`session` on `GET /api/v1/inbox` and the cursor routes; the inbox stream sends `rank` when an item's tags change; the routes and params in the published OpenAPI contract.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: inbox search cases agree with the shared table
+      file: crates/ah-rest-api-contract/src/inbox_search.rs
+      description: The Rust matcher answers every case of the shared table (`tests/fixtures/inbox_search_cases.json`), the table the TypeScript matcher's test reads too.
+      status: pending
+    - test_name: feedback_create_refuses_tags_with_invisible_or_separator_characters
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+      description: A create body with a tag holding a `Cc`, `Cf`, `Zl` or `Zp` character, or `#` after whitespace, fails the contract, naming the code point or the rule; printable tags pass. The unit cases in `src/feedback_tags.rs` cover each listed format character.
+      status: pending
+    - test_name: feedback tags are stored, changed and filtered
+      file: crates/ah-rest-server/tests/feedback_tags.rs
+      description: A request created with tags returns them normalized; PATCH on the task and session routes adds, removes, sets and clears them; a change that changes nothing answers the stored tags and logs nothing; refused tags are 400; `?tag=` filters the list; the inbox item carries the tags and `?q=tag:` keeps it.
+      status: pending
+    - test_name: a_manager_token_is_refused_on_both_tags_routes
+      file: crates/ah-rest-server/tests/feedback_tags.rs
+      description: A restricted Manager token gets the allowlist's 403 on both tags routes and the tags stay; the installer's token changes them on both.
+      status: pending
+    - test_name: e2e_a_tags_change_on_a_fleet_item_is_applied_by_its_server
+      file: crates/ah-rest-server/tests/feedback_tags_fleet.rs
+      description: A daemon forwards a session-route tags change for a connected server's item to that server, which applies it; the server's 400 is relayed; an unknown session is 404 and forwards nothing.
+      status: pending
+    - test_name: e2e_a_connected_servers_tags_are_shown_cleaned
+      file: crates/ah-rest-server/tests/feedback_tags_fleet.rs
+      description: Tags a connected server sends with a terminal escape, a bidirectional override or a line separator reach the merged inbox and a forwarded answer with those characters removed.
+      status: pending
+    - test_name: test_a_handed_off_task_returns_its_requests_on_the_originating_channel
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+      description: A hand-off relay's mirror carries the remote request's tags and follows a later change of them.
+      status: pending
+    - test_name: a_tag_change_wakes_the_inbox_stream_with_a_rank_frame
+      file: crates/ah-rest-server/tests/inbox_events_stream.rs
+      description: A PATCH of a request's tags on the task route and on the session route each arrive on an open inbox stream as a `changed` frame for `rank` naming no entry or exit; a change that changes nothing sends no frame.
+      status: pending
+    #+end_src
+
+** IQT-M2: CLI tagging and filtered listing
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: IQT-M1
+   :END:
+
+*** Deliverables
+    - [ ] `ah feedback tag`, `ah feedback list --tag`, tags in the list's rows.
+    - [ ] `ah inbox tag`, `ah inbox list --search/--tag/--session`, tags in the list's rows and JSON.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: inbox and feedback tag commands against a real server
+      file: crates/ah-cli/tests/inbox_tags_cli.rs
+      description: The real `ah` binary tags a request through `ah feedback tag` and `ah inbox tag`, and `ah inbox list --tag/--search/--session` lists only the matches, against a real `ah-rest-server`, with TMUX unset and tmux and the fleet tools stubbed (none is called).
+      status: pending
+    - test_name: cli_doc_flag_parity
+      file: crates/ah-cli/tests/cli_doc_flag_parity.rs
+      description: `ah inbox list` and `ah inbox tag` declare exactly the flags the CLI accepts (`--server`; `--hub` NOT IMPLEMENTED).
+      status: pending
+    #+end_src
+
+** IQT-M3: WebUI search, scoped Next/Back, clickable pills
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: IQT-M1
+   :END:
+
+*** Deliverables
+    - [ ] `webui/shared`: `inbox-search.ts` (parse, match), the navigator's search (scoped peekNext/next/prev/position, the empty match).
+    - [ ] `/inbox`: search field in the toolbar, `?q=`, Back/Next and "k of M matching", empty-match state with Clear search, scoped `j`/`k` and auto-advance, held forms through a tag change.
+    - [ ] Tag and originating-session pills on cards, collapsed rows, the right sidebar's item block and the bell's rows; activation sets the search (a value with a space, quote or backslash quoted and escaped) and opens `/inbox?q=` with the first match focused.
+    - [ ] The bell's list shows the search with Clear search, which also drops `?q=` on `/inbox`; Next beside the bell walks the matches.
+    - [ ] The search field keeps every keystroke across its debounce; Enter applies at once, Escape clears.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: the TypeScript matcher agrees with the shared case table
+      file: webui/shared/src/viewmodel/inbox-search.test.ts
+      description: The TypeScript matcher answers every case of the shared table the Rust matcher's test reads.
+      status: pending
+    - test_name: inbox page search, scoped Back/Next and the empty match
+      file: webui/app/src/pages/inbox/__tests__/inbox-page-vm.test.ts
+      description: The cards and the walk are the matches in the server's order; Next/Back and `j`/`k` step over the rest; a search nothing matches is the empty match; a card that stops matching keeps its slot until applied.
+      status: pending
+    - test_name: inbox page search through the View
+      file: webui/app/src/pages/inbox/__tests__/inbox-page.test.tsx
+      description: "k of M matching" follows Back/Next; the empty match offers Clear search; a pill in a card sets `tag:`/`session:` and focuses the first match, not its own card; Enter and Space on a pill are the pill's own; typing across the debounce keeps every keystroke, Enter applies at once, Escape clears, and a search set from outside shows in the field.
+      status: pending
+    - test_name: the bell's list searches by tag or session
+      file: webui/app/src/components/common/__tests__/InboxNavigation.search.test.tsx
+      description: A pill in the bell's list opens `/inbox?q=…` on its first match; Clear search on `/inbox` drops `?q=` and keeps `item`, and elsewhere leaves the URL.
+      status: pending
+    - test_name: the session and tag pills
+      file: webui/app/src/components/inbox/__tests__/InboxIndicators.test.tsx
+      description: Each pill is a native `<button type="button">` Tab stop; activation sets `session:<id>` or `tag:<tag>` (quoted when spaced) and reaches neither the card nor a form; the active search's pill is pressed.
+      status: pending
+    #+end_src

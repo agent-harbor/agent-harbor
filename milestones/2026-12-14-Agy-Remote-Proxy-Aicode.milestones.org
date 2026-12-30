@@ -1,4 +1,4 @@
-#+TITLE: Antigravity Remote Agents (`aicode.googleapis.com`) and Remote Control through the Remote LLM Proxy (RLP-AREQ9) Milestones
+#+TITLE: Antigravity Remote Agents (`aicode.googleapis.com`) and Remote Control through the Remote LLM Proxy (RLP-REQ9) Milestones
 
 * Document
   :PROPERTIES:
@@ -7,16 +7,16 @@
   :manager: @agy-cloud-mgr
   :landing_branch: agents
   :next_steps: M1-M3 are complete and landed on agents (M3: bidirectional gRPC for agy's voice RPCs); the remaining operator step is the proxy CA rotation on macbook-2012 and the caSha256 update in dotfiles config/llm-proxy.json (see "Rollout" under M2), then a live agy --remote-agent check.
-  :executive_summary: Add aicode.googleapis.com to agy's intercepted remote-proxy host set with Google OAuth Bearer injection, admit Antigravity Remote Control RPCs on Cloud Code hosts, and verify HTTP/2 gRPC forwarding end-to-end so agy --remote-agent and agy --remote-control work under held-login remote-proxy mode without direct-agents opt-out (RLP-AREQ9).
+  :executive_summary: Add aicode.googleapis.com to agy's intercepted remote-proxy host set with Google OAuth Bearer injection, admit Antigravity Remote Control RPCs on Cloud Code hosts, and verify HTTP/2 gRPC forwarding end-to-end so agy --remote-agent and agy --remote-control work under held-login remote-proxy mode without direct-agents opt-out (RLP-REQ9).
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Close RLP-AREQ9 so agy --remote-agent (aicode.googleapis.com) and agy --remote-control (Cloud Code remote-instance RPCs) work seamlessly through Agent Harbor's remote LLM proxy in held-login mode.
-  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-AREQ1, RLP-AREQ9), [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]], [[file:../specs/Remote-LLM-Proxy-Coverage.md][Remote-LLM-Proxy-Coverage.md]], [[file:../specs/3rd-Party-Agents/AntiGravity-Cloud.md][AntiGravity-Cloud.md]]
+  :initiative_goals: Close RLP-REQ9 so agy --remote-agent (aicode.googleapis.com) and agy --remote-control (Cloud Code remote-instance RPCs) work seamlessly through Agent Harbor's remote LLM proxy in held-login mode.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] (RLP-REQ1, RLP-REQ9), [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]], [[file:../specs/Remote-LLM-Proxy-Coverage.md][Remote-LLM-Proxy-Coverage.md]], [[file:../specs/3rd-Party-Agents/AntiGravity-Cloud.md][AntiGravity-Cloud.md]]
   :END:
 
-  Requirements live in =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=) and
+  Requirements live in =specs/Remote-LLM-Proxy.md= (=RLP-REQ9=) and
   =specs/Remote-LLM-Proxy-Google-Logins.md=; this file plans and verifies
   their implementation.
 
@@ -80,7 +80,7 @@
 *** Deliverables
     - [X] Add a hermetic end-to-end test in =crates/llm-api-proxy/tests/= driving a real HTTP/2 gRPC request (including streaming / response trailers) to =aicode.googleapis.com= through =DeviceRelay= and =serve-remote= with a placeholder =agy-google= login, proving the upstream receives the real Bearer token and the client receives intact gRPC status/trailers without =401=. Fix any H2/gRPC framing, ALPN, or trailer-forwarding gap discovered in =relay.rs= or =server.rs=.
     - [X] Check whether =crates/llm-api-proxy/src/remote/injection.rs= / =google_login.rs= handles a missing =aicode= OAuth scope error cleanly (clear diagnostic pointing to re-importing a refreshed =agy= login rather than opaque failure).
-    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9= status), =specs/Remote-LLM-Proxy-Google-Logins.md=, =specs/Remote-LLM-Proxy-Coverage.md=, and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to reflect the verified implementation, document the operational CA rotation step (=serve-remote rotate-ca= on =macbook-2012= + =caSha256= update in dotfiles =config/llm-proxy.json=), and close =issues/2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org= once all tests pass and land on =agents=.
+    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-REQ9= status), =specs/Remote-LLM-Proxy-Google-Logins.md=, =specs/Remote-LLM-Proxy-Coverage.md=, and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to reflect the verified implementation, document the operational CA rotation step (=serve-remote rotate-ca= on =macbook-2012= + =caSha256= update in dotfiles =config/llm-proxy.json=), and close =issues/2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org= once all tests pass and land on =agents=.
 
 *** Verification
     - test_name: e2e_remote_proxy_aicode_grpc_http2_injection
@@ -106,8 +106,8 @@
 
 *** Spec Changes
     - spec: specs/Remote-LLM-Proxy.md
-      sections: RLP-AREQ9
-      summary: aicode.googleapis.com is an optional CA host (a pre-RLP-AREQ9 CA refuses it with remote_proxy_ca_rotation_required and keeps serving the rest); gRPC trailers and te trailers are forwarded; bidirectional gRPC (agy's voice RPCs) is part of the requirement, planned in M3.
+      sections: RLP-REQ9
+      summary: aicode.googleapis.com is an optional CA host (a pre-RLP-REQ9 CA refuses it with remote_proxy_ca_rotation_required and keeps serving the rest); gRPC trailers and te trailers are forwarded; bidirectional gRPC (agy's voice RPCs) is part of the requirement, planned in M3.
       commits: e8915fab38
       approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
     - spec: specs/LLM-Request-Capture.md
@@ -126,7 +126,7 @@
       commits: e8915fab38
       approval: editorial
     - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
-      sections: Through the Remote LLM Proxy (RLP-AREQ9)
+      sections: Through the Remote LLM Proxy (RLP-REQ9)
       summary: Describes how agy --remote-agent and Remote Control are served, the CA rotation and scope steps, and voice as planned in M3, replacing the bug report.
       commits: e8915fab38
       approval: editorial
@@ -168,7 +168,7 @@
     - [X] Stream HTTP/2 request DATA frames upstream as they arrive in =crates/llm-api-proxy/src/mitm.rs= (=handle_h2_request=) for gRPC requests, so a full-duplex bidirectional call neither buffers its whole body nor hangs, with h2 flow-control capacity released as frames are forwarded and response trailers forwarded as in M2.
     - [X] Admit =JetskiRemoteAgentProxyService/StreamVoice=, =/StreamAudioTranscription= and =PredictionService/BidiGenerateContent= on =aicode.googleapis.com= in =crates/llm-api-proxy/src/remote/path_policy.rs= (remove the =TODO(M3)= refusals).
     - [X] Add a hermetic full-duplex bidirectional gRPC end-to-end test in =crates/llm-api-proxy/tests/remote_google_login.rs=: the server's reply 1 reaches the client before the client ends its request stream, then client message 2 is answered by reply 2 and the trailers, with a vacuity guard, a negative control and a falsifying mutation.
-    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=), =specs/LLM-Request-Capture.md= and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to verified, and close =issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=.
+    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-REQ9=), =specs/LLM-Request-Capture.md= and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to verified, and close =issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=.
 
 *** Verification
     - test_name: e2e_remote_proxy_aicode_grpc_bidirectional_streaming
@@ -189,7 +189,7 @@
 
 *** Spec Changes
     - spec: specs/Remote-LLM-Proxy.md
-      sections: RLP-AREQ9
+      sections: RLP-REQ9
       summary: Status: unary, server-streaming and bidirectional gRPC implemented and verified (M1-M3); agy's voice RPCs are served full duplex, minting methods and a missing aicode scope still refused on the request head.
       commits: f9a3eab3b7
       approval: editorial
@@ -199,7 +199,7 @@
       commits: f9a3eab3b7
       approval: approved 2026-12-16 by operator (relayed by fleet-campaign)
     - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
-      sections: Through the Remote LLM Proxy (RLP-AREQ9), item 6
+      sections: Through the Remote LLM Proxy (RLP-REQ9), item 6
       summary: Voice is served full duplex.
       commits: f9a3eab3b7
       approval: editorial

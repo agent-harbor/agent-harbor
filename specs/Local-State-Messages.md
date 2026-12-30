@@ -15,7 +15,7 @@ last_updated: 2026-10-26
 
 ## Messages
 
-Serves: DBISO-AREQ6, DBISO-AREQ7, DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ17.
+Serves: DBISO-REQ6, DBISO-REQ7, DBISO-REQ3, DBISO-REQ5, DBISO-REQ17.
 
 The wording below is normative up to the values. `<store>` is `daemon
 database` or `state database`. Every message is printed from one
@@ -113,7 +113,8 @@ Printed on stderr by a dev build when the release channel's default location
 of a store holds a database and the build is not under an explicit override
 (`AH_HOME`, `AH_DAEMON_DB_PATH`) or in a test process. A build from a
 workspace prints it once, when it creates its own store. A packaged dev build
-(its checkout id comes from a flake revision, as for the default Nix output)
+(it is a Nix build that was started for no worktree; ☐ until the id is resolved
+at start, every Nix build, whose id comes from a flake revision)
 prints it on every command, and `ah health` reports `warn` for it, because a
 packaged build beside release state is usually a host that should have been
 given `ah-release`
@@ -134,7 +135,7 @@ ah:   or name the account: --account <name>
 
 ## `ah health`
 
-Serves: DBISO-AREQ6, DBISO-AREQ11, DBISO-AREQ17.
+Serves: DBISO-REQ6, DBISO-REQ11, DBISO-REQ17.
 
 `ah health` classifies each store from a read-only connection and never
 creates, migrates, resets, repairs, imports into or stamps one. A **Local

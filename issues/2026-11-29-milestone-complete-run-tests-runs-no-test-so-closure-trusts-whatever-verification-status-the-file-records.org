@@ -64,10 +64,9 @@
   in every orchestrator instead of trusting an agent" (same section)
   refuses when one of them fails.
 
-  The binding of a recorded status to a commit is not specified.
-  Proposed: a gate that does not run the tests says so in its output and
-  in its documentation, and does not present a recorded status as
-  measured.
+  =specs/CLI/milestone.md= now says which entries are rerun, that every
+  orchestrator and loop passes the flag, and that only a person who
+  closes by hand may rely on the recorded statuses.
 
 * Evidence
 

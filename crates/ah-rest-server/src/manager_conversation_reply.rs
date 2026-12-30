@@ -154,6 +154,35 @@ fn post_system(state: &AppState, tenant: &str, conversation_id: &str, text: &str
     }
 }
 
+/// Records each routing decision of a conversation turn on the conversation
+/// (its `lineage`, `crate::manager_conversation_stream`), as the turn router
+/// makes it (`crate::manager_turn_router`).
+struct LineageRecorder {
+    state: AppState,
+    tenant: String,
+    conversation: String,
+    for_turn: u64,
+}
+
+impl ah_manager_agent::decision::TurnObserver for LineageRecorder {
+    fn serving(&self, session: &str, reused: bool) {
+        let entry = ah_rest_api_contract::areq_ledger::ConversationLineage {
+            session_id: session.to_string(),
+            role: ah_rest_api_contract::areq_ledger::LineageRole::Reply,
+            for_turn: self.for_turn,
+            reused,
+            at: Utc::now(),
+        };
+        if let Err(error) = self.state.config.manager_conversations.record_lineage(
+            Some(&self.tenant),
+            &self.conversation,
+            entry,
+        ) {
+            tracing::warn!(conversation = %self.conversation, %session, %error, "could not record the turn's routing decision");
+        }
+    }
+}
+
 /// Answer the conversation's last (operator) turn in the background, on the
 /// Manager of `tenant`, the organization the conversation belongs to
 /// (installed now when the tenant has none yet).
@@ -223,7 +252,29 @@ async fn reply(state: &AppState, tenant: &str, conversation_id: &str) {
     // the seed already holds and the spawn drops (`ManagerContextSource::spawn`).
     let prompt = format!("{role_prompt}\n\n{body}");
     let answered_seq = conversation.turns.last().map_or(0, |t| t.seq);
-    match setup.llm.converse(conversation_id, &prompt, &follow_up(&conversation)).await {
+    // The routing decision is recorded as soon as the Manager acts on it, so
+    // the conversation's stream names the serving session while it answers.
+    let observer = LineageRecorder {
+        state: state.clone(),
+        tenant: tenant.to_string(),
+        conversation: conversation_id.to_string(),
+        for_turn: conversation
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| turn.author == TurnAuthor::Operator)
+            .map_or(answered_seq, |turn| turn.seq),
+    };
+    match setup
+        .llm
+        .converse_observed(
+            conversation_id,
+            &prompt,
+            &follow_up(&conversation),
+            &observer,
+        )
+        .await
+    {
         Ok(reply) if !reply.text.trim().is_empty() => {
             if let Err(error) = state.config.manager_conversations.post_turn(
                 Some(tenant),

@@ -95,7 +95,7 @@
    (1–8) in an internal review record.
    Use =ah sandbox= and the test daemon. The original CLI spellings, setup
    commands and proposed test names are historical. The whole-filesystem
-   chroot check requires MACSB-AREQ4 and the signed FSKit app from
+   chroot check requires MACSB-REQ4 and the signed FSKit app from
    [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging BPP-M4]].
    Keep the other checks runnable separately.
 
@@ -116,7 +116,7 @@
       description: Resolve bash and cat inside the sandbox, load the shim and exercise AF_UNIX fd_open, fstat, stat, copy-up and create without timeouts or path fallback. Verify branch-only writes, writable exceptions, blacklisted denial and read-only EROFS. Recheck T16.15.99 without Seatbelt, namespace_operations symlinks, Git socket routing and the recorded skips against current policy.
       status: pending
     - test_name: macos_overlay_chroot
-      description: After BPP-M4 and MACSB-AREQ4, verify the full FSKit view including Library/Logs, tools, interpose socket and private temp directory. A staging-root smoke run cannot satisfy this check.
+      description: After BPP-M4 and MACSB-REQ4, verify the full FSKit view including Library/Logs, tools, interpose socket and private temp directory. A staging-root smoke run cannot satisfy this check.
       status: pending
 
 ** MACINT-M2: Harden daemon lifecycle and failure handling

@@ -1234,6 +1234,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         blocking_live: false,
         question_payload: None,
         rotation: None,
+        tags: Vec::new(),
     }
 }
 
@@ -2796,7 +2797,7 @@ fn a_login_or_approval_wait_carries_its_request() {
 }
 
 /// An ended turn carries the agent's last message of the turn, which the
-/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-AREQ2,
+/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-REQ2,
 /// `specs/REST-Service/API.md` § Inbox, `lastMessage`).
 #[test]
 fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
@@ -3372,6 +3373,7 @@ fn feedback_request(
         since,
         question: format!("question {request_id}"),
         origin,
+        tags: Vec::new(),
     }
 }
 

@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne insturction scroller -->
+<!-- cspell:words implemened shtouch ellipsized requirement requirements coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne insturction scroller -->
 
 # The activity feed (GUI) — specification
 
@@ -19,7 +19,7 @@ scenario — the recordings `claude_code_all_events`, `codex_all_events`,
 session — in each GUI style, the spacing settings, a 2,000-call session)
 and the task page's `Pages/TaskDetails` stories. The rows are the
 presentation rows of [Activity-Feed-Presentation.md](../../Activity-Feed-Presentation.md)
-(`presentActivity`, AFP-AREQ1..6).
+(`presentActivity`, AFP-REQ1..6).
 
 This document began as the brief of three alternative feed styles
 (compact log, chat, document), prototyped in Storybook and reviewed in
@@ -105,7 +105,7 @@ operator's words and the dropped styles are Appendix A.
   unnamed or unknown tiers) — a solid ring; small (Haiku, `mini`, `nano`,
   `flash`, `lite`, `small`) — a dashed ring. Derived from the model id; the
   same 18 px box and 1 px ring width in every case, both variants. **Two interchangeable
-  variants:** the specs disagree on brand artwork (TDP-AREQ23 asks for "the
+  variants:** the specs disagree on brand artwork (TDP-REQ23 asks for "the
   logo of its model's family"; Account-Limits-Dashboard.md AL44 forbids "a
   provider's logo or other brand artwork" and uses monogram badges — see
   [spec-audit.md](spec-audit.md)), so the mark is a fixed 18 px circle whose
@@ -125,12 +125,12 @@ operator's words and the dropped styles are Appendix A.
   the label beside it for `self` (FEED-16, FEED-5).
 - **FST-11** Model attribution per event: the row's `model` (the model
   serving the session then); a sub-agent shows its own model when its
-  events name one. No hard-coded names (TDP-AREQ24).
+  events name one. No hard-coded names (TDP-REQ24).
 
 ### 1.3 Row kinds every style styles
 
 Every style renders each kind below, at each verbosity (Summary, Default,
-Detailed, Everything; AFP-AREQ4) — the prototypes take `verbosity` as an
+Detailed, Everything; AFP-REQ4) — the prototypes take `verbosity` as an
 arg:
 
 | Kind                                 | Source rows (`presentActivity`)               |
@@ -148,7 +148,7 @@ arg:
 | Technical row, LLM request           | `technical`                                   |
 | Hero (running row), fork-dimmed rows | any row with `state: running`; prototype arg  |
 
-- **FST-12** Every kind keeps every fact of today reachable (AFP-AREQ1):
+- **FST-12** Every kind keeps every fact of today reachable (AFP-REQ1):
   groups and hidden markers expand on click; clamped output says
   `… +N lines` on the last shown line.
 - **FST-13** A command is shown once (FEED-23); its output's size goes on
@@ -485,7 +485,7 @@ some sort"
   reaches the top it replaces the previous one (sticky section headers);
   while the message itself is visible at the top, no copy is shown. A
   click (or Enter on focus) scrolls to that message and expands it.
-  **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
+  **Order:** outstanding feedback items (questions, approvals; TDP-REQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
   directly under them, both fully visible, never overlapping. An open
   question grows in place ([feedback.md](feedback.md) FB-26, FB-27), in
@@ -777,7 +777,7 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   Defined once in `webui/app/src/app.css`: `--content-prose-size` 14 px
   / `--content-prose-line` 1.55 and `--content-code-size` 12.5 px /
   `--content-code-line` 1.5. Prose: the activity feed, production's markdown
-  (`.ah-markdown`: the feed's turns, the index), the composer, AREQ card
+  (`.ah-markdown`: the feed's turns, the index), the composer, requirement card
   bodies (summary, criteria, their editor). Code: the activity feed's code,
   output and diffs (`CodeLines`, `--fd-code-size`), markdown code blocks,
   production's feed output (`ActivityRows`) and the changes pane's diffs
@@ -785,7 +785,7 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   times — keeps its smaller sizes.
   _Check:_ a diff line in the changes pane, a feed output line and a
   fenced code block in agent prose have the same computed font size
-  (12.5 px); the composer, chat prose and an AREQ body have 14 px.
+  (12.5 px); the composer, chat prose and a requirement body have 14 px.
 
 - **FST-B-47 "RAW LLM" is now "LLM".** "Let's shorter RAW LLM to just
   LLM." Every user-visible label says **LLM**: the centre view switch
@@ -901,7 +901,7 @@ commands`;
   lines/paragraphs in the compact mode (we can also have a configuration
   knob for it)". The activity feed's vertical rhythm comes from three
   variables on its root, set by a per-GUI-style personal setting,
-  `ui.activity.styles.<style>.spacing` (ETS-AREQ16; ☐ production has no
+  `ui.activity.styles.<style>.spacing` (ETS-REQ16; ☐ production has no
   store or Settings control for it yet, so the feed's `spacing` prop, set
   by the `Components/TaskDetails/ActivityFeed` stories, stands in):
 
@@ -970,7 +970,7 @@ anymore as well"
   between top-level rows and the dimming after a fork (M8), the running
   session's Stop at the end of the feed (`hero-stop-button`), Jump to
   latest (the small round button in the bottom-right corner with the
-  unseen count, [FEED-51](activity-feed.md)), the seek to a moment (TDP-AREQ7), a polite announcement of new
+  unseen count, [FEED-51](activity-feed.md)), the seek to a moment (TDP-REQ7), a polite announcement of new
   rows. The e2e test ids the feed's surfaces carry are kept
   (`activity-timeline`, `activity-timeline-scroll-container`,
   `jump-to-latest-button`, `loading-indicator`).
@@ -979,7 +979,7 @@ anymore as well"
   `fm3-thought-link.test.tsx`, `SharedSessionView.test.tsx`.
 - **FST-B-55 A long session is a virtual list.** From 150 top-level rows
   only the rows near the viewport are in the DOM, between two spacers,
-  measured as they render (the shared `createRowVirtualizer`, TDP-AREQ7's
+  measured as they render (the shared `createRowVirtualizer`, TDP-REQ7's
   "the GUI feed is virtualized"); a seek is an index lookup and a scroll.
   The bound holds for expanded rows too: the members of an expanded Compact
   group (FST-B-18) and the entries of an unfolded Executive turn
@@ -999,13 +999,27 @@ anymore as well"
   16.7 ms, p95 32 ms).
   _Check:_ `activity-feed.test.tsx` (a 5,000-event session renders a
   bounded number of rows; a seek lands on its row).
+- **FST-B-58 Search within the session.** Ctrl+F or `/` in the feed opens
+  the search bar of POP-33
+  ([modals-and-popups.md](modals-and-popups.md)). It matches over all of
+  the session's events: the members of collapsed groups and the rows that
+  the current GUI style or verbosity hides count too. Each match has a
+  stable id (the event id and its offset). Moving to a match expands its
+  group and any clamped text that holds the match, scrolls its row into the
+  virtual list's window, and highlights the match with the token. For a
+  hidden row it reveals the hidden run in place, as "Show hidden events
+  here" does (AFP-REQ2); the GUI style does not change. Escape closes the
+  bar and returns focus to the row it came from. "N of M" counts matches, not rows.
+  ☐ Planned:
+  [WBG-M16](../../../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org).
 - **FST-B-56 No "chat", no prototypes.** The feed is "the activity feed":
   no identifier, class, story title or spec says chat; every class and
   custom property has the `af-` prefix (the GUI style control keeps
   `gsc-`); the prototype frame, renderer registry, the `Prototypes/Feed
 Styles` stories, the timeline's card view (`ActivityTimeline`,
   `ActivityRows`, `HeroCard`, the per-type cards the feed no longer
-  draws, the timeline search overlay, `AgentActivity`) are deleted.
+  draws, the timeline search overlay, `AgentActivity`) are deleted; the
+  feed's search is FST-B-58.
   `withProvenPipeBytes` (FST-B-53) is a stories-only stand-in.
 
 ### 3.14 The pending fork (2026-11-25)
@@ -1035,7 +1049,7 @@ on screen. We can integrated the label in a better way with the
 instructions card to make sure it looks good when sticked to both edges".
 
 - **FST-B-57 The pending fork's place: the inline fork composer.** The
-  page holds at most one pending fork (TDP-AREQ7); the feed draws it from
+  page holds at most one pending fork (TDP-REQ7); the feed draws it from
   the host's `forkCardId` (the card the fork follows) and owns no fork
   state of its own. Where the fork starts (the branch insertion point after
   that card), the point's hover-only "Fork here" gives way to the slot the
@@ -1087,7 +1101,7 @@ instructions card to make sure it looks good when sticked to both edges".
 
 ## 4. Anti-patterns (in addition to FEED §8)
 
-- A style that wins vertical economy by hiding facts (AFP-AREQ1) or by
+- A style that wins vertical economy by hiding facts (AFP-REQ1) or by
   shrinking text below 11 px.
 - Bubbles for every agent tool call (chat style); margins that eat the
   measure below 560 px (document style); rails as the only author cue
@@ -1210,7 +1224,7 @@ _Check:_ line says.
 - **FST-24 Every entry expands, step by step.** Every entry of every kind
   (group members included) has a disclosure: a real button with a ≥ 24 ×
   24 px target, `aria-expanded`, Enter / Space to step, Escape to
-  collapse. Each step reveals more, locally to that entry (AFP-AREQ1):
+  collapse. Each step reveals more, locally to that entry (AFP-REQ1):
   1. **rest**: the entry as the level shows it (clamped output, one-line
      group, one-line thought);
   2. **open**: the full text: the full message or thought, the full
@@ -1224,7 +1238,7 @@ _Check:_ line says.
      The step is visible on the entry (`data-fd-level`, and the disclosure's
      label says what the next step shows: "Show details", "Show raw event").
      _Check:_ in each recording, stepping every entry to raw reaches every
-     event of the session (the AFP-AREQ1 completeness test); the `expanded`
+     event of the session (the AFP-REQ1 completeness test); the `expanded`
      capture shows one entry at details + raw.
 - **FST-25 Nothing the production feed can reveal becomes unreachable.**
   The facts of an entry include, whenever the events carry them: the tool
@@ -1562,7 +1576,7 @@ style, `composite-{current,chat,document}.jpg`; round 2 in
   turns)?
 - Provider marks: plain glyphs/monograms (the prototype default, consistent
   with AL44's "never a provider's logo") or the providers' own logos (as
-  TDP-AREQ23 says; licensing / brand guidelines)? One decision for every
+  TDP-REQ23 says; licensing / brand guidelines)? One decision for every
   surface (feed, model chip, account limits).
 - Should model tier (Opus/Sonnet/Haiku) be visible on the mark (ring,
   tick), or only in the tooltip?

@@ -2,7 +2,7 @@
 
 > **Status:** Operator decisions of 2026-11-06, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-06-WebUI-Task-Page-Perf.milestones.org`](../milestones/2026-11-06-WebUI-Task-Page-Perf.milestones.org).
-> Related: [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1 instant Next, TDP-AREQ16 sidebars across view switch).
+> Related: [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-REQ1 instant Next, TDP-REQ16 sidebars across view switch).
 
 The operator opened a session on the hub from a MacBook on the same LAN and
 reported slow loading:
@@ -15,7 +15,7 @@ and, after an error:
 
 > "'Try again' after an error also reloaded slowly."
 
-The requirements below are numbered `PLB-AREQ1` to `PLB-AREQ6`. Each has a
+The requirements below are numbered `PLB-REQ1` to `PLB-REQ6`. Each has a
 design and an observable check. The quoted words are the operator's.
 
 ## Measured baseline
@@ -34,14 +34,14 @@ Known from the code, before measurement:
   `etag` handling is in the workflow SDK handlers), so a revisit always
   downloads the full body.
 - The page keeps no client cache of session details across page loads. A warm
-  page (TDP-AREQ1) is kept mounted only while the app is open; a full reload or
+  page (TDP-REQ1) is kept mounted only while the app is open; a full reload or
   a retry after an error fetches everything again.
 - The history sidebar query runs on the same page load as the session detail
   and the activity events. Its step-up check (SDS6, `stepUpRequirement`) runs
   before any history is served, so it sits on the critical path of the sidebar
   but not of the header.
 
-## PLB-AREQ1: First meaningful content within 300 ms on the LAN
+## PLB-REQ1: First meaningful content within 300 ms on the LAN
 
 The page shows its header and either the terminal snapshot or the activity
 timeline within 300 ms of navigation start, measured from a client on the LAN
@@ -59,7 +59,7 @@ to the hub.
   300 ms (p75 of five loads). The same test runs against the real hub in the
   measurement job; the threshold does not change between the two.
 
-## PLB-AREQ2: Shell first, then the terminal, then the sidebars; nothing waits on the slowest request
+## PLB-REQ2: Shell first, then the terminal, then the sidebars; nothing waits on the slowest request
 
 The page renders in this order, and each stage paints as soon as its own data
 is in, without waiting for any later stage:
@@ -75,12 +75,12 @@ is in, without waiting for any later stage:
 - _Design:_ no stage reads the result of a later stage. The sidebar queries
   are issued after the first content has been requested, not before, and a
   slow or failed sidebar request shows that sidebar's own loading or stale
-  state (TDP-AREQ12), never blocking the centre column.
+  state (TDP-REQ12), never blocking the centre column.
 - _Observed:_ a Playwright test records the order of the first paint of each
   stage and fails if the centre column waits for a request issued by the
   sidebar, or if the shell waits for any request.
 
-## PLB-AREQ3: Conditional requests against the hub
+## PLB-REQ3: Conditional requests against the hub
 
 Session details and history pages carry a strong `ETag`. A client that has a
 copy sends `If-None-Match`, and a revisit whose data has not changed gets
@@ -89,7 +89,7 @@ copy sends `If-None-Match`, and a revisit whose data has not changed gets
 - _Rationale:_ the operator: "It should be hitting some caches."
 - _Design:_ the ETag is a digest of the response's content, so a change in
   any field of the body changes it. The hub's session and history handlers
-  compute it; the client keeps the ETag next to the cached body (PLB-AREQ4)
+  compute it; the client keeps the ETag next to the cached body (PLB-REQ4)
   and sends it back on the next read. A `304` answers with the cached body,
   which is the same bytes the server would have sent.
 - _Observed:_ a server test requests a session detail twice with
@@ -97,7 +97,7 @@ copy sends `If-None-Match`, and a revisit whose data has not changed gets
   a changed session returns `200` with a new ETag. The Playwright perf test
   counts the `304` responses on a revisit.
 
-## PLB-AREQ4: An in-memory client cache makes revisits and Next instant
+## PLB-REQ4: An in-memory client cache makes revisits and Next instant
 
 Session details, activity events and history pages are kept in memory per
 session for the life of the app. A revisit or a Next press paints from the
@@ -105,25 +105,25 @@ cache at once and revalidates in the background (stale while revalidate); the
 network result replaces the cached copy only when it differs.
 
 - _Rationale:_ the operator asked for "an in-memory client cache so revisits and
-  Next are instant." TDP-AREQ1 already keeps warm pages mounted; this covers
+  Next are instant." TDP-REQ1 already keeps warm pages mounted; this covers
   the pages that were not warm.
 - _Design:_ one cache owned by the app's session services, keyed by viewer,
   session id and query, so one viewer's entries never paint for another.
   Entries hold the body, its ETag and the time it was read. The cache is
   bounded (least recently used) and is cleared on sign-out; a `403` or an
   unanswered step-up challenge removes the refused workspace's entries
-  (TDP-AREQ12 in
-  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md#tdp-areq12-the-sessions-sidebar-never-silently-empties)).
+  (TDP-REQ12 in
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md#tdp-req12-the-sessions-sidebar-never-silently-empties)).
   A cache miss is the same request as today.
 - _Observed:_ a Playwright test visits session A, then B, then A again and
   asserts that the second visit to A paints its header within one frame and
   issues exactly one conditional request for A.
 
-## PLB-AREQ5: "Try again" after an error is no slower than a first load
+## PLB-REQ5: "Try again" after an error is no slower than a first load
 
-A failed read leaves the last good data on screen with a stale notice (TDP-AREQ12).
+A failed read leaves the last good data on screen with a stale notice (TDP-REQ12).
 "Try again" reissues only the failed reads, reuses the cache for the rest, and
-completes within the same budget as PLB-AREQ1.
+completes within the same budget as PLB-REQ1.
 
 - _Rationale:_ the operator: "'Try again' after an error also reloaded slowly."
 - _Design:_ the retry does not reload the page, does not clear the cache and
@@ -131,13 +131,13 @@ completes within the same budget as PLB-AREQ1.
   their ETag.
 - _Observed:_ a Playwright test makes the session read fail once, clicks "Try
   again" and asserts that only that read is repeated and that the header
-  returns within the PLB-AREQ1 budget.
+  returns within the PLB-REQ1 budget.
 
-## PLB-AREQ6: The history step-up must not add latency to the sidebar it guards
+## PLB-REQ6: The history step-up must not add latency to the sidebar it guards
 
 The history read budget and its step-up (SDS6) are measured, and the page
 reports how much latency the step-up adds. If the step-up is on the critical
-path of the first content, it moves to the sidebar, as PLB-AREQ2 requires.
+path of the first content, it moves to the sidebar, as PLB-REQ2 requires.
 
 - _Rationale:_ the operator asked whether "the history read budget's step-up
   adds latency." The answer is a measured number, not an assumption.
@@ -149,7 +149,7 @@ path of the first content, it moves to the sidebar, as PLB-AREQ2 requires.
   load on the hub. The perf test fails if the step-up delays the first content
   of the page.
 
-## PLB-AREQ7: Origin-relayed panels never hold the page, and fail fast
+## PLB-REQ7: Origin-relayed panels never hold the page, and fail fast
 
 The changed files, the snapshot list, the diff, the participants and the
 per-file diff of a session are answered by the machine running it, relayed by
@@ -193,7 +193,7 @@ this session did not answer'}`. The page waits on them."
   still render. Unit tests in `lib/__tests__/relayed-panel.test.ts` cover the
   pending, failed, stale and cleared states.
 
-## PLB-AREQ8: The sidebar state lives above the page
+## PLB-REQ8: The sidebar state lives above the page
 
 The operator, 2026-11-06: "The sidebar state is forgotten on the page's periodic
 self-refresh and when switching tasks." The sidebar state is the files sidebar's
@@ -206,7 +206,7 @@ another task and back, and a reload of the tab.
   `sessionStorage` under `ah.taskDetails.sidebarState`, bounded to the 50 most
   recently changed sessions, and read back defensively: a malformed or blocked
   storage starts empty and never fails the page.
-- _Scope:_ the task list's open or closed state stays app-wide, as TDP-AREQ1
+- _Scope:_ the task list's open or closed state stays app-wide, as TDP-REQ1
   requires for the pages kept mounted; it is not per session.
 - _Not yet:_ the read-only file open in the files sidebar is not restored after
   a remount. It is outstanding in the milestone ledger.
@@ -220,9 +220,9 @@ another task and back, and a reload of the tab.
 - The hub's ETag handlers belong to the REST server; the client cache and the
   progressive ordering belong to the WebUI task-details page.
 - The sidebar state rule (view switches leave the sidebars alone) is
-  TDP-AREQ16 and is not part of this budget.
+  TDP-REQ16 and is not part of this budget.
 
-## PLB-AREQ9: No infinite animation runs on an idle page
+## PLB-REQ9: No infinite animation runs on an idle page
 
 The operator, 2026-11-06, measuring the hub with Chrome 156 and an idle tab: the
 dashboard ran 18 infinite pulse animations and used about 8 % renderer CPU
@@ -236,7 +236,7 @@ while idle. The same kind of animation delayed the terminal echo (R26).
   motion still caps them. The measured idle CPU is the Playwright job's
   (milestone M3), not this unit test.
 
-## PLB-AREQ10: An idle page sends few requests
+## PLB-REQ10: An idle page sends few requests
 
 The operator, 2026-11-06, on the hub: an idle task page made about 120 API
 requests in 30 s. The approval, domain-approval, suggestion and login-request

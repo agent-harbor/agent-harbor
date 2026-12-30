@@ -38,7 +38,7 @@ const NON_DESIGN_SECTIONS: &[&str] = &[
     "References",
 ];
 
-const AREQ_SECTION: &str = "Authoritative requirements";
+const AREQ_SECTION: &str = "Requirements";
 const NAMESPACE: &str = "CLK";
 
 fn spec_path() -> PathBuf {
@@ -82,7 +82,7 @@ fn sections(text: &str) -> Vec<Section> {
     out
 }
 
-/// Parse a Serves line: `_Serves: CLK-AREQ1, CLK-AREQ3._`. `None` when the
+/// Parse a Serves line: `_Serves: CLK-REQ1, CLK-AREQ3._`. `None` when the
 /// line is not a Serves line at all; `Err` when it is one but malformed.
 fn parse_serves(line: &str) -> Option<Result<Vec<u32>, String>> {
     let line = line.trim();
@@ -95,11 +95,11 @@ fn parse_serves(line: &str) -> Option<Result<Vec<u32>, String>> {
         let item = item.trim();
         let Some(n) = item
             .strip_prefix(NAMESPACE)
-            .and_then(|r| r.strip_prefix("-AREQ"))
+            .and_then(|r| r.strip_prefix("-REQ").or_else(|| r.strip_prefix("-AREQ")))
             .and_then(|n| n.parse::<u32>().ok())
         else {
             return Some(Err(format!(
-                "not a {NAMESPACE}-AREQ id: {item:?} in {line:?}"
+                "not a {NAMESPACE}-REQ id: {item:?} in {line:?}"
             )));
         };
         ids.push(n);
@@ -127,7 +127,8 @@ fn check(text: &str) -> Vec<String> {
         }
         if let Some(n) = section
             .title
-            .strip_prefix(&format!("{NAMESPACE}-AREQ"))
+            .strip_prefix(&format!("{NAMESPACE}-REQ"))
+            .or_else(|| section.title.strip_prefix(&format!("{NAMESPACE}-AREQ")))
             .and_then(|r| r.split(':').next())
             .and_then(|n| n.parse::<u32>().ok())
         {
@@ -136,7 +137,7 @@ fn check(text: &str) -> Vec<String> {
     }
     if areqs.is_empty() {
         problems.push(format!(
-            "no `### {NAMESPACE}-AREQ<n>:` headings under `## {AREQ_SECTION}`"
+            "no `### {NAMESPACE}-REQ<n>:` headings under `## {AREQ_SECTION}`"
         ));
     }
 
@@ -171,7 +172,7 @@ fn check(text: &str) -> Vec<String> {
                     for n in ids {
                         if !areqs.contains(&n) {
                             problems.push(format!(
-                                "section {:?} (line {}) serves {NAMESPACE}-AREQ{n}, which the spec does not define",
+                                "section {:?} (line {}) serves {NAMESPACE}-REQ{n}, which the spec does not define",
                                 section.title, section.line
                             ));
                         }
@@ -182,7 +183,7 @@ fn check(text: &str) -> Vec<String> {
         }
         if !found {
             problems.push(format!(
-                "design section {:?} (line {}) has no `_Serves: {NAMESPACE}-AREQ<n>._` line",
+                "design section {:?} (line {}) has no `_Serves: {NAMESPACE}-REQ<n>._` line",
                 section.title, section.line
             ));
         }
@@ -192,9 +193,7 @@ fn check(text: &str) -> Vec<String> {
     }
     for n in &areqs {
         if !served.contains_key(n) {
-            problems.push(format!(
-                "{NAMESPACE}-AREQ{n} is served by no design section"
-            ));
+            problems.push(format!("{NAMESPACE}-REQ{n} is served by no design section"));
         }
     }
     problems
@@ -247,28 +246,28 @@ fn test_spec_areq_coverage_checker_rejects_violations() {
     );
 
     // 2. A Serves line names a requirement that does not exist.
-    let unknown = text.replacen(first, &first.replacen("._", ", CLK-AREQ999._", 1), 1);
+    let unknown = text.replacen(first, &first.replacen("._", ", CLK-REQ999._", 1), 1);
     assert!(
         check(&unknown)
             .iter()
-            .any(|p| p.contains("CLK-AREQ999, which the spec does not define")),
+            .any(|p| p.contains("CLK-REQ999, which the spec does not define")),
         "an unknown requirement id went unnoticed"
     );
 
-    // 3. No design section serves CLK-AREQ8 any more.
+    // 3. No design section serves CLK-REQ8 any more.
     let mut unserved = String::new();
     for line in text.lines() {
-        if line.trim_start().starts_with("_Serves:") && line.contains("CLK-AREQ8") {
+        if line.trim_start().starts_with("_Serves:") && line.contains("CLK-REQ8") {
             let ids: Vec<&str> = line
                 .trim()
                 .trim_start_matches("_Serves:")
                 .trim_end_matches("._")
                 .split(',')
                 .map(str::trim)
-                .filter(|id| *id != "CLK-AREQ8")
+                .filter(|id| *id != "CLK-REQ8")
                 .collect();
             let replacement = if ids.is_empty() {
-                "CLK-AREQ1".to_string()
+                "CLK-REQ1".to_string()
             } else {
                 ids.join(", ")
             };
@@ -279,7 +278,7 @@ fn test_spec_areq_coverage_checker_rejects_violations() {
         }
     }
     assert!(
-        check(&unserved).iter().any(|p| p == "CLK-AREQ8 is served by no design section"),
+        check(&unserved).iter().any(|p| p == "CLK-REQ8 is served by no design section"),
         "an unserved requirement went unnoticed"
     );
 

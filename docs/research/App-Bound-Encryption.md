@@ -640,7 +640,7 @@ still succeeds but needs a technique endpoint security products watch for
    the bindings Agent Harbor already has.
 5. **Defer O9 and O10**: both are strong and large; revisit O9 when Windows
    support targets 24H2-class hardware.
-6. **Say plainly in `ah doctor` what each platform achieves** (KC-AREQ1): on
+6. **Say plainly in `ah doctor` what each platform achieves** (KC-REQ1): on
    Windows and Linux without O3, a same-user process can read the history
    key.
 

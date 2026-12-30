@@ -22,7 +22,7 @@ Profiles are ordinary configuration. They live in files and in the
 merge by the ordinary precedence, honour non-overridable pins and report
 provenance. There is no profile-specific storage or merge logic.
 
-Serves: SBP-AREQ1, SBP-AREQ2, SBP-AREQ3 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements)).
+Serves: SBP-REQ1, SBP-REQ2, SBP-REQ3 ([Sandbox-Profiles.md § Requirements](../Sandbox-Profiles.md#requirements)).
 
 ## Configuration representation
 
@@ -61,14 +61,14 @@ Fields:
 | `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
 | `home` (☐ proposed, KBR-M12)                                          | `launcher` \| `own`                             | `launcher`              |
 | `nix-daemon` (☐ proposed, KBR-M12)                                    | `host` \| `untrusted` \| `hidden`               | `host`                  |
-| `start-sessions` (☐ planned, SBP-AREQ8)                               | `refused` \| `sub-sessions` \| `allowed`        | `sub-sessions`          |
-| `steer-sessions` (☐ planned, SBP-AREQ8)                               | `refused` \| `sub-sessions` \| `allowed`        | `refused`               |
-| `session-profiles` (☐ planned, SBP-AREQ8)                             | profile names                                   | `[]`                    |
+| `start-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `sub-sessions`          |
+| `steer-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `refused`               |
+| `session-profiles` (☐ planned, SBP-REQ8)                              | profile names                                   | `[]`                    |
 | every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
 
 `start-sessions`, `steer-sessions` and `session-profiles` decide what the
 workload may do with other sessions
-([SBP-AREQ8](../Sandbox-Profiles.md#sbp-areq8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
+([SBP-REQ8](../Sandbox-Profiles.md#sbp-req8-whether-a-sandboxed-agent-may-start-or-steer-sessions-is-a-permission-of-its-profile)).
 A name in `session-profiles` that no trusted layer defines is a validation error.
 
 ☐ Proposed (KBR-M12, [Key-Broker.md § What restricts a session](Key-Broker.md#what-restricts-a-session)).
@@ -152,7 +152,7 @@ configuration (`extends = "default-tight"`, `network = "allowlist"`,
 
 ## Resolution
 
-Serves: SBP-AREQ1, SBP-AREQ2.
+Serves: SBP-REQ1, SBP-REQ2.
 
 1. **Scope.** A name resolves in the scope of the consumer: the org, team,
    workspace and repository the launch belongs to. The same name may therefore
@@ -314,7 +314,7 @@ when it is saved, not when it first fires.
 
 ## Storage in the database
 
-Serves: SBP-AREQ2.
+Serves: SBP-REQ2.
 
 Database-held profiles are the **`sandbox-profiles` fragment** of the org,
 team, workspace and repo layers
@@ -327,7 +327,7 @@ fragment owns the `sandbox-profiles` subtree. No dedicated table exists. The
 
 ## Editing projections and write targets
 
-Serves: SBP-AREQ3.
+Serves: SBP-REQ3.
 
 A projection (the WebUI profile editor, the TUI settings dialog, the REST
 `sandbox-profiles` endpoints) edits profiles field by field. Before it saves, it

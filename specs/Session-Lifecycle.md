@@ -80,7 +80,8 @@ A `Session` wraps:
    currently backing the session.
 3. **A liveness/restore state** (below).
 4. **A resume recipe** — how to materialize a live handle from durable state, reusing
-   `SessionForker` / `AgentExecutor::import_session` and the per-agent resume flags.
+   `SessionForker` and the per-agent resume flags. The resumed process starts from the native
+   session file the forker wrote into the fork's workspace.
 5. **A unified `deliver(message)`** — the single entry point that routes push-vs-resume.
 
 ### Session State
@@ -117,7 +118,7 @@ Manager Agent, a channel adapter) sends a message into a session:
   (operator decision, 2026-12-08). The channel is the primary route for one agent's
   message to another; the terminal below is the fallback. What counts as an active channel,
   how the message travels in it (a class-3 `session.messaged` event) and its statuses are
-  [Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7. Until that
+  [Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-REQ7. Until that
   route is built, every live session takes the fallback.
 
   Otherwise there are two live transports, tried in this order:
@@ -291,6 +292,31 @@ interactively, waiting for input. The resumed process is a new `RunningAgent` ad
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
 
+**The session file a resume starts from.** The resumed process starts from the native session
+file `SessionForker` wrote into the fork's workspace: the launcher carries that one file into
+the home the agent runs in (`ah <agent> --resume-session-file`). The resume copies and packs
+nothing else from the workspace. A session whose agent has no adapter (`AgentExecutor`) is
+refused before any process starts.
+
+**Session archives.** `AgentExecutor::export_session` and `import_session` move an agent's state
+between homes as a gzip-compressed tar archive. Both go down from the home one directory at a
+time without following a symbolic link.
+
+- An export refuses a directory reached through a symbolic link, the home itself included.
+  Inside the directory it packs only directories and regular files with a single name, each
+  file read through a descriptor opened without following a link. Symbolic links, files with
+  another hard link and special files are left out, which is not an error. The archive is a new
+  file created exclusively: anything already at its path, a symbolic link included, fails the
+  export, and an export that fails removes the archive it created.
+- An import checks the whole archive before it writes anything. Only regular files and
+  directories whose paths stay inside the destination (no `..`, no absolute path) are accepted;
+  any other entry refuses the import and nothing is written. So do a path that appears twice and
+  a file where another entry needs a directory. What already stands in the destination is
+  checked before anything is written too: a link, file or special file where a directory goes,
+  or a directory or special file where a file goes, refuses the import. Each file is written as a new file and renamed over its
+  name, so whatever stood there, a symbolic link included, is replaced and never written
+  through.
+
 **The workspace a resume branches from.** A resumed session continues from its own workspace,
 never from the repository it was made from. The snapshot provider is the one that made the
 workspace when the session's recorded working-copy mode names it (`git_worktree` is the Git
@@ -409,8 +435,8 @@ path.
   session takes it then, not at the first terminal status it reads.
 
 **Preserving the session's `associated_account` across fork, crash restore, and resume** ✓
-(Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements),
-[`RAR-AREQ7`](Credentials-Management.md#authoritative-requirements);
+(Serves: [`RAR-REQ6`](Credentials-Management.md#authoritative-requirements),
+[`RAR-REQ7`](Credentials-Management.md#authoritative-requirements);
 Milestone: [`RAR4`](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)):
 Because LLM providers isolate prompt caches per account/organization
 ([Prompt Caching Across Providers and Agents](3rd-Party-Agents/Prompt-Caching.md)), every
@@ -489,12 +515,12 @@ Unix milliseconds so question and resume events within one second retain their o
 
 ## Every Session on the Lifecycle Feed (FES-M0)
 
-> **Status:** ✓ Requirements approved by the operator, 2026-11-26 (FES-AREQ9,
-> FES-AREQ10, and the answers to the two open questions below). Not
+> **Status:** ✓ Requirements approved by the operator, 2026-11-26 (FES-REQ9,
+> FES-REQ10, and the answers to the two open questions below). Not
 > implemented yet: FES-M2 of
 > `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it.
 >
-> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-REQ9 and FES-REQ10
 > approved; `session_removed` is emitted at server deletion; `manager` is its
 > own `originFrontEnd` value.
 >
@@ -506,11 +532,11 @@ Unix milliseconds so question and resume events within one second retain their o
 > hub.
 >
 > OPERATOR DECISIONS (2026-11-30, Note 716, relayed by the manager from
-> agent-upgrades): FES-AREQ9 and FES-AREQ10 approved as written. A
+> agent-upgrades): FES-REQ9 and FES-REQ10 approved as written. A
 > Manager-launched session's `originFrontEnd` reads `manager`. A deleted
 > direct session is dropped at server deletion (`session_removed` then).
 
-### FES-AREQ9: Every session appears live to every front-end, direct sessions included
+### FES-REQ9: Every session appears live to every front-end, direct sessions included
 
 ✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). A session started through any Agent Harbor surface, direct launches
 (`ah claude`, `ah <agent>` in a tmux pane) included, appears to every front-end that follows
@@ -521,7 +547,7 @@ its own terminal knows about is invisible work. Observed: with the WebUI open,
 starting `ah <agent>` in a tmux pane adds the session to the WebUI's list
 within one registration round trip, without a reload.
 
-### FES-AREQ10: A session shows the front-end it was started from
+### FES-REQ10: A session shows the front-end it was started from
 
 ✓ Approved (operator, 2026-11-26; confirmed as written, operator, 2026-11-30). Every session records the front-end it was started from, and any
 front-end can show it beside the session. Why: the operator tells apart work
@@ -542,14 +568,14 @@ lifecycle write: that write records a status event of the server's own in the
 session's recording, and a direct session's recording is its origin's, record
 for record, so such an event would take a sequence number the origin's next
 upload needs. A re-registration with an unchanged status publishes nothing.
-Serves: FES-AREQ9.
+Serves: FES-REQ9.
 
 **Removal.** A direct session is removed by the deletion that exists today:
 deleting it removes its `sessions` row and records the deletion for its origin
 to acknowledge (`ah-local-db` `deleted_direct_sessions`). The server publishes
 `session_removed` when it deletes the row, not when the origin acknowledges:
 front-ends follow the server's list, which no longer has the session. Serves:
-FES-AREQ9.
+FES-REQ9.
 
 **The originating front-end.** A session carries `originFrontEnd`, set once when
 the session is created and never changed: `cli` (an `ah` launcher in a
@@ -559,7 +585,7 @@ is stored on the session row, returned on every row of `GET /api/v1/sessions`
 and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
 ([REST-Service/API.md § Session Lifecycle Feed](REST-Service/API.md#session-lifecycle-feed-federated-remote-daemon-m2)).
 A session recorded before the field existed reads `unknown`; a front-end shows
-no label for it rather than guessing. Serves: FES-AREQ10.
+no label for it rather than guessing. Serves: FES-REQ10.
 
 _Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-26, awaiting the
 operator's approval):_ how a session learns its origin.
@@ -589,7 +615,7 @@ task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
 - **The launcher app.** The `ah-background` launcher (Slint) names
   `ah-background`, in the extension-id form, rather than a new built-in value.
   This is a provisional manager decision (Note 368, 2026-11-26, under
-  ACI-AREQ4), awaiting the operator's approval.
+  ACI-REQ4), awaiting the operator's approval.
 
 _Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27 at the manager's
 request, Note 418, awaiting the operator's approval):_ origins and front-end
@@ -631,7 +657,7 @@ with the session's `originFrontEnd` as its server reported it. A session the
 daemon holds itself is announced once, by its own store, even when it comes
 back through a server (a direct session the daemon registered with a hub).
 Relayed sessions are org-level, as the merged list shows them. Serves:
-FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
+FES-REQ9, FES-REQ10, and the operator direction of 2026-11-27.
 _Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
 
 **Decisions (operator, 2026-11-26; confirmed 2026-11-30).**

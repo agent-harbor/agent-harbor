@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Codex composer's ux-home contextwindowindicator drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
+<!-- cspell:words requirement requirements Codex composer's ux-home contextwindowindicator drafttaskcardview instructionscard launchoptionsmodal modelsdropdown recognisable savestatus taskdetails taskfeed voicepanel insturction -->
 
 # The instruction card — design brief
 
@@ -13,24 +13,24 @@ column, so it is reviewed with [activity-feed.md](activity-feed.md) and
 [modals-and-popups.md](modals-and-popups.md).
 
 **Implements:**
-[TDP-AREQ24](../../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)
+[TDP-REQ24](../../WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons)
 (the bottom row: GUI / TUI / LLM, the centred indicator group, the
 composer buttons, the model dialog, the drop order, the stable position),
-[TDP-AREQ4](../../WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal)
+[TDP-REQ4](../../WebUI-Task-Details-Page.md#tdp-req4-no-instructions-card-under-the-terminal)
 (only the bottom row in TUI and LLM; voice input and the read-back),
-[TDP-AREQ11](../../WebUI-Task-Details-Page.md#tdp-areq11-switching-gui-and-tui-is-a-visibility-swap)
+[TDP-REQ11](../../WebUI-Task-Details-Page.md#tdp-req11-switching-gui-and-tui-is-a-visibility-swap)
 and
-[TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone)
+[TDP-REQ16](../../WebUI-Task-Details-Page.md#tdp-req16-switching-the-center-view-leaves-the-sidebars-alone)
 (a switch keeps the draft and the sidebars),
-[WPAR-AREQ1](../../WebUI-PRD.md#wpar-areq1) (spend and rate, the cost
-popup), [WPAR-AREQ2](../../WebUI-PRD.md#wpar-areq2) (the context pie and
-its breakdown), [WPAR-AREQ3](../../WebUI-PRD.md#wpar-areq3) (the runway and
+[WPAR-REQ1](../../WebUI-PRD.md#wpar-req1) (spend and rate, the cost
+popup), [WPAR-REQ2](../../WebUI-PRD.md#wpar-req2) (the context pie and
+its breakdown), [WPAR-REQ3](../../WebUI-PRD.md#wpar-req3) (the runway and
 Switch Account in the spend popup),
-[WUI-AREQ2](../../WebUI-PRD.md#wui-areq2-popups-stand-out-from-the-page)
+[WUI-REQ2](../../WebUI-PRD.md#wui-req2-popups-stand-out-from-the-page)
 (popups stand out),
 [Session-Viewer-Status-Bar.md → Segments](../../Session-Viewer-Status-Bar.md#segments)
 and [→ Popups](../../Session-Viewer-Status-Bar.md#popups) (the order and
-the popups shared with the TUI; SVSB-AREQ1, SVSB-AREQ11),
+the popups shared with the TUI; SVSB-REQ1, SVSB-REQ11),
 [Prevented-Halts-Metric.md](../../Prevented-Halts-Metric.md),
 [WebUI-PRD.md → Task Entry Card (InstructionsCard)](../../WebUI-PRD.md#task-entry-card-instructionscard)
 (the draft card of the dashboard and new-task page: agent selector,
@@ -94,7 +94,7 @@ its vital signs at a glance. Top workflows:
 ### 2.1 Frame
 
 - **CARD-1** On the task page the card is flush with the centre column
-  (`flush`: no rounding of its own, the one background, TDP-AREQ23); its
+  (`flush`: no rounding of its own, the one background, TDP-REQ23); its
   text area's control edge is the one boundary between it and the feed (no
   rule over it: a rule 9 px above the field doubled that edge;
   Design-System.md, "Borders"). Collapsed to its bottom row (CARD-4), where
@@ -118,14 +118,14 @@ its vital signs at a glance. Top workflows:
   is ≤ 104 px (today 123 px: a 3-row 54 px text area plus a 43 px bottom
   row); the text area grows with its content up to 40 % of the viewport
   height, then scrolls inside with the quiet scrollbar.
-- **CARD-4** In TUI and LLM the card is only its bottom row (TDP-AREQ4),
+- **CARD-4** In TUI and LLM the card is only its bottom row (TDP-REQ4),
   ≤ 40 px high; switching back restores the text area with the draft intact
-  (TDP-AREQ11), with no height animation under reduced motion.
+  (TDP-REQ11), with no height animation under reduced motion.
 
 ### 2.2 The view switch (left end)
 
 - **CARD-5** A segmented control of exactly three options, labelled
-  **GUI**, **TUI**, **LLM** (TDP-AREQ24), in that order, as one
+  **GUI**, **TUI**, **LLM** (TDP-REQ24), in that order, as one
   recognisable control (the shared `.segmented`): an edgeless track fill
   (≥ 1.2:1 against the surface under it), the selected segment filled with a
   distinct brand-tinted background, edged by a 1 px brand hairline (≥ 3:1
@@ -144,7 +144,7 @@ its vital signs at a glance. Top workflows:
   [LLM-Traffic-Sources.md](../../LLM-Traffic-Sources.md)) is a disabled
   segment that still shows its label and gives the reason in its tooltip;
   it never disappears.
-- **CARD-8** The verbosity control (GUI only; AFP-AREQ4), if it stays in
+- **CARD-8** The verbosity control (GUI only; AFP-REQ4), if it stays in
   this row, follows the switch as a compact non-native control (a menu
   button showing the level's name, or a small segmented control), ≤ 28 px
   high, and is the first item dropped (before the indicator group) when the
@@ -153,11 +153,11 @@ its vital signs at a glance. Top workflows:
 ### 2.3 The centred indicator group
 
 The order is model · spend · rate · context · halts prevented · changes
-recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
+recorded (TDP-REQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 `[ N halts prevented ]` `[ N changes recorded · S ]`.
 
 - **CARD-9** The group is centred in the row and its bounding box is the
-  same (± 1 px) in GUI, TUI and LLM at 1280, 1600 and 1920 (TDP-AREQ24
+  same (± 1 px) in GUI, TUI and LLM at 1280, 1600 and 1920 (TDP-REQ24
   stable position): the composer slot keeps its width in every view.
 - **CARD-10** **The group is visible at 1280 with both sidebars open.**
   Today it is hidden below a 540 px card and the card is 492 px at 1280, so
@@ -176,21 +176,21 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   list models (`pages-taskdetails--model-not-listed`) it is plain text, not
   a button, and does not look clickable (no hover fill, no pointer).
 - **CARD-13** **Spend and rate**: `$0.41` (or `~$0.41` estimated) and
-  `$1.80/h`, separately (WPAR-AREQ1), tabular figures; the rate is muted.
+  `$1.80/h`, separately (WPAR-REQ1), tabular figures; the rate is muted.
   **Context pie**: a 14–16 px pie whose fill shows occupancy, with the
   warning (≥ 60 %) and danger (≥ 80 %) colours **and** a shape cue at
   danger (a notch or outline), its figure only in the tooltip ("62 % of
-  200k context") (WPAR-AREQ2).
-- **CARD-14** Drop order as the card narrows (TDP-AREQ24): changes
+  200k context") (WPAR-REQ2).
+- **CARD-14** Drop order as the card narrows (TDP-REQ24): changes
   recorded first, then halts prevented, then the rate, then the whole group;
   the row never wraps, clips or overlaps (today at 1920 with halts the
   group overlaps the Attach and Record buttons: fails). The breakpoints
   are the code's container queries; the spec's figures (680 / 540 px) and
   the code's (960 / 740 / 600 / 540 px) must agree (spec audit).
 - **CARD-15** `N halts prevented` and `N changes recorded · S` have no
-  symbol before N (TDP-AREQ24), are shown only when their condition holds
-  (halts > 0; snapshots enabled, SVSB-AREQ1), and are buttons with a
-  tooltip naming what they open (the halts popup, SVSB-AREQ19; the
+  symbol before N (TDP-REQ24), are shown only when their condition holds
+  (halts > 0; snapshots enabled, SVSB-REQ1), and are buttons with a
+  tooltip naming what they open (the halts popup, SVSB-REQ19; the
   recorded-changes browser).
 
 ### 2.4 The popups and the model dialog
@@ -198,23 +198,23 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-16** Every popup (cost, context, account/runway inside cost) and
   the model dialog is anchored to its chip, opens upward (the card is at
   the bottom), stays inside the viewport at 900–1920 with ≥ 8 px margins,
-  and uses the shared popup surface (WUI-AREQ2, SVSB-AREQ11): one elevation,
+  and uses the shared popup surface (WUI-REQ2, SVSB-REQ11): one elevation,
   one border, one radius, one padding scale, one type scale with the other
   popups of the shell.
 - **CARD-17** **Cost popup** (`pages-taskdetails--multi-model-spend`):
   Show real cost toggle, real and API-equivalent figures, the rate with its
   sparkline, the breakdowns by role, token kind and account, and **By model,
-  with the sub-agents** (TDP-AREQ24). Section headings are one style
+  with the sub-agents** (TDP-REQ24). Section headings are one style
   (11–12 px small caps or semibold, ≥ 4.5:1), figures are right-aligned
   tabular, labels in the UI sans (today the popup is all mono, 11–12 px,
   with sub-lines in `--text-muted` under 4.5:1). Its height is ≤ 70 % of the
   viewport; longer content scrolls inside. The toggle is the shared
   checkbox/switch, not a native checkbox.
-- **CARD-18** **Context popup** (WPAR-AREQ2): the usage rows at once, then
+- **CARD-18** **Context popup** (WPAR-REQ2): the usage rows at once, then
   the files in context with line ranges, with loading, stale (Refresh),
   estimated (`~`) and error states; a progress bar or pie matching the chip.
   No story opens it today (see Missing).
-- **CARD-19** **Account / runway** inside the cost popup (WPAR-AREQ3):
+- **CARD-19** **Account / runway** inside the cost popup (WPAR-REQ3):
   the runway figure, the account rows and **Switch Account** as a real
   button; the account picker uses the shared list style.
 - **CARD-20** **Model dialog** (`pages-taskdetails--model-dialog`,
@@ -234,7 +234,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 ### 2.5 The composer controls and Go (right end)
 
 - **CARD-22** In GUI the right end holds, in this order: Attach, Record a
-  voice message, Launch options, then **Go** (TDP-AREQ24). Each icon button
+  voice message, Launch options, then **Go** (TDP-REQ24). Each icon button
   is ≥ 28 × 28 px (today 28 px: keep), uses the shared icon-button states
   (CARD-41) and has a tooltip and an accessible name. The options glyph is a
   recognisable icon (sliders or a gear), not the text glyph `≡`.
@@ -263,7 +263,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-27** **Recording a voice message**: the Record button shows the
   recording state by fill, glyph and an elapsed time (not only red), and
   a level meter or pulse that stops under reduced motion. The read-back
-  ([Voice-Read-Back.md](../../Voice-Read-Back.md), TDP-AREQ4) replaces the
+  ([Voice-Read-Back.md](../../Voice-Read-Back.md), TDP-REQ4) replaces the
   text area's content with the corrected transcript, corrections marked
   (underline plus colour), with OK and Cancel; `task-details-voicepanel--*`
   covers the panel's idle, listening, thinking and transcript states.
@@ -286,8 +286,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 
 - **CARD-30 Empty / idle:** placeholder, Go disabled (CARD-24).
 - **CARD-31 With text:** Go enabled; Shift+Enter inserts a newline, Enter
-  sends (hint in the status bar, TDP-AREQ21); Ctrl+Enter / ⌘+Enter sends and
-  stays on the new-conversation page (WHOME-AREQ10) and sends elsewhere. Go's
+  sends (hint in the status bar, TDP-REQ21); Ctrl+Enter / ⌘+Enter sends and
+  stays on the new-conversation page (WHOME-REQ10) and sends elsewhere. Go's
   tooltip names the keys ("Send (Enter)", or "Send and open (Enter) · Send
   and stay here (Ctrl+Enter / ⌘+Enter)").
 - **CARD-32 Submitting / unconfirmed / confirmed**
@@ -309,8 +309,8 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   only"), not only greyed.
 - **CARD-35 Blocked** (the agent waits on a question or approval): the card
   says that the agent waits on a question and links to it (the question row
-  at the top of the column, TDP-AREQ22); sending a message stays possible.
-- **CARD-36 Fork mode** (`--fork-mode`, TDP-AREQ7): while a fork is
+  at the top of the column, TDP-REQ22); sending a message stays possible.
+- **CARD-36 Fork mode** (`--fork-mode`, TDP-REQ7): while a fork is
   pending the card stands in the feed at the fork point: Fork here moves
   this card (the same instance, moved and not remounted, so the draft, the
   attachments and the caret come along, and focus stays in it) into the
@@ -376,7 +376,7 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
   type-to-filter and arrow keys; the remove-draft `×` is ≥ 24 px and asks
   nothing (undo toast) or confirms when the draft has text.
 
-### 2.7 Autocomplete (WAC-AREQ1..WAC-AREQ8)
+### 2.7 Autocomplete (WAC-REQ1..WAC-REQ8)
 
 The operator, 2026-11-24: "Are all the auto-complete features of the
 instructions composer in the old dashboard page migrated to the instructions
@@ -461,13 +461,13 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
   shows a pressed or selected state while open).
 - **CARD-52** Keyboard: Tab order is view switch → verbosity → chips (model,
   spend, context, halts, changes) → attach → record → options → Go; the
-  status bar lists Enter / Shift+Enter / Esc (TDP-AREQ21), and Ctrl+Enter
-  "Send and stay" on the new-conversation page (WHOME-AREQ10); `⌥V` cycles
+  status bar lists Enter / Shift+Enter / Esc (TDP-REQ21), and Ctrl+Enter
+  "Send and stay" on the new-conversation page (WHOME-REQ10); `⌥V` cycles
   verbosity. With the completion menu open, ↑/↓, Tab, Enter and Escape act
-  on the menu first (WAC-AREQ4).
+  on the menu first (WAC-REQ4).
 - **CARD-53** Motion: popups appear in ≤ 150 ms (fade/scale ≤ 4 %), none
   under reduced motion; no infinite animation in the card while the TUI is
-  shown (TDP-AREQ15): the pulsing save status and recording indicator stop.
+  shown (TDP-REQ15): the pulsing save status and recording indicator stop.
 
 ## 7. Themes
 
@@ -495,7 +495,7 @@ slot]`. Measured at 900, 1280, 1600, 1920 with both sidebars open, and
 - A disabled state with no reason; a Stop button styled as the primary
   brand action.
 - Floating confirmation pills that cover the feed's last row.
-- The draft lost on a view switch (TDP-AREQ11).
+- The draft lost on a view switch (TDP-REQ11).
 
 ## 9. Review groups and captures
 

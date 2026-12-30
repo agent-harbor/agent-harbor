@@ -43,6 +43,9 @@ impl CursorAgent {
                 .unwrap_or(resolved.path),
             _ => resolved.path,
         };
+        // Absolute, so that the program the check asks is the one the launch
+        // starts in the workspace (`cursor_identity::absolute_program`).
+        let binary_path = crate::cursor_identity::absolute_program(binary_path);
 
         Self { binary_path }
     }
@@ -673,8 +676,9 @@ impl AgentExecutor for CursorAgent {
 
         // Bounded, with the probe's process group killed on timeout
         // (`crate::installed_version::detect_version_output`).
-        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
-        command.arg("--version");
+        // With none of Cursor's credentials: the program may not be Cursor
+        // CLI ([`crate::cursor_identity`]).
+        let command = crate::cursor_identity::version_probe(&self.binary_path);
         let output =
             crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
@@ -689,6 +693,15 @@ impl AgentExecutor for CursorAgent {
         };
 
         Self::parse_version(&version_output)
+    }
+
+    /// The program at `binary_path` must answer as Cursor CLI: the Grok
+    /// package installs a `cursor-agent` that runs Grok.
+    async fn check_program_identity(&self) -> AgentResult<()> {
+        let context = crate::cursor_identity::ProbeContext::default();
+        crate::cursor_identity::ensure_program_is_cursor_cli(&self.binary_path, &context)
+            .await
+            .map(drop)
     }
 
     async fn prepare_launch(
@@ -963,6 +976,7 @@ impl AgentExecutor for CursorAgent {
     }
 
     async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
+        self.check_program_identity().await?;
         let mut cmd = self.prepare_launch(config).await?;
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -980,13 +994,13 @@ impl AgentExecutor for CursorAgent {
         let config_dir = self.config_dir(home_dir);
         let archive_path = home_dir.join("cursor-session.tar.gz");
 
-        export_directory(&config_dir, &archive_path).await?;
+        export_directory(home_dir, &config_dir, &archive_path).await?;
         Ok(archive_path)
     }
 
     async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
         let config_dir = self.config_dir(home_dir);
-        import_directory(session_archive, &config_dir).await
+        import_directory(session_archive, home_dir, &config_dir).await
     }
 
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
@@ -1136,6 +1150,8 @@ impl CredentialAcquirer for CursorAgent {
             "Launching Cursor IDE for login with isolated HOME: {:?}",
             home_dir
         );
+        // The sign-in writes a login where the program can read it.
+        self.check_program_identity().await?;
 
         // Create the Cursor config directory structure in the isolated HOME
         let cursor_config_dir = home_dir.join(".config").join("Cursor");

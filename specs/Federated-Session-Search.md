@@ -11,7 +11,7 @@ last_updated: 2026-12-08
 This specification defines **Federated Session Search** across the Agent Harbor fleet and **on-the-fly ingestion** of non-Agent-Harbor agent-native sessions. Under this design, the **local workstation node is treated symmetrically as one of the nodes that contributes search results and session files**:
 
 - **Local Search**: When search executes locally (whether in standalone/offline mode or as part of a federated sweep), Agent Harbor searches local Agent Harbor sessions in SQLite and simultaneously scans the local machine for native session stores created by standalone developer agents (e.g. Claude Code `~/.claude/projects/`, OpenAI Codex CLI `~/.codex/sessions/`, OpenCode, Google Gemini CLI, Goose, Grok, GitHub Copilot CLI, Cursor, AntiGravity).
-- **Federated Remote Search**: When connected to upstream servers, the server searches its own persistent store and simultaneously **fans out the query to all enrolled executors**, which execute the same native session search across their respective machines.
+- **Federated Remote Search**: When connected to upstream servers, the server searches its own persistent store and simultaneously **fans out the query to the enrolled executors that the caller may search** (§3.3), which execute the same native session search across their respective machines.
 
 All native search hits delivered—whether originating from the local workstation or remote executors—explicitly indicate that they are **not Agent Harbor sessions** (`session_kind: "agent_native"`). When a developer inspects or views such a session in any UI surface (TUI, WebUI, CLI), Agent Harbor executes a **native-format-to-AHR converter on the fly** to stream standard `SessionEvent` records without requiring prior database migration or ingestion. Developers can **fork** any native session and **resume** one whose agent can resume it in place; because native sessions were run outside Agent Harbor without historical filesystem copy-on-write snapshots, forking is performed with an **explicit disclaimer** that historical workspace files cannot be rolled back to past moments in time.
 
@@ -179,7 +179,7 @@ The local daemon initiates parallel streaming searches across:
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
 1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant (Fleet-Session-Archive.md §4 specifies the index, what it covers and within which bounds, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`SessionSearchResponse`, Fleet-Session-Archive.md §4); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
-2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
+2. Fans out the search to the actively connected executors in the caller's scope (below) via the existing control-plane RPC multiplexer:
 
 ```protobuf
 message SearchNativeSessionsRequest {
@@ -188,6 +188,13 @@ message SearchNativeSessionsRequest {
   repeated string workspace_roots = 3; // optional scope restrictions
   uint32 limit = 4; // default 20 per executor
   uint32 timeout_ms = 5; // default 3000 ms
+  SearchScope scope = 6; // set by the server, never copied from the caller's request
+}
+
+message SearchScope {
+  string tenant_id = 1;
+  string principal_id = 2;
+  repeated string team_ids = 3;
 }
 
 message SearchNativeSessionsResponse {
@@ -195,8 +202,11 @@ message SearchNativeSessionsResponse {
   string hostname = 2;
   repeated NativeSessionSearchHit hits = 3;
   bool truncated = 4;
+  bool partial = 5; // a store was skipped
 }
 ```
+
+**Scope** (☐ planned, with the fan-out). The server asks only executors of the tenant in the caller's authenticated identity, never a tenant named in the request. An owner-scoped executor ([Executor-Enrollment.md](Executor-Enrollment.md) § 2.4) is asked only for its owner and for members of a team it is shared with. The request carries the scope, and the executor checks it again before it scans. An executor searches only stores whose owner it knows and the scope covers; a store without a known owner is skipped. The `done` event then carries `"partial": true`. It says that the result is partial without naming what the caller may not see. _Design choice, 2026-12-23._
 
 As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor (its hits already forwarded stay), counts it in `done` as timed out or failed, and completes the stream without failing the developer's search.
 

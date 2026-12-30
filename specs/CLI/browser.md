@@ -73,7 +73,7 @@ ah browser real-sites sign-in --site ID [--timeout SECS] [--json]
 just browser-real-sites [ARGS...]
 
 DESCRIPTION
-  The live real-site suite (BRW-AREQ1): a read-only flow (start page, a GET
+  The live real-site suite (BRW-REQ1): a read-only flow (start page, a GET
   search, N result pages) against each site of the operator's suite file,
   each site classified pass, challenge or block, with a per-site report that
   holds statuses, timings, booleans and counts but no page content. Each

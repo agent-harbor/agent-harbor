@@ -757,6 +757,19 @@ At launch the resolved credential is materialized into the sandbox as the
 Extension declares (`inject_as = { env = … }`, a keychain entry, or a config
 file), never persisted in the repo.
 
+**Every credential that declares its hosts is brokered** (☐ planned outside the
+`saas-connector` category). A `[[credentials]]` entry of any Extension declares
+its `service` and `hosts`, the HTTPS hosts the credential is sent to (exact
+names, no wildcards). The
+`inject_as` target then receives the placeholder `ah_broker_ref:<svc>:<cred>`,
+and the session's egress broker, outside the sandbox, substitutes the secret
+only on requests to those hosts, and never after a redirect to another host, as for
+a connector (below). A credential that
+cannot be brokered (not HTTPS-only, or no declared hosts) is not given to the
+Extension, and the launch says so. The rule applies to each Extension once the
+broker serves it; `figma-wireframing` is the first, with the service `figma` and
+the hosts `api.figma.com` and `mcp.figma.com`. _Design choice, 2026-12-23._
+
 **Which vault entry** (operator decision H, approved 2026-11-19; this wording
 approved 2026-11-21 by operator, relayed by fm-mgr). The vault keys a service
 credential by
@@ -774,6 +787,14 @@ broker looks up; the Extension's own name is never a vault service
 Manifest Schema"). The setup hints of `ah workspace init --with`, the
 WebUI's credential status and the broker's binding use the declared service
 too.
+
+A credential is used only when the `name` and `service` sealed inside it are the
+ones its vault object id stands for, and the ones that were asked for. Otherwise the
+launch, the egress broker and every other reader refuse it: it is not bound, a launch
+injects no credential at all, and no other identity is used instead, such as the
+host's own cloud credentials. The error names the vault object id, never its content, and says to
+save the credential again. A credential that is looked up by name alone and that no
+object holds under that name is reported as not in the vault.
 
 **SaaS connector credentials are always brokered** (operator decision G,
 2026-11-15; [Department-SaaS-Connectors](Department-SaaS-Connectors.md)
@@ -931,7 +952,11 @@ bespoke merge logic.
 - **Extensions management** (for the CLI, GUI, and Marketplace) adds
   endpoints under `/api/v1/extensions` — list/info, add/remove on a scope's
   default set, install (fetch + verify + add-from-file), and publish
-  (gated by `publication.approve`). Specified in EX5/EX6.
+  (gated by `publication.approve`). Specified in EX5/EX6. Adding, removing
+  or publishing an Extension over REST needs the organization owner or
+  operator role. An Extension that carries nothing but site packs is the
+  exception for publishing: a person's approval of each pack decides (see
+  "Promotion and publication").
 - **Grant and update management** adds per-part grant inspection/change,
   per-package/per-plugin update policy, pending-candidate list/approve/suppress,
   and capability-diff endpoints. These are specified in the EX18–EX20 plan.
@@ -1166,7 +1191,7 @@ precision) applies it. The schema-driven forms validate it as they validate
 `int`.
 
 🚧 **`json`** (2026-11-11, operator decision recorded as
-[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2); built 2026-11-17 for
+[Plugin-Framework PF-REQ2](Plugin-Framework.md#pf-req2); built 2026-11-17 for
 a plugin manifest's `options`. For an Extension's `[[options]]` only the
 declaration is built, on 2026-11-24, for a connector's `escalate` condition
 ([Department-SaaS-Connectors → The manifest rule](Department-SaaS-Connectors.md#the-manifest-rule)):
@@ -1291,7 +1316,7 @@ each launch reports them in its launch report. Commands have emitters
 ([Commands.md](Shared-Agent-Configuration/Commands.md)); the other three are
 reported `unsupported` until their milestones add them.
 
-## Site packs (SITE-AREQ1–SITE-AREQ6)
+## Site packs (SITE-REQ1–SITE-REQ6)
 
 Decided by the operator on 2026-11-17. Agents that work with web sites (an
 accountant harvesting bank statements and portal invoices, an acquisition agent
@@ -1302,19 +1327,19 @@ wrote it. A **site pack** makes that knowledge a shareable, maintained unit, so
 the library of supported sites grows over time instead of being rewritten per
 workspace.
 
-### SITE-AREQ1: Site knowledge is packaged as a site pack, one format for every source `[status:approved]`
+### SITE-REQ1: Site knowledge is packaged as a site pack, one format for every source `[status:approved]`
 
 A site pack is a piece of an Extension (`[[site_packs]]`). It holds the
 site's run-scripts and harvesters and a descriptor: the site's name and class
 (for example dealer shop, classifieds, hosting console, bank portal), the
 domains it may reach, how a login is acquired (none, an interactive login
 request, an API key), the site's default mode and terms posture
-(SITE-AREQ4), the fixtures its tests run against, and a health check
-(SITE-AREQ5). The same format serves packs bundled with Agent Harbor, packs
+(SITE-REQ4), the fixtures its tests run against, and a health check
+(SITE-REQ5). The same format serves packs bundled with Agent Harbor, packs
 from the marketplace, an organization's own packs in `.ah/org/`, and packs an
 agent wrote in its workspace.
 
-### SITE-AREQ2: Global sites ship bundled, regional sites come from the marketplace, agent-written packs can be promoted `[status:approved]`
+### SITE-REQ2: Global sites ship bundled, regional sites come from the marketplace, agent-written packs can be promoted `[status:approved]`
 
 Packs for sites used worldwide (for example eBay and the large hosting
 providers) ship with Agent Harbor as bundled Extensions in ah-lib, disabled
@@ -1326,7 +1351,7 @@ the organization's set or published to the marketplace only after a person has
 reviewed it, and publishing outward is gated by `publication.approve`
 ([Organizational-Context](Organizational-Context.md)).
 
-### SITE-AREQ3: Pack code is trusted code, so only signed or person-reviewed packs run in a credentialed browser `[status:approved]`
+### SITE-REQ3: Pack code is trusted code, so only signed or person-reviewed packs run in a credentialed browser `[status:approved]`
 
 A site pack's scripts run as first-party code inside the browser that holds the
 site's login, while the reasoning agent stays untrusted and receives only the
@@ -1337,20 +1362,20 @@ version (organization and workspace packs). The browser host refuses any origin
 outside the pack's declared domains, and a new version of a pack needs the same
 approval again before it runs.
 
-### SITE-AREQ4: A pack carries its site's terms posture, which sets the default mode `[status:approved]`
+### SITE-REQ4: A pack carries its site's terms posture, which sets the default mode `[status:approved]`
 
 A pack declares how the site's terms treat automated agents, and that sets the
-site's default mode ([Browser-Command.md BRW-AREQ3](Browser-Automation/Browser-Command.md)):
+site's default mode ([Browser-Command.md BRW-REQ3](Browser-Automation/Browser-Command.md)):
 a site whose terms forbid agents (eBay since 2026-02) ships `operator-only`, so
 agents only read alert mail about it; a site that allows reading but
 restricts automated messaging ships `read-only`. The operator can change the
 mode per profile; the pack's declaration is the starting point and the stated
 reason.
 
-### SITE-AREQ5: Installed packs are kept working through scheduled health checks `[status:approved]`
+### SITE-REQ5: Installed packs are kept working through scheduled health checks `[status:approved]`
 
 Each installed pack's health check runs on a schedule through the real-site
-suite (BRW-AREQ1) and reports pass, challenge, blocked or broken per site. A
+suite (BRW-REQ1) and reports pass, challenge, blocked or broken per site. A
 broken pack raises an issue for its owner: the publisher for a bundled or
 marketplace pack, and for an agent-written pack a repair task for the workspace
 that wrote it, whose fix goes through the same review before it runs. Every
@@ -1359,7 +1384,7 @@ never retried harder.
 
 **Settled reading (SP3, 2026-11-25).** "On a schedule" means: the installed
 real-site schedule (`ah browser real-sites schedule install`, the operator's
-opt-in per-user supervisor job of BRW-AREQ1) covers every installed pack's
+opt-in per-user supervisor job of BRW-REQ1) covers every installed pack's
 health check. Installing a pack registers nothing with the supervisor; the
 next run of the installed schedule picks the pack up. `ah browser real-sites
 schedule status` lists the installed packs' checks (`pack_checks`) and says
@@ -1368,7 +1393,7 @@ installed they are listed as not scheduled, and run only when someone runs
 `ah browser real-sites` by hand. See
 [Health checks (SP3)](#health-checks-sp3).
 
-### SITE-AREQ6: Agents reuse before they write `[status:approved]`
+### SITE-REQ6: Agents reuse before they write `[status:approved]`
 
 When an agent needs to work with a site, it first takes the cheapest source
 that works (an API, an emailed document or link) and, if a browser is needed,
@@ -1443,7 +1468,7 @@ Every other pack (a local `--from` install, which is how an organization's or
 a workspace's own pack enters the store, a hand-placed one, a Marketplace
 install whose bytes changed) runs only after a person approved its exact
 version. The approval is an approval request of
-[Interactive-Login-Requests APR-AREQ2](Interactive-Login-Requests.md), kept in
+[Interactive-Login-Requests APR-REQ2](Interactive-Login-Requests.md), kept in
 the daemon's database: step kind `site_pack`, category `org.change`
 (below), `details` naming the pack, its hash, the Extension's version
 identity, the domains, scripts, default mode, terms posture and login
@@ -1464,8 +1489,8 @@ been refused, and the agent runs the pack again once a person approved it.
 under the organization's logins. Of the
 [Organizational-Context](Organizational-Context.md) categories, that is the
 authority over the organization's own set, where its packs live (`.ah/org/`,
-SITE-AREQ1), and the organization's own pack would need the same grant to be
-changed there. It is deliberately not `publication.approve`: SITE-AREQ2
+SITE-REQ1), and the organization's own pack would need the same grant to be
+changed there. It is deliberately not `publication.approve`: SITE-REQ2
 reserves that grant for publishing a pack outward (milestone SP2), and one
 grant for both would let whoever may publish a pack also let its code run,
 and the reverse. No new category is added; the vocabulary of
@@ -1502,7 +1527,7 @@ off, and a preconnect hint opens no socket
 
 **Default mode.** Inside the pack's domains the operator's explicit site-mode
 rules hold; a declared domain the profile names no rule for gets the stricter
-of the profile's default and the pack's default mode (SITE-AREQ4). Enabling
+of the profile's default and the pack's default mode (SITE-REQ4). Enabling
 a pack's Extension also writes that default mode into every profile's
 `siteModes` ([Bundled packs (SP4)](#bundled-packs-sp4)), so it binds every
 agent-driven use of the profile, not only the pack's own runs.
@@ -1527,7 +1552,7 @@ the organization's set and its history, the publisher interface),
 `promote_site_packs` and `publish_site_packs`) and
 `crates/ah-cli/src/extensions/site_pack.rs` (`ah extensions site-pack`). A pack an
 agent wrote in a workspace's `tools/`, shaped as an Extension with a
-`[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
+`[[site_packs]]` entry (SITE-REQ1, SITE-REQ6), leaves the workspace in two
 ways, each behind a person's approval of its exact version.
 
 **The bytes approved are the bytes written.** Both gates capture the
@@ -1596,13 +1621,21 @@ rejected version stays refused, an expired or withdrawn one is raised again,
 exactly as the SP1 run gate does. Running the command again after the
 approval promotes.
 
+Over REST, the approval path is open to any caller only for an Extension
+that carries nothing but its site packs: its manifest declares nothing
+besides its name, title, version, description, readme and site packs, and
+its files are its readme and what its packs declare. An Extension that also
+carries skills, hooks, tools, MCP servers or any other part is published
+only by an organization owner or operator, and then through the same
+approvals: a request shows the packs, not the rest of the Extension.
+
 **Why a promotion needs its own approval, not the run approval.** The SP1 run
 approval (`site_pack`) says "let this version run in a credentialed profile",
 decided where the pack runs. A promotion puts the version in the set every
 workspace of the organization installs from, and an Extension installed from
-a signed registry counts as signed (SITE-AREQ3), so it then runs everywhere
+a signed registry counts as signed (SITE-REQ3), so it then runs everywhere
 without a per-workspace approval. An approval covers the step the person was
-shown (APR-AREQ1), so the promotion is its own card. Both use `org.change`,
+shown (APR-REQ1), so the promotion is its own card. Both use `org.change`,
 the authority over the organization's own set (see "Why `org.change`"), so the
 person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
@@ -1635,7 +1668,7 @@ token or a JWT with the `agent` role) is refused; no session capability covers
 either kind; and `POST /api/v1/approval-requests` refuses both, so no caller
 words a card for a hash it chose.
 
-**Why publishing requires the promotion.** SITE-AREQ2 asks for a person's
+**Why publishing requires the promotion.** SITE-REQ2 asks for a person's
 review before a pack leaves the workspace in either direction, and for
 `publication.approve` on the outward one. The review is the `org.change`
 decision on the promotion, so a publication needs both grants' decisions, by
@@ -1696,7 +1729,7 @@ runs them.
 checks every site pack of the installed Extensions, besides the sites of the
 operator's suite file. The schedule is the suite's own
 (`ah browser real-sites schedule install`, the per-user supervisor job of
-[BRW-AREQ1](Browser-Automation/Browser-Command.md#on-a-schedule)): the job
+[BRW-REQ1](Browser-Automation/Browser-Command.md#on-a-schedule)): the job
 re-reads the installed packs each time, so installing a pack schedules its
 check and removing one takes it out of the schedule, without the schedule being touched;
 `schedule status` lists the checks the next run covers (`pack_checks`) and
@@ -1736,7 +1769,7 @@ under it. Whatever else it returns stays out of the report.
 | `broken`    | the site answered with ordinary pages and the script failed on them (`script_failed`, `selector_not_found`, `navigation_failed`, `timeout`, `outside_pack_domains`, `site_mode_refused`, a reason it returned), or the check's page is gone (`http_404`, `http_410`); not retried |
 | `error`     | not judged: the version is not approved (`unapproved`, the gate's approval request named), a bundled pack was disabled since it was listed (`disabled`), the pack does not load (`pack_invalid`), or the run itself failed (no envelope, the host busy)                           |
 
-SITE-AREQ5's "blocked" is the suite's `block`. Only `broken` counts against
+SITE-REQ5's "blocked" is the suite's `block`. Only `broken` counts against
 the pack. A site that starts blocking is reported and retried no harder: at
 most `retries` (0-3, `[defaults]` of the suite file, default 1) further
 attempts in a run, none for a challenge or a broken pack, and the next run
@@ -1807,7 +1840,7 @@ by the pack's run.
 ### Bundled packs (SP4)
 
 Fixed by milestone SP4. Packs for sites used worldwide ship as built-in
-Extensions in `ah-lib/extensions/` (SITE-AREQ2), one Extension per site, each
+Extensions in `ah-lib/extensions/` (SITE-REQ2), one Extension per site, each
 declaring one `[[site_packs]]` entry with its fixtures and health check. They
 are add-ons like any other: nothing in the product's code names them.
 
@@ -1836,7 +1869,7 @@ bundled Extension besides the installed ones
 reported `error` / `disabled`. An `operator-only` pack is skipped, as SP3
 skips every such pack.
 
-**Enabling writes the pack's default mode into the profiles** (SITE-AREQ4).
+**Enabling writes the pack's default mode into the profiles** (SITE-REQ4).
 `ah extensions enable <name>` of an Extension that declares site packs adds,
 to every Agent Browser Profile, one `siteModes.sites[]` entry per declared
 domain that no entry of the profile covers: the stricter of the profile's
@@ -2284,7 +2317,7 @@ the user starts after installation:
    scope and value, bindings, execution profiles to create, credential references to request,
    files in the Extension's own state directory).
 2. **Approval.** The plan is an approval request on the
-   [request substrate (APR-AREQ2)](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved). Nothing has changed before it is decided.
+   [request substrate (APR-REQ2)](Interactive-Login-Requests.md#apr-req2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved). Nothing has changed before it is decided.
 3. **Execute.** The agent applies exactly the approved operations. Each is recorded with the
    Extension, with its before-value, under the owner key of
    [Owned-resource reconciliation](#owned-resource-reconciliation) (part kind `setup`).
@@ -2361,7 +2394,7 @@ never touches what the user or another subsystem set:
   the setup's and is never written. For a `state_file`, the before-value is the file's earlier
   contents, or that it was absent.
 - **Who decides a plan.** A `setup_plan` step is in the `org.change` request category
-  ([APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved)),
+  ([APR-REQ10](Interactive-Login-Requests.md#apr-req10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved)),
   because a plan changes the organization's configuration: it is decided by a person who holds
   `org.change`, never by the setup agent, and it is never covered by a standing grant.
 
@@ -2392,19 +2425,19 @@ _Approved 2026-12-17 by ZK (VA-I4 state directory)._
 A setup session holds to these, whatever its plan says:
 
 1. **The plan's approval is a person's decision on the request substrate**
-   ([APR-AREQ2](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved)), made with the per-request confirmation of
-   [APR-AREQ6](Interactive-Login-Requests.md#apr-areq6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved) (the OS prompt locally, a passkey on a hosted server). The setup agent never
+   ([APR-REQ2](Interactive-Login-Requests.md#apr-req2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved)), made with the per-request confirmation of
+   [APR-REQ6](Interactive-Login-Requests.md#apr-req6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved) (the OS prompt locally, a passkey on a hosted server). The setup agent never
    decides it.
 2. **A setup session never changes the capability policy, grants, presets or the organization
-   cap.** These are reserved decisions under [APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved), needing `org.change` and a
+   cap.** These are reserved decisions under [APR-REQ10](Interactive-Login-Requests.md#apr-req10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved), needing `org.change` and a
    person, so they are never among a setup plan's typed operations.
 3. **A setup step that is a capability** (a message, a connector write, a payment) **resolves under
-   the workspace policy like any other session's step** ([APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved) to
-   [APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)). There is no setup-specific bypass.
+   the workspace policy like any other session's step** ([APR-REQ7](Interactive-Login-Requests.md#apr-req7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved) to
+   [APR-REQ9](Interactive-Login-Requests.md#apr-req9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)). There is no setup-specific bypass.
 4. **Setup never approves, promotes or publishes a site-pack version.** Those are a person's
-   decisions ([SITE-AREQ2](#site-areq2-global-sites-ship-bundled-regional-sites-come-from-the-marketplace-agent-written-packs-can-be-promoted-statusapproved), [SITE-AREQ3](#site-areq3-pack-code-is-trusted-code-so-only-signed-or-person-reviewed-packs-run-in-a-credentialed-browser-statusapproved)).
+   decisions ([SITE-REQ2](#site-req2-global-sites-ship-bundled-regional-sites-come-from-the-marketplace-agent-written-packs-can-be-promoted-statusapproved), [SITE-REQ3](#site-req3-pack-code-is-trusted-code-so-only-signed-or-person-reviewed-packs-run-in-a-credentialed-browser-statusapproved)).
 5. **A setup that writes browser `siteModes`** for an Extension's site pack follows
-   [SITE-AREQ4](#site-areq4-a-pack-carries-its-sites-terms-posture-which-sets-the-default-mode-statusapproved) and [Bundled packs (SP4)](#bundled-packs-sp4): one rule per uncovered
+   [SITE-REQ4](#site-req4-a-pack-carries-its-sites-terms-posture-which-sets-the-default-mode-statusapproved) and [Bundled packs (SP4)](#bundled-packs-sp4): one rule per uncovered
    domain, an existing operator rule never touched, and the pack recorded as the rule's source.
 
 ### `[[voice_apps]]`

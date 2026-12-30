@@ -75,6 +75,41 @@ pub trait ManagerLlm: Send + Sync {
             session: None,
         })
     }
+
+    /// [`Self::converse`], telling `observer` which session serves the turn
+    /// as soon as that is decided, before the session answers
+    /// (`specs/Manager-Agent.md` § Manager Conversations, "The turn router":
+    /// the decision is recorded when it is made). An implementation that runs
+    /// the Manager in sessions overrides it; this default can tell only after
+    /// the reply, and only when the reply names a session.
+    async fn converse_observed(
+        &self,
+        conversation: &str,
+        kickoff: &str,
+        follow_up: &str,
+        observer: &dyn TurnObserver,
+    ) -> Result<ConversationReply, ManagerLlmError> {
+        let reply = self.converse(conversation, kickoff, follow_up).await?;
+        if let Some(session) = &reply.session {
+            observer.serving(session, false);
+        }
+        Ok(reply)
+    }
+}
+
+/// Told which session serves a conversation turn
+/// ([`ManagerLlm::converse_observed`]).
+pub trait TurnObserver: Send + Sync {
+    /// `session` serves the turn: the conversation's own session, kept
+    /// (`reused`), or a fresh fork.
+    fn serving(&self, session: &str, reused: bool);
+}
+
+/// A [`TurnObserver`] that is told nothing.
+pub struct NoTurnObserver;
+
+impl TurnObserver for NoTurnObserver {
+    fn serving(&self, _session: &str, _reused: bool) {}
 }
 
 /// The Manager's answer to a turn of a Manager conversation

@@ -161,7 +161,12 @@ impl ProgressWindow {
         );
         self.ewma_io_bytes = ewma(self.ewma_io_bytes, delta.io_bytes as f64, alpha);
         self.ewma_network_bytes = ewma(self.ewma_network_bytes, delta.network_bytes as f64, alpha);
-        self.ewma_output_bytes = ewma(self.ewma_output_bytes, delta.output_bytes as f64, alpha);
+        // While the output is unknown its average is held where it was: the
+        // bytes not counted are not "no output", and the signal leaves the
+        // score until the output is known again (`compute_score`).
+        if !delta.output_unknown {
+            self.ewma_output_bytes = ewma(self.ewma_output_bytes, delta.output_bytes as f64, alpha);
+        }
         self.ewma_cpu_time = ewma(self.ewma_cpu_time, delta.cpu_time_us as f64, alpha);
 
         if let Some(syscalls) = delta.syscall_count {
@@ -228,6 +233,14 @@ impl ProgressWindow {
         self.samples.iter()
     }
 
+    /// What changed between the last two samples; `None` before two
+    /// samples.
+    pub fn latest_delta(&self) -> Option<ProgressSample> {
+        let mut recent = self.samples.iter().rev();
+        let (latest, previous) = (recent.next()?, recent.next()?);
+        Some(latest.delta_from(previous))
+    }
+
     /// Computes the current progress score based on EWMA values.
     ///
     /// This combines all metrics using the configured weights to produce
@@ -267,15 +280,33 @@ impl ProgressWindow {
         let file_changes_component = file_changes_norm * config.file_changes_weight;
         let io_bytes_component = io_bytes_norm * config.io_bytes_weight;
         let network_bytes_component = network_bytes_norm * config.network_bytes_weight;
-        let output_bytes_component = output_bytes_norm * config.output_bytes_weight;
         let cpu_syscall_component = cpu_syscall_norm * config.cpu_syscall_weight;
 
-        // Total score is sum of weighted components
-        let total = file_changes_component
+        // Total score is sum of weighted components. Unknown output (a
+        // process of the tree stopped reporting) leaves the score rather than
+        // counting as none: the other components are scaled up to the full
+        // weight, so losing the signal neither lowers nor raises the score by
+        // itself (`specs/Agent-Anti-Halting.md`, "Output unknown").
+        let output_unknown = self.samples.back().is_some_and(|sample| sample.output_unknown);
+        let others = file_changes_component
             + io_bytes_component
             + network_bytes_component
-            + output_bytes_component
             + cpu_syscall_component;
+        let (output_bytes_component, total) = if output_unknown {
+            let full = config.weight_sum();
+            let remaining = full - config.output_bytes_weight;
+            let scaled = if remaining > f64::EPSILON {
+                others * full / remaining
+            } else {
+                // Output was the only weighted signal: nothing is left to
+                // judge progress by.
+                0.0
+            };
+            (0.0, scaled)
+        } else {
+            let output = output_bytes_norm * config.output_bytes_weight;
+            (output, others + output)
+        };
 
         // Detect problematic patterns
         let is_busyloop = self.detect_busyloop();
@@ -288,6 +319,7 @@ impl ProgressWindow {
             io_bytes_component,
             network_bytes_component,
             output_bytes_component,
+            output_unknown,
             cpu_syscall_component,
             is_busyloop,
             is_stalled,
@@ -394,6 +426,74 @@ fn ewma(previous: f64, current: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `count` cumulative samples whose file I/O grows by `io_step` per
+    /// sample and the output by `output_step`, with the output unknown from
+    /// sample `unknown_from` on: from then the output counter sees nothing
+    /// more, as when a process stopped reporting.
+    fn window_of(count: u64, io_step: u64, output_step: u64, unknown_from: u64) -> ProgressWindow {
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        for index in 0..count {
+            window.push(
+                ProgressSample::builder()
+                    .io_bytes(io_step * index)
+                    .output_bytes(output_step * index.min(unknown_from.saturating_sub(1)))
+                    .output_unknown(index >= unknown_from)
+                    .build(),
+            );
+        }
+        window
+    }
+
+    /// Unknown output leaves the score instead of counting as none: the
+    /// output component is 0 and the others are scaled up to the full
+    /// weight, so the score of a tree that only does file I/O is what that
+    /// I/O is worth among the signals that are known.
+    #[test]
+    fn unknown_output_leaves_the_score_and_the_rest_is_scaled_up() {
+        let config = ScoringConfig::default();
+        let known_silent = window_of(6, 100_000, 0, u64::MAX).compute_score();
+        let unknown = window_of(6, 100_000, 0, 3).compute_score();
+        assert!(!known_silent.output_unknown);
+        assert!(unknown.output_unknown);
+        assert_eq!(unknown.output_bytes_component, 0.0);
+        assert!(known_silent.io_bytes_component > 0.0, "{known_silent:?}");
+        let full = config.weight_sum();
+        let expected = known_silent.total * full / (full - config.output_bytes_weight);
+        assert!(
+            (unknown.total - expected).abs() < 1e-9,
+            "the known signals are scaled to the full weight: {unknown:?} vs {known_silent:?}"
+        );
+        assert!(unknown.total > known_silent.total);
+    }
+
+    /// Output seen before the reports stopped is not lost and not decayed:
+    /// while the output is unknown its average is held where it was, it
+    /// leaves the score, and with no other signal the score is 0 rather
+    /// than the old output's.
+    #[test]
+    fn unknown_output_holds_its_average_and_gives_no_score_of_its_own() {
+        let before = window_of(3, 0, 5_000, u64::MAX);
+        let unknown = window_of(6, 0, 5_000, 3);
+        assert!(before.compute_score().output_bytes_component > 0.0);
+        assert_eq!(
+            unknown.ewma_values().output_bytes,
+            before.ewma_values().output_bytes,
+            "the average from before the output became unknown is held, not decayed"
+        );
+        let score = unknown.compute_score();
+        assert_eq!(score.total, 0.0, "{score:?}");
+    }
+
+    /// A tree with no activity at all is still stalled when its output is
+    /// unknown: the stall is concluded from the other signals.
+    #[test]
+    fn no_activity_with_unknown_output_is_still_a_stall() {
+        let score = window_of(6, 0, 0, 0).compute_score();
+        assert!(score.output_unknown);
+        assert!(score.is_stalled, "{score:?}");
+        assert_eq!(score.total, 0.0);
+    }
 
     #[test]
     fn test_ewma_calculation() {

@@ -1017,7 +1017,7 @@
     pointer to CLI/login.md (which now holds the option semantics), and
     CLI/login.md § Planned Changes records the move as implemented with the
     old-to-new table kept for migration. The `--server` to `--hub` rename
-    (FOBS-AREQ16) was not part of M6 and stays planned. The docs site, the
+    (FOBS-REQ16) was not part of M6 and stays planned. The docs site, the
     `llms*.txt` copies and docs/Component-Architecture.md name the
     `ah login` forms, and the platform repo's BYO executor setup command
     (`platform/src/viewmodel/byo-executors-vm.ts`) runs the unattended

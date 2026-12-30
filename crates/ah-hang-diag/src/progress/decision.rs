@@ -141,7 +141,10 @@ const MIN_SAMPLES_FOR_DECISION: usize = 2;
 /// 3. If a stall is detected with stable stacks, return `KillImmediately`
 /// 4. If a stall is detected without stable stacks, return `TriggerDiagnosis`
 /// 5. If progress is detected, return `ExtendDeadline` with scaled duration
-/// 6. Otherwise, return `TriggerDiagnosis`
+/// 6. If the output is unknown and the last interval shows the tree working
+///    ([`works_while_output_unknown`]), return `ExtendDeadline` with the
+///    minimum duration, as for any progress
+/// 7. Otherwise, return `TriggerDiagnosis`
 ///
 /// # Example
 ///
@@ -193,7 +196,20 @@ pub fn should_timeout(window: &ProgressWindow) -> TimeoutDecision {
         return TimeoutDecision::ExtendDeadline(extension);
     }
 
-    // 4. Low score but not zero - investigate
+    // 4. Output unknown: a process of the tree stopped reporting, so its
+    //    output is not counted. A command that computes and prints was
+    //    extended through its output alone (CPU with system calls weighs too
+    //    little to extend by itself); without it, that command would read as
+    //    stuck exactly when its reports end. A tree that demonstrably works
+    //    is progressing on that evidence instead, like any other progressing
+    //    command, which is never concluded however often it is extended
+    //    (`specs/Agent-Anti-Halting.md`, "Output unknown"). With the output
+    //    known nothing here applies.
+    if score.output_unknown && works_while_output_unknown(window) {
+        return TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS));
+    }
+
+    // 5. Low score but not zero - investigate
     if score.total > 0.0 {
         // Some activity but below threshold - might be slow progress
         // Give it a bit more time before diagnosing
@@ -205,8 +221,34 @@ pub fn should_timeout(window: &ProgressWindow) -> TimeoutDecision {
         return TimeoutDecision::TriggerDiagnosis;
     }
 
-    // 5. Zero activity - need to investigate
+    // 6. Zero activity - need to investigate
     TimeoutDecision::TriggerDiagnosis
+}
+
+/// Whether the last interval of `window` shows the tree working, by the
+/// evidence that remains while its output is unknown: any output that is
+/// still seen (unknown output is at least what was seen, from the processes
+/// that still report), any file change, file I/O or network traffic, or any
+/// busy call
+/// ([`ProgressSample::busy_calls`](super::ProgressSample::busy_calls)), a
+/// system call made by a thread (or, where only processes are counted, a
+/// process) over an interval in which that same unit used at least 5% of a
+/// core.
+///
+/// A busy loop that makes no system call uses a core and no such call, and
+/// an idle tree makes calls with almost no CPU, so neither passes; nor does a
+/// tree in which one thread spins and another, a runtime's timer thread,
+/// makes the calls. A loop that spins on a read or write that fails at once
+/// (`EAGAIN`) does pass: it cannot be told from work by these counters
+/// (`specs/Agent-Anti-Halting.md`, "Output unknown", the limits).
+pub fn works_while_output_unknown(window: &ProgressWindow) -> bool {
+    window.latest_delta().is_some_and(|delta| {
+        delta.output_bytes > 0
+            || delta.file_changes_count > 0
+            || delta.io_bytes > 0
+            || delta.network_bytes > 0
+            || delta.busy_calls.is_some_and(|calls| calls > 0)
+    })
 }
 
 /// Calculates the extension duration based on progress score.
@@ -290,6 +332,105 @@ mod tests {
             TimeoutDecision::TriggerDiagnosis,
             "half of 1.0 is above the score"
         );
+    }
+
+    /// Two samples with the cumulative counters the closure sets on the
+    /// second, both taken while the output is unknown.
+    fn unknown_output_interval(
+        later: impl Fn(
+            crate::progress::sample::ProgressSampleBuilder,
+        ) -> crate::progress::sample::ProgressSampleBuilder,
+    ) -> ProgressWindow {
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        window.push(
+            ProgressSample::builder()
+                .busy_calls(Some(0))
+                .syscall_count(Some(0))
+                .output_unknown(true)
+                .build(),
+        );
+        window.push(later(ProgressSample::builder().output_unknown(true)).build());
+        window
+    }
+
+    /// While the output is unknown, busy calls extend the deadline on their
+    /// own, although the score would not; CPU without them (a busy loop, or
+    /// a spinning thread beside a timer thread, which the sampler judged
+    /// apart) does not.
+    #[test]
+    fn unknown_output_busy_calls_are_work() {
+        let extended = TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS));
+        let working = unknown_output_interval(|sample| {
+            sample.cpu_time_us(600_000).busy_calls(Some(8)).syscall_count(Some(1))
+        });
+        assert!(working.compute_score().output_unknown);
+        assert!(
+            working.compute_score().total < 0.05,
+            "the score alone would not extend it"
+        );
+        assert_eq!(should_timeout(&working), extended);
+
+        let spinning = unknown_output_interval(|sample| {
+            sample.cpu_time_us(1_000_000).busy_calls(Some(0)).syscall_count(Some(400))
+        });
+        assert_eq!(should_timeout(&spinning), TimeoutDecision::TriggerDiagnosis);
+    }
+
+    /// While the output is unknown any output still seen, and any file, I/O
+    /// or network activity, is work, however little; with no activity at all
+    /// it is still a stall.
+    #[test]
+    fn unknown_output_any_seen_output_file_io_or_network_activity_is_work() {
+        let extended = TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS));
+        for (what, window) in [
+            (
+                "a file change",
+                unknown_output_interval(|s| s.file_changes_count(1)),
+            ),
+            ("file I/O", unknown_output_interval(|s| s.io_bytes(1))),
+            ("network", unknown_output_interval(|s| s.network_bytes(1))),
+            // Printed by a process that still reports: the output is at
+            // least that, and a byte of it scores nothing while it is
+            // unknown.
+            (
+                "seen output",
+                unknown_output_interval(|s| s.output_bytes(1)),
+            ),
+        ] {
+            assert_eq!(should_timeout(&window), extended, "{what}");
+        }
+        let nothing = unknown_output_interval(|s| s);
+        assert_eq!(should_timeout(&nothing), TimeoutDecision::TriggerDiagnosis);
+    }
+
+    /// The rule is for unknown output only: with the output known, the same
+    /// busy calls are judged by the score, as before.
+    #[test]
+    fn known_output_busy_calls_are_judged_by_the_score() {
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        window.push(ProgressSample::builder().busy_calls(Some(0)).build());
+        window.push(ProgressSample::builder().cpu_time_us(600_000).busy_calls(Some(8)).build());
+        assert!(works_while_output_unknown(&window), "the evidence is there");
+        assert_eq!(should_timeout(&window), TimeoutDecision::TriggerDiagnosis);
+    }
+
+    /// A busy loop recognised as one (high CPU, hardly any system calls, a
+    /// stable stack) is still killed while the output is unknown.
+    #[test]
+    fn unknown_output_does_not_excuse_a_recognised_busy_loop() {
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        for i in 0..5u64 {
+            window.push(
+                ProgressSample::builder()
+                    .cpu_time_us(1_000_000 * (i + 1))
+                    .syscall_count(Some(5))
+                    .busy_calls(Some(i))
+                    .stack_hash(Some(0xDEAD_BEEF))
+                    .output_unknown(true)
+                    .build(),
+            );
+        }
+        assert_eq!(should_timeout(&window), TimeoutDecision::KillImmediately);
     }
 
     #[test]

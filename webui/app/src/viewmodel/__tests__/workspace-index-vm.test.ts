@@ -142,9 +142,25 @@ describe('workspace index browse page helpers (WSIX-AREQ3, 4)', () => {
     const wsix = sortAreqs(
       AGENT_HARBOR_INDEX.areqs.filter(a => a.id.startsWith('WSIX-')),
       'id',
-    ).map(a => Number(a.id.split('-AREQ')[1]));
+    ).map(a => Number(/^([A-Z0-9-]+)-A?REQ(\d+)$/.exec(a.id)![2]));
     expect(wsix).toEqual([...wsix].sort((a, b) => a - b));
     expect(wsix[0]).toBe(1);
+  });
+
+  it('wsix_req4_sorts_req2_before_req10_and_reconciles_legacy_areq_ids', () => {
+    const base = AGENT_HARBOR_INDEX.areqs[0]!;
+    const item = (id: string) => ({ ...base, id });
+    const sorted = sortAreqs(
+      [
+        item('WSIX-REQ10'),
+        item('WSIX-AREQ3'),
+        item('WSIX-REQ2'),
+        item('FM-REQ10'),
+        item('FM-REQ2'),
+      ],
+      'id',
+    ).map(a => a.id);
+    expect(sorted).toEqual(['FM-REQ2', 'FM-REQ10', 'WSIX-REQ2', 'WSIX-AREQ3', 'WSIX-REQ10']);
   });
 
   it('wsix_areq4_moves_the_selection_within_the_list', () => {

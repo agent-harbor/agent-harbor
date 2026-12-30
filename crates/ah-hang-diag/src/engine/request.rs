@@ -6,7 +6,7 @@
 //! ([`DiagnosisProgress`]), and what it concludes ([`DiagnosisOutcome`]).
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::classification::Classification;
@@ -28,6 +28,12 @@ pub struct DiagnosisRequest {
     /// A live counter of the bytes the command has printed, maintained by
     /// the caller; read (never written) by the engine as a progress signal.
     pub output_bytes: Option<Arc<AtomicU64>>,
+    /// A live flag, maintained by the caller: set while the command's output
+    /// is **unknown**, because a process of its tree stopped reporting while
+    /// it goes on (`ReportsEnd`). Read at every use: the output signal then
+    /// leaves the progress score, and [`Self::recent_output`] corroborates
+    /// no prompt (`specs/Agent-Anti-Halting.md`, "Output unknown").
+    pub output_unknown: Option<Arc<AtomicBool>>,
     /// Whether forward progress makes the verdict [`Verdict::Progressing`]
     /// instead of [`Verdict::Stalled`]. With it `false` the engine judges
     /// only what the command waits in, and never answers progressing (a
@@ -56,6 +62,7 @@ impl DiagnosisRequest {
             running_for: Duration::ZERO,
             recent_output: None,
             output_bytes: None,
+            output_unknown: None,
             progress_aware: true,
             full_ladder: false,
         }
@@ -87,6 +94,18 @@ impl DiagnosisRequest {
     pub fn with_output_bytes(mut self, counter: Arc<AtomicU64>) -> Self {
         self.output_bytes = Some(counter);
         self
+    }
+
+    /// Share the caller's output-unknown flag ([`Self::output_unknown`]).
+    #[must_use]
+    pub fn with_output_unknown(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.output_unknown = Some(flag);
+        self
+    }
+
+    /// Whether the command's output is unknown now.
+    pub fn output_is_unknown(&self) -> bool {
+        self.output_unknown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Set whether progress ends the diagnosis.

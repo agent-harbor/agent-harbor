@@ -750,13 +750,13 @@ impl AgentExecutor for AmpAgent {
         let data_dir = self.state_dir(home_dir);
         let archive_path = home_dir.join("amp-session.tar.gz");
 
-        export_directory(&data_dir, &archive_path).await?;
+        export_directory(home_dir, &data_dir, &archive_path).await?;
         Ok(archive_path)
     }
 
     async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
         let data_dir = self.state_dir(home_dir);
-        import_directory(session_archive, &data_dir).await
+        import_directory(session_archive, home_dir, &data_dir).await
     }
 
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {

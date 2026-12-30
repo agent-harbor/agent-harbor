@@ -1,9 +1,9 @@
 # Review-Bench: Adjudication by the Review Supervisor
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ2](Requirements.md#rvb-areq2-every-finding-is-adjudicated-by-the-review-supervisor-yielding-per-model-counts),
-[RVB-AREQ3](Requirements.md#rvb-areq3-the-supervisors-decisions-are-checked-for-bias-automatically),
-[RVB-AREQ7](Requirements.md#rvb-areq7-every-score-is-traceable-to-the-findings-and-decisions-behind-it).
+Serves: [RVB-REQ2](Requirements.md#rvb-req2-every-finding-is-adjudicated-by-the-review-supervisor-yielding-per-model-counts),
+[RVB-REQ3](Requirements.md#rvb-req3-the-supervisors-decisions-are-checked-for-bias-automatically),
+[RVB-REQ7](Requirements.md#rvb-req7-every-score-is-traceable-to-the-findings-and-decisions-behind-it).
 
 Findings are adjudicated by the decisions the review supervisor already makes
 when it merges the reviewers' work. There is no separate judging pass. The

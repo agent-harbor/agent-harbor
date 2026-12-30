@@ -442,6 +442,9 @@ fn open_service_secret_by_name(vault: &mut ah_vault::Vault, name: &str) -> Resul
         let value: J = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow::anyhow!("parsing vault service credential '{id}': {e}"))?;
         if value.get("name").and_then(J::as_str) == Some(name) {
+            if !ah_vault::service_payload_belongs_to(&value, &id) {
+                return Err(ah_vault::VaultError::ServiceCredentialMismatch(id).into());
+            }
             let secret = value.get("secret").and_then(J::as_str).ok_or_else(|| {
                 anyhow::anyhow!("vault service credential '{name}' has no 'secret' field")
             })?;
@@ -455,5 +458,42 @@ fn open_service_secret_by_name(vault: &mut ah_vault::Vault, name: &str) -> Resul
         ),
         1 => Ok(matches.into_iter().next().expect("exactly one match")),
         n => bail!("secret-ref credential '{name}' is ambiguous: {n} vault credentials share it"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `secret-ref` option gets a credential only from the vault object of that credential's id. The error
+    /// names the id only.
+    #[test]
+    fn a_secret_ref_resolves_only_to_the_credential_it_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vault = ah_vault::Vault::open(dir.path().join("vault"));
+        vault.create("secret-ref-passphrase").expect("create the vault");
+        let payload = json!({
+            "name": "wanted", "service": "svc", "kind": "api_key", "secret": "FAKE-SECRET-VALUE",
+        })
+        .to_string();
+        vault
+            .seal_service_credential("wanted", "svc", payload.as_bytes())
+            .expect("seal");
+        let secret =
+            open_service_secret_by_name(&mut vault, "wanted").expect("control: it resolves");
+        assert_eq!(secret, "FAKE-SECRET-VALUE");
+
+        vault.remove_service_credential("wanted", "svc").expect("remove");
+        vault
+            .seal_service_credential("elsewhere", "svc", payload.as_bytes())
+            .expect("seal under another id");
+        let error = open_service_secret_by_name(&mut vault, "wanted").expect_err("refused");
+        let text = format!("{error:#}");
+        let id = ah_vault::svc_object_id("elsewhere", "svc");
+        assert!(
+            text.contains(&id) && text.contains("ah credentials add"),
+            "{text}"
+        );
+        assert!(!text.contains("FAKE-SECRET-VALUE"), "{text}");
     }
 }

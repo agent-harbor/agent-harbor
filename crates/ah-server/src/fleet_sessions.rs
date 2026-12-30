@@ -338,6 +338,23 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// Change the tags of the feedback request `request_id` that `server`'s
+    /// session `session_id` raised, on that server, as the daemon's tags route
+    /// forwards a fleet session's change (`specs/Agent-Feedback.md` § Tags).
+    pub async fn fleet_set_question_tags(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        change: &ah_rest_api_contract::FeedbackTagsChange,
+    ) -> Result<ah_rest_api_contract::FeedbackTagsResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .set_session_feedback_tags(session_id, request_id, change)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` through an elevation of
     /// the session: its PTY frames, until the elevation ends (the session's
     /// streams ended, or the server does not know it). The elevation lease

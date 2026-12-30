@@ -40,6 +40,16 @@
 //! counted apart and adds no dollar. The dollars are never a subscription or
 //! plan-worth figure, and no series carries both tokens and dollars.
 //!
+//! # Unpriced models in the log (spec § Design: unpriced models in the log)
+//!
+//! The unpriced counter's `model` is `other` for a name the table lacks, so
+//! the first unpriced exchange of each model name is also logged once
+//! (`llm_proxy_model_unpriced`) with the name, bounded by
+//! [`bounded_model_name`], and the provider. At most
+//! [`MAX_UNPRICED_MODELS_LOGGED`] names are logged per process, then one
+//! `llm_proxy_unpriced_models_capped`; a client cannot grow the set or the
+//! log beyond that.
+//!
 //! # Tokens per account (`account_tokens_total`, M6c)
 //!
 //! `ah_llm_proxy_account_tokens_total{agent,account,plan,direction}` counts
@@ -188,6 +198,36 @@ impl UsageProvider {
 
 /// The `model` label of every series whose model is outside the allow-list.
 pub const OTHER_MODEL: &str = "other";
+
+/// The most characters of a model name kept for the unpriced-model log
+/// (spec § Unpriced models in the log); a longer name keeps these and ends in `...`.
+pub const MAX_UNPRICED_MODEL_NAME_CHARS: usize = 128;
+
+/// The most distinct unpriced model names one process logs (spec § Unpriced models in the log).
+pub const MAX_UNPRICED_MODELS_LOGGED: usize = 32;
+
+/// `model` as the unpriced-model log may hold it: every character outside
+/// printable ASCII (a control character, a line break, any non-ASCII) is
+/// `?`, so the name cannot forge or break a log line, and only its first
+/// [`MAX_UNPRICED_MODEL_NAME_CHARS`] characters are kept.
+pub fn bounded_model_name(model: &str) -> String {
+    let mut chars = model.chars();
+    let mut bounded: String = chars
+        .by_ref()
+        .take(MAX_UNPRICED_MODEL_NAME_CHARS)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if chars.next().is_some() {
+        bounded.push_str("...");
+    }
+    bounded
+}
 
 /// The `model` label of `model` served by `provider`: the price table row's
 /// id when the table's section of `provider` prices it (a dated snapshot or
@@ -386,6 +426,9 @@ pub struct UsageObservation {
     /// The reasoning tokens reported (a subset of `output`), where reported.
     pub reasoning: Option<u64>,
     pub price: ExchangePrice,
+    /// For an unpriced exchange, the requested model's name, bounded
+    /// ([`bounded_model_name`]), for the once-per-name log (spec § Unpriced models in the log).
+    pub unpriced_model: Option<String>,
 }
 
 impl UsageObservation {
@@ -411,6 +454,7 @@ impl UsageObservation {
             tokens: Vec::new(),
             reasoning: None,
             price: ExchangePrice::NoUsage,
+            unpriced_model: None,
         };
         if !(200..300).contains(&exchange.status) {
             return absent;
@@ -434,6 +478,7 @@ impl UsageObservation {
             .is_some_and(|(_, estimated)| estimated)
             || (dialect == UsageDialect::GeminiGenerateContent
                 && gemini_answer_cut(exchange.response_body));
+        let price = price_of(&model, &usage, day);
         Self {
             series,
             coverage: if cut {
@@ -443,7 +488,9 @@ impl UsageObservation {
             },
             tokens,
             reasoning: usage.output_reasoning_tokens.or(usage.output_thoughts_tokens),
-            price: price_of(&model, &usage, day),
+            unpriced_model: matches!(price, ExchangePrice::Unpriced)
+                .then(|| bounded_model_name(&model)),
+            price,
         }
     }
 }
@@ -555,6 +602,35 @@ struct UsageCounts {
     account_tokens: BTreeMap<(String, String, &'static str, TokenKind), u64>,
     /// The `plan` label of each (agent, account), as last resolved.
     plans: BTreeMap<(String, String), &'static str>,
+    /// The bounded unpriced model names already logged (spec § Unpriced models in the log), at most
+    /// [`MAX_UNPRICED_MODELS_LOGGED`].
+    unpriced_logged: std::collections::BTreeSet<String>,
+    /// Whether the cap's one event was logged; no name is logged after it.
+    unpriced_capped: bool,
+}
+
+/// What one unpriced exchange logs, decided under the lock and logged after
+/// it is released (spec § Unpriced models in the log).
+enum UnpricedLog {
+    Name(String),
+    Capped,
+}
+
+impl UsageCounts {
+    /// Whether the unpriced exchange of `model` (bounded) is the first of its
+    /// name: a new name is remembered while fewer than the cap are, and the
+    /// first new name past the cap logs the cap once.
+    fn unpriced_log(&mut self, model: &str) -> Option<UnpricedLog> {
+        if self.unpriced_capped || self.unpriced_logged.contains(model) {
+            return None;
+        }
+        if self.unpriced_logged.len() >= MAX_UNPRICED_MODELS_LOGGED {
+            self.unpriced_capped = true;
+            return Some(UnpricedLog::Capped);
+        }
+        self.unpriced_logged.insert(model.to_string());
+        Some(UnpricedLog::Name(model.to_string()))
+    }
 }
 
 impl UsageCounts {
@@ -710,7 +786,24 @@ impl UsageCounters {
 
     /// Add one read exchange to the counters.
     pub fn add(&self, observation: UsageObservation) {
+        let provider = observation.series.provider;
+        let unpriced_log = self.count(observation);
+        // Logged with the counters' lock released.
+        match unpriced_log {
+            Some(UnpricedLog::Name(model)) => {
+                crate::log_events::log_model_unpriced(&model, provider.as_str());
+            }
+            Some(UnpricedLog::Capped) => {
+                crate::log_events::log_unpriced_models_capped(MAX_UNPRICED_MODELS_LOGGED);
+            }
+            None => {}
+        }
+    }
+
+    /// Add `observation` under the lock; what its unpriced exchange logs.
+    fn count(&self, observation: UsageObservation) -> Option<UnpricedLog> {
         let mut counts = self.counts();
+        let mut unpriced_log = None;
         // A pair first seen now gets its rare series at 0 too, so the next
         // unpriced exchange of another of its models is not lost.
         counts.seed(
@@ -734,6 +827,9 @@ impl UsageCounters {
             ExchangePrice::Unpriced => {
                 let total = counts.unpriced.entry(observation.series.clone()).or_insert(0);
                 *total = total.saturating_add(1);
+                if let Some(model) = observation.unpriced_model.as_deref() {
+                    unpriced_log = counts.unpriced_log(model);
+                }
             }
         }
         for (kind, count) in observation.tokens {
@@ -746,6 +842,7 @@ impl UsageCounters {
         }
         let total = counts.exchanges.entry((observation.series, observation.coverage)).or_insert(0);
         *total = total.saturating_add(1);
+        unpriced_log
     }
 
     /// The counters now, for the admin surface.

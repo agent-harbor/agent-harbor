@@ -11,7 +11,7 @@ last_updated: 2026-12-06
 # Permission rules and approval mode
 
 > ☐ Proposed. Part of [Shared Agent Configuration](README.md). Serves
-> SAC-AREQ2 and SAC-AREQ3. Security-critical ([README § Security](README.md#security)).
+> SAC-REQ2 and SAC-REQ3. Security-critical ([README § Security](README.md#security)).
 
 Every surveyed agent decides, per tool call, whether to run it, ask the user,
 or refuse, from allow / ask / deny rules and an approval mode. These keys set

@@ -12,10 +12,10 @@ check and the fixture tests in the required gate of every pull request into
 The product requirements these rules exist for are in
 [Local-State-Isolation.md](../specs/Local-State-Isolation.md): a released
 build must always open its own state, whatever other build ran on the machine
-(DBISO-AREQ1). Release builds are built only from commits on the
+(DBISO-REQ1). Release builds are built only from commits on the
 [release refs](../specs/Local-State-Channels.md#release-refs), so the rules
 below that protect release databases bind from the moment a migration enters
-the **freeze set**, the migrations at `dev`'s tip (DBISO-AREQ9). Outside the
+the **freeze set**, the migrations at `dev`'s tip (DBISO-REQ9). Outside the
 freeze set a migration may still be rewritten. While releases are also cut
 from `agents` (during this campaign), a rewrite there that affects a released
 `agents` build must ship with a flatten (rule 6). The one sanctioned rewrite of a frozen
@@ -213,7 +213,7 @@ modified`). Changing a statement, keyword, literal or identifier of a
    manifest's new SHA-384. Any other change to the manifest is a visible,
    reviewed act. The chain and lineage snapshots are pinned in the same
    manifest (by raw bytes; they are not SQL) and are never regenerated.
-6. **Frozen in the freeze set (DBISO-AREQ9).** A migration in
+6. **Frozen in the freeze set (DBISO-REQ9).** A migration in
    the [freeze set](../specs/Database-Promotion-Gates.md#the-freeze-set) is
    never renumbered, renamed, deleted or edited beyond comments, by anyone,
    except by a registered [flatten](#flattening). Outside it (on branches
@@ -238,11 +238,11 @@ modified`). Changing a statement, keyword, literal or identifier of a
    on `agents` (the DBISO-M10 push), no flatten can ship, so such a rewrite
    waits for or joins that push.
 
-7. **Landing order is version order (DBISO-AREQ10).** Every migration you
+7. **Landing order is version order (DBISO-REQ10).** Every migration you
    bring to `dev` or `stable` must be above the maximum version in the
    freeze set. Renumber on your branch when it is not; the `dev` gate's
    [range check](#the-range-check) refuses it otherwise.
-8. **Backward compatible within a lineage (DBISO-AREQ8).** Older releases
+8. **Backward compatible within a lineage (DBISO-REQ8).** Older releases
    keep writing a database that a newer release migrated, so a migration that
    enters the freeze set stays inside the statement allow-list of
    [Database-Promotion-Gates.md rule 3](../specs/Database-Promotion-Gates.md#rules);
@@ -255,9 +255,9 @@ modified`). Changing a statement, keyword, literal or identifier of a
    The same holds on `agents` between fleet pins, which no gate proves: a
    failed daemon hand-over gives the database back to the previous pin's
    build, which opens it as class `ahead`
-   ([Live-Upgrades.md](../specs/Live-Upgrades.md) LU-AREQ7). Down
+   ([Live-Upgrades.md](../specs/Live-Upgrades.md) LU-REQ7). Down
    migrations are never run for a rollback.
-9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
+9. **The build embeds what the tree has (DBISO-REQ11).** `build.rs` of each
    crate that embeds migrations tracks its migration roots, so adding a file
    rebuilds the crate. `ah health` prints the embedded head and set digest;
    compare it with the tree when a database refuses a build you just made.
@@ -475,7 +475,7 @@ stays `ah_schema_migrations`, and no post-flatten database has a
 `_sqlx_migrations` table. A pre-flatten build therefore sees a post-flatten
 database as one of its own generation and refuses it ("previously applied but
 is missing") instead of deleting it as legacy. Rollback across a flatten is
-not supported (DBISO-AREQ20).
+not supported (DBISO-REQ20).
 
 ## Legacy databases
 

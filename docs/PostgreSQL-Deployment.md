@@ -407,12 +407,12 @@ temporary files that spill past `work_mem` stay unencrypted, it needs
 Percona's patched server, and Percona recommends an external key manager
 (Vault, OpenBao or KMIP) over its key-file provider for production.
 
-The requirements are FHA-AREQ6 and FHA-AREQ15 in
+The requirements are FHA-REQ6 and FHA-REQ15 in
 [`specs/Durable-Execution-State-and-HA.md` § 10](../specs/Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql).
 
 ## High availability: the NixOS database pair
 
-The hub's highly available database (FHA-AREQ2, FHA-AREQ6, FHA-AREQ12) is
+The hub's highly available database (FHA-REQ2, FHA-REQ6, FHA-REQ12) is
 three NixOS modules. Placing them on hosts, and naming those hosts, is the
 deployment's work.
 
@@ -621,6 +621,11 @@ psql -c "SELECT * FROM _sqlx_migrations ORDER BY installed_on DESC LIMIT 5;"
    - Enable pgAudit for comprehensive logging
    - Log authentication failures
    - Monitor for unusual query patterns
+
+5. **Logins on the machines that run tasks**
+   - Tasks of the organization's members work with the logins of the server or
+     executor they run on (Git, SSH, `gh`), so everybody who may start tasks can
+     use those logins
 
 ## Further Reading
 

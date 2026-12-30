@@ -29,15 +29,23 @@ use crate::extension_install::{
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 
-fn require_org_admin(principal: &AuthenticatedTenantPrincipal) -> ServerResult<()> {
+/// What [`require_org_admin`] refuses on this module's own routes.
+const INSTALL_OR_GRANTS: &str = "installing an Extension or changing its grants";
+
+/// Refuse with `403` unless the caller is an organization owner or operator (a
+/// single-user server's caller is its owner). The routes that add, install,
+/// update, uninstall or remove an Extension or change its grants call it before
+/// they write anything; `action` names the refused act in the error.
+pub(crate) fn require_org_admin(
+    principal: &AuthenticatedTenantPrincipal,
+    action: &str,
+) -> ServerResult<()> {
     if principal.can_access_org_level_resources() {
         Ok(())
     } else {
-        Err(ServerError::Forbidden(
-            "installing an Extension or changing its grants needs the organization owner or operator \
-             role"
-                .to_string(),
-        ))
+        Err(ServerError::Forbidden(format!(
+            "{action} needs the organization owner or operator role"
+        )))
     }
 }
 
@@ -162,7 +170,7 @@ pub async fn install(
     State(state): State<AppState>,
     Json(req): Json<ExtensionInstallRequest>,
 ) -> ServerResult<Json<ExtensionInstallResponse>> {
-    require_org_admin(&principal)?;
+    require_org_admin(&principal, INSTALL_OR_GRANTS)?;
     let scope = super::extensions::parse_scope(req.scope.as_deref())?;
     let approvals = parse_approvals(req.approvals)?;
     let update_policy = req
@@ -255,7 +263,7 @@ pub async fn uninstall(
     State(state): State<AppState>,
     Json(req): Json<ExtensionUninstallRequest>,
 ) -> ServerResult<Json<ExtensionUninstallResponse>> {
-    require_org_admin(&principal)?;
+    require_org_admin(&principal, INSTALL_OR_GRANTS)?;
     let plugins_dir = crate::plugin_frames::plugin_frames_enabled()
         .then(server_install::host_plugins_dir)
         .flatten();
@@ -379,7 +387,7 @@ async fn change(
     name: &str,
     change: ApprovalChange,
 ) -> ServerResult<Json<ExtensionGrantsResponse>> {
-    require_org_admin(principal)?;
+    require_org_admin(principal, INSTALL_OR_GRANTS)?;
     let org = tenant.org_id().as_str();
     server_install::change_approvals(
         state.db.clone(),
@@ -493,7 +501,7 @@ pub async fn update(
     State(state): State<AppState>,
     Json(req): Json<ExtensionUpdateRequest>,
 ) -> ServerResult<Json<ExtensionUpdateResponse>> {
-    require_org_admin(&principal)?;
+    require_org_admin(&principal, INSTALL_OR_GRANTS)?;
     let registry_root = PathBuf::from(&req.marketplace);
     let org = tenant.org_id().as_str();
     let outcome = server_install::update(server_install::ServerInstall {

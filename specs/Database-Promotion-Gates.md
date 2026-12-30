@@ -9,7 +9,7 @@ last_updated: 2026-10-27
 > **Status:** ◐ Partly implemented: the exact embedding (DBISO-M7) and the
 > hooks, flatten registration and range check (DBISO-M5); the fixture tests
 > and the flatten itself are planned. Part of the DBISO initiative: the requirements are in
-> [Local-State-Isolation.md](Local-State-Isolation.md#authoritative-requirements),
+> [Local-State-Isolation.md](Local-State-Isolation.md#requirements),
 > the milestones (DBISO-M5, DBISO-M7, DBISO-M8, DBISO-M10) in
 > [2026-10-24-Local-State-Isolation.milestones.org](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
 > The contributor procedure is in
@@ -24,7 +24,7 @@ migrations at the tip of `origin/dev`. Outside it, on branches and on
 `agents`, migrations change freely. While `agents` is a
 [release ref](Local-State-Channels.md#release-refs), a rewrite there that would strand the databases of a released
 `agents` build ships with a [flatten](#the-flatten), which resets them loudly
-(DBISO-AREQ17), instead of being refused ([§ Release refs outside the `dev`
+(DBISO-REQ17), instead of being refused ([§ Release refs outside the `dev`
 gates](#release-refs-outside-the-dev-gates)). `agents` has no CI, by the
 branching policy of the Metacraft development guidelines ("`agents` Has No CI:
 Local Gates Only"), so its gates are local hooks. The hard gates run on every
@@ -35,7 +35,7 @@ rewrite a frozen migration is a flatten.
 
 ## Rules
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
+Serves: DBISO-REQ9, DBISO-REQ10, DBISO-REQ11, DBISO-REQ8, DBISO-REQ14.
 
 1. **Frozen in the freeze set.** A migration file in the
    [freeze set](#the-freeze-set) never changes version, name or normalized
@@ -46,7 +46,7 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
    a migration may be renumbered, edited, squashed or deleted; the databases
    that applied the earlier form are dev stores, which
    [refuse it and are repaired](Local-State-Recovery.md#repair)
-   (DBISO-AREQ13).
+   (DBISO-REQ13).
 2. **Landing order is version order.** Every migration a pull request into
    `dev` or `stable` adds has a version above every version of its migration
    root in the freeze set, and no version repeats
@@ -110,10 +110,10 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
 
 ## The freeze set
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ1.
+Serves: DBISO-REQ9, DBISO-REQ10, DBISO-REQ1.
 
 The **freeze set** is the set of migration files at the tip of `origin/dev`
-(DBISO-AREQ9): the migrations every `dev` and `stable` release may have
+(DBISO-REQ9): the migrations every `dev` and `stable` release may have
 applied, and so the set no change may rewrite (rule 1). It is the same
 whichever refs `release-refs.toml` lists; no setting changes it.
 
@@ -129,10 +129,10 @@ build with a history later builds do not recognize (it renumbers, edits or
 deletes a migration that build contains, or adds one below that build's
 newest version) ships with a registered [flatten](#the-flatten) in the same
 push. The flatten bumps the genesis, so those databases are classified
-`retired` and reset loudly, with quarantine and import (DBISO-AREQ17), rather
+`retired` and reset loudly, with quarantine and import (DBISO-REQ17), rather
 than refused. A rewrite that touches only migrations no released build
 contains needs nothing. If a change that strands a released build ships
-without a flatten, its databases are `unrecognized`: refused loudly (DBISO-AREQ5), never
+without a flatten, its databases are `unrecognized`: refused loudly (DBISO-REQ5), never
 silently misread. Each host then repairs them with `ah db repair`, or a
 flatten pushed afterwards retires their genesis so that the next build
 resets them as `retired`. A flatten needs the
@@ -169,7 +169,7 @@ When the fetch fails it falls back to the local tags and says so.
 
 ## Gates by branch
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ14.
+Serves: DBISO-REQ9, DBISO-REQ10, DBISO-REQ14.
 
 | Where                                                            | What it checks                                                                                                                                                                                                                                                                                       | Effect                                                                                 |
 | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -255,7 +255,7 @@ branch; it proves the tree is self-consistent, which the range check assumes.
 
 ## The flatten
 
-Serves: DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ1, DBISO-AREQ20.
+Serves: DBISO-REQ17, DBISO-REQ9, DBISO-REQ1, DBISO-REQ20.
 
 A **flatten** replaces a migration set with one new genesis migration and
 retires the old one ([Local-State-Isolation.md § Lineages and flattens](Local-State-Isolation.md#lineages-and-flattens)).
@@ -349,7 +349,7 @@ next promotion, through the same rule.
 
 ## Fixture tests
 
-Serves: DBISO-AREQ14, DBISO-AREQ8, DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ20.
+Serves: DBISO-REQ14, DBISO-REQ8, DBISO-REQ17, DBISO-REQ5, DBISO-REQ20.
 
 The fixture tests run a **candidate**, a `release`-channel build of the pull
 request's merge commit made by the gate and never published, against a corpus
@@ -492,7 +492,7 @@ step 2 asserts instead that `B` refuses the candidate's stores and that their
 bytes are unchanged after `B` ran, and that `B`, given the quarantined
 originals restored by the documented procedure
 ([Local-State-Recovery.md § Rollback across a flatten](Local-State-Recovery.md#rollback-across-a-flatten)),
-starts and reads its set (DBISO-AREQ20). A change that is not backward
+starts and reads its set (DBISO-REQ20). A change that is not backward
 compatible thus never passes as an in-place migration.
 
 ### Hosted rollback

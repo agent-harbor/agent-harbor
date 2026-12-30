@@ -290,8 +290,16 @@ pub struct ProgressScore {
     /// Contribution from network bytes.
     pub network_bytes_component: f64,
 
-    /// Contribution from output bytes.
+    /// Contribution from output bytes: 0 while the output is unknown
+    /// ([`Self::output_unknown`]).
     pub output_bytes_component: f64,
+
+    /// Whether the output was unknown at the latest sample
+    /// ([`crate::progress::ProgressSample::output_unknown`]). The output
+    /// signal then left the score, and [`Self::total`] is the other
+    /// components scaled up to the full weight.
+    #[serde(default)]
+    pub output_unknown: bool,
 
     /// Contribution from CPU time with syscalls.
     pub cpu_syscall_component: f64,
@@ -315,6 +323,7 @@ impl ProgressScore {
             io_bytes_component: 0.0,
             network_bytes_component: 0.0,
             output_bytes_component: 0.0,
+            output_unknown: false,
             cpu_syscall_component: 0.0,
             is_busyloop: false,
             is_stalled: false,

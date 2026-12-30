@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator approves the SDS-AREQ6 amendment and the open questions in specs/Sensitive-Data-Sources.md § First-party navigation. Then write the M1 tests so they fail, and implement M2 to M4. No test is marked passed until it exists and fails first.
+  :next_steps: Operator approves the SDS-REQ6 amendment and the open questions in specs/Sensitive-Data-Sources.md § First-party navigation. Then write the M1 tests so they fail, and implement M2 to M4. No test is marked passed until it exists and fails first.
   :last_updated: 2026-11-05
   :current_milestone: M0
   :END:
@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Stop the step-up prompt from appearing on the Agent Harbor app's own task navigation, while keeping the per-read budget and the prompt for third-party clients that dump history.
-  :related_specs: [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] (SDS-AREQ6, SDS-AREQ12, § First-party navigation)
+  :related_specs: [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] (SDS-REQ6, SDS-REQ12, § First-party navigation)
   :operator_request: R22 (op-ledger, 2026-11-05 ~13:30 EET)
   :END:
 
@@ -21,7 +21,7 @@
   try rapidly dump information). Going to a next task every second or so is
   perfectly fine user activity."
 
-  The governing requirement is SDS-AREQ6 as amended on 2026-11-05. Its design
+  The governing requirement is SDS-REQ6 as amended on 2026-11-05. Its design
   is § First-party navigation in the same spec. The amendment is proposed and
   not approved. Milestones M2 to M4 do not start until it is.
 
@@ -34,8 +34,8 @@
    :END:
 
 *** Deliverables
-    - [X] SDS-AREQ6 amended with the operator's decision (verbatim) and the first-party exception
-    - [X] SDS-AREQ12 "Observed" clause amended for first-party sessions
+    - [X] SDS-REQ6 amended with the operator's decision (verbatim) and the first-party exception
+    - [X] SDS-REQ12 "Observed" clause amended for first-party sessions
     - [X] Principals table: first-party navigation ledger, third-party UI ledger
     - [X] § First-party navigation: options A, B, C, principal kinds, proposed numbers, layering, what is given up and what is kept, open questions
     - [ ] Operator approval recorded here, naming the approver
@@ -81,7 +81,7 @@
       status: pending
       file: crates/ah-rest-server/tests/data_access_first_party_navigation.rs
 
-** M2: Credential kind and first-party ledger (SDS-AREQ6)
+** M2: Credential kind and first-party ledger (SDS-REQ6)
    :PROPERTIES:
    :status: planned
    :depends_on: M1
@@ -99,7 +99,7 @@
       status: pending
       file: crates/ah-config-types/tests/data_sources_first_party_budget.rs
 
-** M3: WebUI navigation without the prompt (SDS-AREQ6, SDS-AREQ12)
+** M3: WebUI navigation without the prompt (SDS-REQ6, SDS-REQ12)
    :PROPERTIES:
    :status: planned
    :depends_on: M2
@@ -113,7 +113,7 @@
 *** Verification
     - The Playwright test named in M1 (sds_areq6_first_party_ui_walk_one_per_second_never_sees_step_up) must pass after this milestone; it is not repeated here.
 
-** M4: Audit and adversarial review (SDS-AREQ6)
+** M4: Audit and adversarial review (SDS-REQ6)
    :PROPERTIES:
    :status: planned
    :depends_on: M2

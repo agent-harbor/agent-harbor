@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel autohide -->
+<!-- cspell:words requirement requirements Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel autohide -->
 
 # Right sidebar (the changes sidebar) — design brief
 
@@ -13,16 +13,16 @@ human-factors rules, evaluation criteria),
 
 **Implements:**
 [Task-Details-Review-Sidebar.md → The Changes Sidebar](../../Task-Details-Review-Sidebar.md#the-changes-sidebar)
-(RS-AREQ3..RS-AREQ6, RS-AREQ9..RS-AREQ20),
+(RS-REQ3..RS-REQ6, RS-REQ9..RS-REQ20),
 [WebUI-PRD.md → Review Sidebar](../../WebUI-PRD.md#review-sidebar), the Right
 Column of [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-page)
 (the diff viewer),
-[WHOME-AREQ3](../../WebUI-PRD.md#whome-areq3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
-[WHOME-AREQ6](../../WebUI-PRD.md#whome-areq6-the-changes-sidebar-is-managed-by-the-system),
-[WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
-[TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
-[TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
+[WHOME-REQ3](../../WebUI-PRD.md#whome-req3-widening-a-sidebar-reflows-it-a-double-click-on-its-toggle-maximizes-it),
+[WHOME-REQ6](../../WebUI-PRD.md#whome-req6-the-changes-sidebar-is-managed-by-the-system),
+[WHOME-REQ9](../../WebUI-PRD.md#whome-req9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
+[TDP-REQ10](../../WebUI-Task-Details-Page.md#tdp-req10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
+[TDP-REQ16](../../WebUI-Task-Details-Page.md#tdp-req16-switching-the-center-view-leaves-the-sidebars-alone),
+[TDP-REQ23](../../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), and the filter language of
 [Encrypted-Chat-History-Database.md → shortcuts](../../Encrypted-Chat-History-Database.md#filter-language-shortcuts).
 
@@ -49,18 +49,18 @@ keyboard, dense but legible).
 Top workflows, each of which must be fast and obvious from a screenshot:
 
 1. **Approve, edit or reject a proposed AREQ** from "Needs your approval"
-   (one click; inline edit in place; RS-AREQ9, RS-AREQ11).
-2. **Comment on a range** of an AREQ or a diff and send it to the Manager as
-   `Regarding "<quote>": <comment>` (RS-AREQ18).
+   (one click; inline edit in place; RS-REQ9, RS-REQ11).
+2. **Comment on a range** of a requirement or a diff and send it to the Manager as
+   `Regarding "<quote>": <comment>` (RS-REQ18).
 3. **Scan the spec changes** with the wide-blast-radius files at the top
-   (RS-AREQ3, RS-AREQ9).
+   (RS-REQ3, RS-REQ9).
 4. **Check the tests** of the scope, failing first, added ones marked
-   (RS-AREQ5).
+   (RS-REQ5).
 5. **Read the code diff**: jump between files, read syntax-highlighted
    unified diffs with word diff and line numbers, load the full file,
-   widen to read diffs side by side (RS-AREQ20).
+   widen to read diffs side by side (RS-REQ20).
 6. **Narrow** any tab with the filter box (sigils, `?` menu, advanced panel
-   with per-milestone / per-commit grouping; RS-AREQ19).
+   with per-milestone / per-commit grouping; RS-REQ19).
 
 ## 2. Elements and states
 
@@ -69,7 +69,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
 - **RSB-1** The sidebar has exactly two fixed rows above its scroll area: the
   tab bar, then the filter box. Nothing else sits above the tabs (no
   "Files"/"Changes" level, no grouping dropdown, no title row, and no notice:
-  "Changes unavailable" sits under the filter box; RS-AREQ9, RS-AREQ19). The
+  "Changes unavailable" sits under the filter box; RS-REQ9, RS-REQ19). The
   tab bar is exactly `--spacing-sidebar-header` tall (42 px, app.css), the
   one token the left sidebar's header band uses too, so the two filter boxes
   sit at the same y on every page and at every width (LSB-52, LSB-53).
@@ -88,7 +88,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   start switching to their full screen version (so they hide the content below
   them when toggled)").
 - **RSB-2** The five tabs read, in order, **Requirements**, **Specs**,
-  **Implementation Details**, **Tests**, **Code** (RS-AREQ9). Labels are
+  **Implementation Details**, **Tests**, **Code** (RS-REQ9). Labels are
   exactly these words in both themes and at every width where they fit.
 - **RSB-3** The tab bar is one row at every width, never wrapped and never
   scrolled sideways, in three forms by the room it has: from a 560 px bar
@@ -121,7 +121,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   distinct (brand-tinted pill) from a plain count.
 - **RSB-6** The filter box sits directly below the tab bar and is the same
   component, height, radius, background (`--surface-input`) and type as the
-  left sidebar's filter box (WHOME-AREQ9). Its placeholder names the tab and
+  left sidebar's filter box (WHOME-REQ9). Its placeholder names the tab and
   ends "Type ? for help" ("Filter requirements… Type ? for help",
   "Filter specs…", "Filter implementation details…", "Filter tests…",
   "Filter code…"); the placeholder is not truncated at any captured size
@@ -155,16 +155,16 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   same input styling as the filter box (not browser-default chrome on a
   dark page).
 
-### 2.2 Requirements tab (RS-AREQ9, RS-AREQ11, RS-AREQ13, RS-AREQ18)
+### 2.2 Requirements tab (RS-REQ9, RS-REQ11, RS-REQ13, RS-REQ18)
 
 - **RSB-12** Three blocks in order: **Needs your approval**, **In this
   scope**, **Undelivered** (collapsed by default). Each block heading is
   11–12 px semibold uppercase with tracking, `--text-secondary`, followed by
   its count; headings of all tabs share this one style.
 - **RSB-13** An empty block shows one muted sentence (≥ 12 px, ≥ 4.5:1) that
-  says what is absent ("No AREQ is waiting for your approval."), not a
+  says what is absent ("No requirement is waiting for your approval."), not a
   blank gap and not a large illustration.
-- **RSB-14** **AREQ card, proposed:** title (13 px medium, heading colour,
+- **RSB-14** **requirement card, proposed:** title (13 px medium, heading colour,
   up to 2 lines), a 3-line excerpt (12 px / 1.6, secondary), id · repo ·
   spec path (11 px mono, truncated with the full path as tooltip), the
   origin line (11 px italic, 1 line), a stage chip `proposed`, and the
@@ -173,7 +173,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   text is clamped. A pending card is spotted in a column of cards by its
   `proposed` stage chip at the top of the card, never by a left-edge accent
   bar (the operator, 2026-11-24: "I don't quite like the braket-like left
-  border highlight on the Areqs cards in the right sidebar … Can we avoid
+  border highlight on the Requirements cards in the right sidebar … Can we avoid
   it?"); its frame is every card's structural hairline, not a brand-tinted
   border (Design-System.md, "Borders", rule 7).
 - **RSB-15** **Proposed, expanded:** the whole text, soft-wrapped paragraphs
@@ -192,8 +192,15 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   auto-growing textarea of the same font size and position (no jump > 2 px
   in the text's left edge), a 1 px brand border, and the hint line "Enter
   saves · Shift+Enter new line · Esc cancels" at ≥ 11 px. Approve and Reject
-  stay visible and enabled while editing. (Spec says saved on blur or
-  Ctrl/⌘+Enter; the code saves on Enter — see section 9's audit note.)
+  stay visible and enabled while editing. Approve clicked while the field
+  holds an unsaved edit approves the card as edited: the edit is saved
+  first, and the approval carries the saved card as its expected value; if
+  the save fails or conflicts, nothing is approved and the failure shows on
+  the card (RSB-17). Reject clicked while editing discards the edit.
+  ☐ Planned:
+  [WBG-M17](../../../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org).
+  (Spec says saved on blur or Ctrl/⌘+Enter; the code saves on Enter — see
+  section 9's audit note.)
 - **RSB-17** **Busy / failed action:** while Approve, Reject or a save runs,
   the buttons are disabled at 50 % opacity and the clicked one says what it
   does ("Approving…"); a failure prints one line in `--status-error` inside
@@ -202,21 +209,21 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   the undelivered stage; the metadata row shows age in stage, initiative,
   milestone ids (mono) and session links; `stuck` is a second chip in
   error tone. Approved cards have the neutral border, so proposed cards
-  stand out (RS-AREQ11 keeps Undo / Revert and Request Changes for them;
+  stand out (RS-REQ11 keeps Undo / Revert and Request Changes for them;
   when implemented they are secondary buttons in the same footer).
-- **RSB-19** **Agent-added AREQ awaiting post-hoc review** (FM-AREQ50) shows
+- **RSB-19** **Agent-added requirement awaiting post-hoc review** (FM-REQ50) shows
   its own badge ("agent-added") beside the stage chip and an Approve that
   confirms it.
-- **RSB-20** **In this scope rows:** one compact row per AREQ change: a
+- **RSB-20** **In this scope rows:** one compact row per requirement change: a
   change chip (`added` / `modified` / `removed`, each with a distinct tone
-  and the word, never colour alone), the AREQ id in mono, the title
+  and the word, never colour alone), the requirement id in mono, the title
   truncated, then path and group label on a second 11 px line. Row height
   ≤ 44 px.
 - **RSB-21** **Undelivered:** the disclosure (`▸`/`▾` plus label and count)
   is a button with a ≥ 24 px tall hit area; when open, the **By stage / By
   initiative** select sits on the heading's row, and groups have 11 px
   medium sub-headings with counts.
-- **RSB-22** **Range comment on an AREQ (popup open):** selecting text in a
+- **RSB-22** **Range comment on a requirement (popup open):** selecting text in a
   card's title or text shows a small **Comment** button within 8 px of the
   selection end; clicking it opens a popover (`.popup-surface`) with the
   quote (a left-ruled blockquote, ≤ 3 lines), a textarea (≥ 2 rows,
@@ -227,22 +234,22 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   tone for ~1.2 s, then it closes.
 - **RSB-23** **Comment button composer** (the footer's Comment): the same
   visual as RSB-22, docked inside the card under the footer, with
-  "Regarding "<quote>"" or "Regarding the whole AREQ" as its first line.
+  "Regarding "<quote>"" or "Regarding the whole requirement" as its first line.
   The two composers are one visual design (same paddings, button styles,
   type).
 
-### 2.3 Specs, Implementation Details, Tests (RS-AREQ3, RS-AREQ5, RS-AREQ6)
+### 2.3 Specs, Implementation Details, Tests (RS-REQ3, RS-REQ5, RS-REQ6)
 
 - **RSB-24** **Specs:** a "Spec changes" block of one card per spec file:
   path (11–12 px mono, heading colour), a **wide blast radius** chip
-  (warning tone, word included) on the files of RS-AREQ3, the group label,
-  the summary (12 px, secondary, measure ≤ 75 ch), then the file's AREQ ids
+  (warning tone, word included) on the files of RS-REQ3, the group label,
+  the summary (12 px, secondary, measure ≤ 75 ch), then the file's requirement ids
   as small chips with their change kind. Wide-blast-radius files sort
   first. Below: the "Changed files" diffs of the scope groups (2.4), with a
   "Wide blast radius" notice band at the top of each affected group.
   ☐ Amended 2026-11-24
   ([Specialized-Spec-Renderers.md](../../Specialized-Spec-Renderers.md)
-  SSR-AREQ2, SSR-AREQ4): a card is one **document** (a feature catalog's
+  SSR-REQ2, SSR-REQ4): a card is one **document** (a feature catalog's
   files are one card), carries its kind as a brand chip when a specialized
   renderer exists, and opens the document — its renderer, its Diff, its
   Source — in place of the card list, with "← Specs" back.
@@ -265,7 +272,7 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   `@xl/@4xl/@7xl` grid (tests), with equal gutters (8 px) and no orphan
   gap at the right edge.
 
-### 2.4 Code tab, files panel and diff viewer (RS-AREQ20)
+### 2.4 Code tab, files panel and diff viewer (RS-REQ20)
 
 - **RSB-28** The Code tab is the task-details page's diff viewer, the same
   component on every page (no second diff viewer). Its header shows the
@@ -351,7 +358,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 ### 2.5 Shell behaviour: width, resize, maximize
 
 - **RSB-44** **Default width** until the operator resizes it: an even split
-  with the central column within 1 px (RS-AREQ19). The widths per size, the
+  with the central column within 1 px (RS-REQ19). The widths per size, the
   900 px behaviour and the minimum (220 px) are the page's, in
   [task-details.md § 3.1](task-details.md#31-proportions-per-size-defaults-the-users-resized-widths-win).
 - **RSB-45** **Resize handle:** a 4 px line drawn in `--border-subtle`
@@ -368,7 +375,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 - **RSB-47** **Hidden / collapsed** (`pages-taskdetails--right-collapsed`):
   no remnant strip, no orphan border; the centre takes the room.
 - **RSB-48** Switching the centre view (GUI/TUI/LLM) leaves the sidebar's
-  tab, scroll, width, pinned state and open file unchanged (TDP-AREQ16); a
+  tab, scroll, width, pinned state and open file unchanged (TDP-REQ16); a
   capture before and after a switch is pixel-identical within the sidebar.
 - **RSB-49** **Opened read-only file** (a file link clicked in the feed):
   shows above the tabs with its path, a close button (≥ 24 px) and the
@@ -386,14 +393,14 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 - **RSB-51** **Error:** a one-line banner under the tab bar (role `alert`,
   error tint, ≥ 12 px, ≥ 4.5:1) "Changes unavailable: <reason>" with a
   **Retry** button; data loaded earlier stays shown beneath it (never
-  blanked; the TDP-AREQ12 rule applied here).
+  blanked; the TDP-REQ12 rule applied here).
 - **RSB-52** **Empty scope:** each tab's empty message names the scope and
   the category ("No spec changes on `ux-home`", "No changes in this
   category."), muted but ≥ 4.5:1, left-aligned with the cards' left edge.
 - **RSB-53** **No changes sidebar supplied** (`pages-home--no-changes-sidebar`):
   the right column's placeholder says why in one sentence, centred
   vertically in the upper third, with no broken frame.
-- **RSB-54** **System-managed tab** (RS-AREQ13): the sidebar opens on
+- **RSB-54** **System-managed tab** (RS-REQ13): the sidebar opens on
   Requirements when approvals wait, else on the first tab with changes; it
   never moves away from a tab the operator picked or while the operator is
   typing in it (verified by play function; no visual flicker of the tab
@@ -413,7 +420,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 - **RSB-57** Vertical economy budgets (at 12 px body):
   - tab bar: 40–44 px, filter row 50 px including its padding, so the two
     fixed rows take ≤ 96 px;
-  - a collapsed proposed AREQ card (2-line title, 3-line excerpt, meta,
+  - a collapsed proposed requirement card (2-line title, 3-line excerpt, meta,
     origin, footer): ≤ 168 px; an approved card ≤ 132 px;
   - an "In this scope" row ≤ 44 px; a test entry with description ≤ 44 px,
     without ≤ 24 px; a changed-file popup row 28–32 px;
@@ -482,7 +489,7 @@ radius`, `added`) fail.
 - **RSB-67** UI boundaries ≥ 3:1 where they identify a control: the filter
   box, selects, the summary button, the Approve button outline, the
   selected tab underline, focus rings. Decorative separators (between
-  sections, around passive cards) may stay subtle (TDP-AREQ23) but must
+  sections, around passive cards) may stay subtle (TDP-REQ23) but must
   still be perceptible in both themes (today the card surface `#05070d` on
   `#111a2e` is 1.16:1 and card borders 1.08:1 in dark: cards read as
   floating text).
@@ -546,7 +553,7 @@ radius`. In light, the tone text uses the 600-weight hues (≥ 4.5:1 on
 - The filter box invisible except for its placeholder; a placeholder in a
   colour below 4.5:1; a truncated "Type ? for help".
 - Filter boxes of the two sidebars at different heights or y.
-- A proposed AREQ that cannot be told from an approved one at a glance.
+- A proposed requirement that cannot be told from an approved one at a glance.
 - Approve and Reject the same visual weight, or Reject styled as primary.
 - Text below 10 px; 9 px chips; metadata in the 2.6:1 muted.
 - Status dots or diff rails as the only signal for a state.
@@ -561,7 +568,7 @@ radius`. In light, the tone text uses the 600-weight hues (≥ 4.5:1 on
 - Borders as the first thing the eye sees: heavy card outlines, bright
   file separators, a loud sticky header line.
 - Two diff viewers that look different (the home page's and the task
-  page's; RS-AREQ20).
+  page's; RS-REQ20).
 - Inconsistent buttons: card buttons, composer buttons and panel buttons
   with different heights, radii or fonts.
 
@@ -679,20 +686,20 @@ changes sidebar's, and no spec places the other two.)
 
 - (Done 2026-11-26: `changes-sidebar--loading` (the stand-in changes API's
   `pending` option, RSB-50) and `changes-sidebar--empty-scope` (a branch with
-  an empty record, no AREQ and no milestone, RSB-52). The `?` menu is
+  an empty record, no requirement and no milestone, RSB-52). The `?` menu is
   `changes-sidebar--filter-key-menu-open`; the advanced panel open is
   `pages-taskdetails--changes-filter-options-open`, RSB-11.)
 - `changes-sidebar--error` — the service failing after a first load,
   RSB-51: the stand-in has no "fail from the next read" mode yet, and the
   stories do not poll.
 - `changes-sidebar--manager-conversation-scope` — a non-main conversation
-  with the switch to all branches (RS-AREQ10): the stand-in does not model
+  with the switch to all branches (RS-REQ10): the stand-in does not model
   per-conversation branches.
 - `changes-areq-card--action-failed` and `changes-areq-card--approving` —
-  RSB-17; `changes-areq-card--agent-added` — RSB-19 (FM-AREQ50).
+  RSB-17; `changes-areq-card--agent-added` — RSB-19 (FM-REQ50).
 - `changes-files-panel--diff-loading-and-error` and
   `changes-files-panel--binary-and-no-diff` — RSB-40: the files panel's
-  stories are hand-written props (on the WTA-AREQ10 rule-6 allowlist); they
+  stories are hand-written props (on the WTA-REQ10 rule-6 allowlist); they
   come with its move onto the stand-in changes API.
 
 ### Target and stop criteria

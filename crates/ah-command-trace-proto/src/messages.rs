@@ -46,7 +46,24 @@ pub enum Request {
     /// The last report of a process that goes on running: from here on its
     /// shim is silent. @spec specs/Command-Execution-Tracing.md § 10
     ReportsEnd(ReportsEnd),
+    /// The exec-time veto for a command whose check needs values from the
+    /// environment its exec passes ([`crate::exec_veto::environment_names`]):
+    /// the same question as [`Request::ExecCheck`], with those entries.
+    /// Answered by [`Response::ExecCheck`]. @spec
+    /// specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    ExecCheckWithEnvironment(ExecCheckEnvironmentRequest),
 }
+
+/// The union indices of the two exec-check requests, [`Request::ExecCheck`]
+/// and [`Request::ExecCheckWithEnvironment`]: a server that cannot decode a
+/// frame starting with one of them still owes the waiting shim a refusal.
+pub const EXEC_CHECK_SELECTORS: [u8; 2] = [7, 9];
+
+/// The handshake version a client sends when it sends the environment every
+/// exec check needs ([`Request::ExecCheckWithEnvironment`]), a git removal's
+/// included with its index file; a peer sending another version may not, and
+/// its checks that need the environment are refused, with it or without.
+pub const ENVIRONMENT_HANDSHAKE_VERSION: &str = "1.3";
 
 /// Response union - each variant contains operation-specific response data
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -137,7 +154,20 @@ pub struct ExecCheckRequest {
     pub session_id: Vec<u8>,
 }
 
-/// The verdict for an [`ExecCheckRequest`].
+/// An [`ExecCheckRequest`] with the `NAME=VALUE` entries of the exec's own
+/// environment that its check needs, and no others
+/// ([`crate::exec_veto::environment_names`]); a name that is not set is
+/// absent.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ExecCheckEnvironmentRequest {
+    /// The question itself.
+    pub check: ExecCheckRequest,
+    /// The entries, as the exec passes them.
+    pub environment: Vec<Vec<u8>>,
+}
+
+/// The verdict for an [`ExecCheckRequest`] or an
+/// [`ExecCheckEnvironmentRequest`].
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct ExecCheckResponse {
     /// `true` = the exec may proceed. `false` = the shim must not exec: the
@@ -514,6 +544,36 @@ mod union_compatibility_tests {
         assert_eq!(
             Request::from_ssz_bytes(&encoded).expect("decodes"),
             reports_end
+        );
+        let check = ExecCheckRequest {
+            command_id: 7,
+            pid: 4242,
+            ppid: 4241,
+            cwd: b"/w".to_vec(),
+            executable: b"rsync".to_vec(),
+            args: vec![b"rsync".to_vec(), b"a".to_vec(), b"b".to_vec()],
+            session_id: b"s".to_vec(),
+        };
+        let with_environment = Request::ExecCheckWithEnvironment(ExecCheckEnvironmentRequest {
+            check: check.clone(),
+            environment: vec![b"HOME=/h".to_vec()],
+        });
+        assert_eq!(
+            encode_ssz(&with_environment)[0],
+            9,
+            "ExecCheckWithEnvironment must be APPENDED to the Request union"
+        );
+        assert_eq!(
+            Request::from_ssz_bytes(&encode_ssz(&with_environment)).expect("round trip"),
+            with_environment
+        );
+        assert_eq!(
+            [
+                encode_ssz(&Request::ExecCheck(check))[0],
+                encode_ssz(&with_environment)[0]
+            ],
+            EXEC_CHECK_SELECTORS,
+            "the exec-check selectors are the two variants' indices"
         );
         assert_eq!(
             encode_ssz(&Response::ExecCheck(ExecCheckResponse {

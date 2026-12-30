@@ -5,7 +5,7 @@
   :next_steps: H1-H5 done. H5 (macOS) is COMPLETED on =m4=: all 14 Verification entries are =passing=, every count equal to its Linux count. The last gap — the two =ah-command-trace-e2e-tests= entries failing at the harness command they name — is closed, and the literal =just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt= now passes 16/16 in 64.9s. CAUSE: =codex exec= did not exit after =task_complete= while its =plugins-curated-repo-sync= thread ran =git ls-remote= against a hard-coded =https://github.com/openai/plugins.git=, spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work unrelated to the proxy path under test. FIX: =tests/support/codex_proxy_record.rs= writes =[features] plugins = false= into each run's isolated =CODEX_HOME= — Codex's only gate on that thread — and asserts per cell that the sync left no trace. =RECORD_TIMEOUT= was NOT raised, no assertion was relaxed and no skip was added; the recorded upstream traffic was measured identical with the feature on and off. Everything else in H5 was already closed: GAP #1 (=ah-background-proc=) and GAP #2 (=ah-server=) fixed through =ah_ipc::peer::seatbelt_peer= and the =sandboxed_peer= alias, and the MITM interposition-shim question settled as a coverage note rather than a gap. TWO THINGS STAY OPEN AND ARE NOT H5's: the issue file's robustness items (bound the =Command::output()= pipe drain behind the child's exit, and make the timeout report the tree it waited on) keep =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-...org= at =:status: open=; and H3/H4's =ah-tui= / =ah-cli= entries were measured with =--lib= added to the named command, so the full-package macOS number is still unmeasured and that caveat is recorded in place.
   :last_updated: 2026-12-19
   :current_milestone: H5
-  :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
+  :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-REQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-REQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-REQ3, HD-REQ4), and the full LLM traffic can be kept in the session's AHR file (HD-REQ5).
   :manager: @anti-halting-mgr
   :END:
 
@@ -39,7 +39,7 @@
    :END:
 
 *** Goal
-    HD-AREQ1, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Provider overload absorption]].
+    HD-REQ1, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Provider overload absorption]].
 
 *** Deliverables
     - [x] The overload signals in that section are recognised and retried, on
@@ -74,7 +74,7 @@
    :END:
 
 *** Goal
-    HD-AREQ5, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § LLM traffic capture in AHR]].
+    HD-REQ5, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § LLM traffic capture in AHR]].
 
 *** Deliverables
     - [x] The `[monitoring]` options, AHR events linked to `LlmRequest`,
@@ -105,7 +105,7 @@
    :END:
 
 *** Goal
-    HD-AREQ2, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection]].
+    HD-REQ2, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection]].
 
 *** Deliverables
     - [x] Per-session last-exchange tracking in the proxy and the four silence
@@ -168,7 +168,7 @@
    :END:
 
 *** Goal
-    HD-AREQ3 and HD-AREQ4, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Investigation of silent sessions]].
+    HD-REQ3 and HD-REQ4, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Investigation of silent sessions]].
 
 *** Deliverables
     - [x] [[file:../specs/Halt-Mechanisms.md][specs/Halt-Mechanisms.md]], the catalogue: 44 entries in six
@@ -654,7 +654,7 @@
    :END:
 
 *** Goal
-    HD-AREQ2 for a session that never sends a request: the
+    HD-REQ2 for a session that never sends a request: the
     `awaiting_first_request` class of
     [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Classifying silence]].
 
@@ -688,7 +688,7 @@
    :END:
 
 *** Goal
-    HD-AREQ6, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Resuming after an overload the proxy could not absorb]].
+    HD-REQ6, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Resuming after an overload the proxy could not absorb]].
 
 *** Deliverables
     - [X] Measured with the real Codex binary (the dev shell's pinned version
@@ -765,7 +765,7 @@
       =a_repository_cannot_set_the_overload_resume_prompt_or_attempts= and
       =overload_resume_reaches_the_recorder_as_configured= in ah-cli, each
       red first and proven by a mutation.)
-    - [X] HD-AREQ7 (operator, 2026-12-07): one turn's total overload hold
+    - [X] HD-REQ7 (operator, 2026-12-07): one turn's total overload hold
       is capped by =[anti_halting.overload_resume] max_hold= (default 60m,
       trusted scopes only), and Codex's overload timing is a per-version
       row of the agent capability record that the proxy's deadline reads.
@@ -870,7 +870,7 @@
    :END:
 
 *** Goal
-    HD-AREQ8, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection → Configuration]].
+    HD-REQ8, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection → Configuration]].
 
 *** Deliverables
     - [X] =ProxySilenceSettings::default()= has =enabled = true=, with
@@ -904,7 +904,7 @@
    :END:
 
 *** Goal
-    HD-AREQ9, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § The operator's prompt file]].
+    HD-REQ9, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § The operator's prompt file]].
 
 *** Deliverables
     - [X] =[anti_halting.proxy_silence.investigator] prompt_file=, default

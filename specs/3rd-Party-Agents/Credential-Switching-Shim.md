@@ -23,7 +23,7 @@
 > 1.0.52 ([§ Implementation](#m1-implemented-2026-10-28-remote-mode)).
 > ☐ Deferred: local mode, a switch without a pending request (Q5), and the
 > placements of Q2 ([§ Implementation](#implementation)). _Serves:_
-> [ACS-AREQ1](Credential-Switching.md#acs-areq1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it).
+> [ACS-REQ1](Credential-Switching.md#acs-req1-the-proxy-touches-an-agents-auth-headers-only-where-that-agents-version-allows-it).
 > Strategy per agent and version:
 > [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy),
 > as data in `agent-credential-switching/strategy.toml`.
@@ -233,7 +233,7 @@ the claude.ai account and organization ids the agent reads) and a fresh
 placeholder token. The agent then describes account B in its own requests,
 and the proxy injects B's real token for B's placeholder exactly as it
 injects A's for A's today, without rewriting any field the agent produced.
-That is the substitution ACS-AREQ1 removes: today the proxy replaces
+That is the substitution ACS-REQ1 removes: today the proxy replaces
 `ChatGPT-Account-ID` on every Codex request because the placeholder names one
 account for the whole session.
 

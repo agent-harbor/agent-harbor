@@ -5,7 +5,7 @@ message to a seller, accept an offer, pay) raises an **approval request** and
 waits. This guide describes what Agent Harbor asks of the person who decides
 it, and why an agent running on the same machine cannot decide it in their
 place. The requirements are in `specs/Interactive-Login-Requests.md`
-(APR-AREQ1 to APR-AREQ6).
+(APR-REQ1 to APR-REQ6).
 
 ## What you are asked for
 
@@ -43,11 +43,13 @@ Each needs two things together:
    heartbeat never ask; they work only after the page was opened with a
    confirmation, and an open remote view closes when the confirmation ends.
 
-Every refused attempt names APR-AREQ6. A refused decision or page opening is
+Every refused attempt names APR-REQ6. A refused decision or page opening is
 recorded in the request's audit trail; a refused remote-view connection or
 heartbeat goes to the daemon's audit log (`ah_audit` events
 `novnc_person_credential_refused` and `person_credential_refused`), so a
-retrying viewer cannot grow the request's record.
+retrying viewer cannot grow the request's record. An agent session's
+credential is refused before the daemon looks at the request; that
+refusal is the event `remote_view_refused`.
 
 ## On a hosted deployment: your passkey
 
@@ -81,7 +83,7 @@ new passkeys), the challenge it issued to you for that purpose (single use, five
 verification, the ES256 signature, and the signature counter (when either the
 stored or the presented value is non-zero, it must increase, and a passkey whose
 counter does not is disabled; a passkey that always reports zero is accepted). Every refusal names
-APR-AREQ6 and is audited, on the request when it names one. Challenges and
+APR-REQ6 and is audited, on the request when it names one. Challenges and
 confirmations are kept in the memory of the server that issued them; a
 deployment of several replicas routes your ceremony and the action it
 confirms to the same one. The `@agent-harbor/rest-client` wrappers are
@@ -113,7 +115,7 @@ a hosted deployment with an `https` canonical origin on a domain name with no
 port or path, by a person who has
 registered a passkey (and confirms each grant with it, above).
 Elsewhere, a grant of it, or a workspace default or capability profile that
-includes it, is refused with a message naming APR-AREQ6, and a payment grant
+includes it, is refused with a message naming APR-REQ6, and a payment grant
 recorded earlier covers nothing: the person pays on the prepared page.
 Capability ceilings may still name it.
 

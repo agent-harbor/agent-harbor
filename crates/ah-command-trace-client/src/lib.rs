@@ -10,8 +10,9 @@
 pub mod io_trait;
 
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, ExecCheckRequest, ExecCheckResponse, FileWrite,
-    HandshakeMessage, ReportsEnd, Request, Response, decode_ssz, encode_ssz,
+    CommandChunk, CommandEnd, CommandStart, ExecCheckEnvironmentRequest, ExecCheckRequest,
+    ExecCheckResponse, FileWrite, HandshakeMessage, ReportsEnd, Request, Response, decode_ssz,
+    encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
 use io_trait::{SocketHandle, SocketIO};
@@ -136,7 +137,8 @@ impl ClientConfigBuilder {
         self
     }
 
-    /// Set the write timeout applied to the underlying socket.
+    /// Set the write timeout applied to the underlying socket. The connect
+    /// itself waits no longer than this either.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
@@ -334,7 +336,7 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
         let socket_display = socket_path.display();
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut fd = io
-            .connect(socket_path)
+            .connect_within(socket_path, config.write_timeout)
             .with_context(|| format!("failed to connect to {}", socket_display))?;
         #[cfg(unix)]
         if let Some(floor) = config.descriptor_floor {
@@ -518,6 +520,22 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
         }
     }
 
+    /// [`Self::exec_check`] with the values of the exec's environment the
+    /// check needs. A server older than this request cannot decode it and
+    /// gives no verdict, which the caller treats as a denial.
+    pub fn exec_check_with_environment(
+        &mut self,
+        request: ExecCheckEnvironmentRequest,
+    ) -> Result<ExecCheckResponse> {
+        match self.request_response(Request::ExecCheckWithEnvironment(request))? {
+            Response::ExecCheck(response) => Ok(response),
+            other => Err(anyhow!(
+                "unexpected response to an exec check: {:?}",
+                std::mem::discriminant(&other)
+            )),
+        }
+    }
+
     /// Send a CommandStart notification.
     pub fn send_command_start(&mut self, command_start: CommandStart) -> Result<()> {
         self.send_request(Request::CommandStart(command_start))
@@ -561,6 +579,18 @@ impl<IO: SocketIO> Drop for CommandTraceClient<IO> {
 
 /// Type alias for standard client using normal I/O
 pub type StandardClient = CommandTraceClient<io_trait::StandardIO>;
+
+/// The error the client's operations return.
+pub use anyhow::Error;
+
+/// Whether an operation failed because the recorder did nothing for as long
+/// as the client's timeout allows, and not because it is gone.
+pub fn recorder_timed_out(error: &Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(io_trait::is_timeout)
+}
 
 /// A length-prefixed frame: the little-endian u32 length of `payload`
 /// followed by `payload`, in one buffer.

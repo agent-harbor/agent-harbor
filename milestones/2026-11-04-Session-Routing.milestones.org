@@ -14,9 +14,9 @@
   :related_specs: [[file:../specs/Session-Routing.md][Session-Routing.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Workspaces.md][Workspaces.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
   :END:
 
-  The requirements are SR-AREQ1 to SR-AREQ3 in Session-Routing.md, decided by
+  The requirements are SR-REQ1 to SR-REQ3 in Session-Routing.md, decided by
   the operator on 2026-11-04. They replace "each upstream server this machine
-  is connected to" in AD-AREQ1. The daemon today registers every session with
+  is connected to" in AD-REQ1. The daemon today registers every session with
   every connected server (crates/ah-server/src/direct_upstream.rs,
   session_started and the late-server claim of cb956baf6a); this plan narrows
   that to the routed server.
@@ -30,17 +30,17 @@
    :END:
 
 *** Deliverables
-    - [X] Session-Routing.md with SR-AREQ1 to SR-AREQ3, the routing rules, events and open questions.
-    - [X] AD-AREQ1 and AD-AREQ5 point to it; the per-server step of § AHR streaming upstream is marked as changing.
+    - [X] Session-Routing.md with SR-REQ1 to SR-REQ3, the routing rules, events and open questions.
+    - [X] AD-REQ1 and AD-REQ5 point to it; the per-server step of § AHR streaming upstream is marked as changing.
 
 *** Spec Changes
     - spec: specs/Session-Routing.md
-      sections: Authoritative requirements; Design; Open questions
+      sections: Requirements; Design; Open questions
       summary: A session goes to the one server of its workspace, chosen by rules and, when they do not decide, by a small routing agent reading the opening prompt.
       commits: ef995810a6 376f45c89a
       approval: requirements approved 2026-11-04 by operator (decision given in session); the Design section is proposed and the open questions are pending
     - spec: specs/Auto-Daemonization.md
-      sections: AD-AREQ1; AD-AREQ5; AHR streaming upstream
+      sections: AD-REQ1; AD-REQ5; AHR streaming upstream
       summary: A session is made known to the server it is routed to, not to every connected server.
       commits: ef995810a6
       approval: approved 2026-11-04 by operator (decision given in session)
@@ -76,7 +76,7 @@
    :complexity: large
    :END:
 
-   Serves SR-AREQ1.
+   Serves SR-REQ1.
 
 *** Deliverables
     - [ ] The daemon routes a session by rules 1 to 3 of Session-Routing.md (explicit --hub, the only hub, the workspace's enrollment) and owes it to that hub only; a direct launcher without a manager role routes by these rules alone.
@@ -105,7 +105,7 @@
    :complexity: large
    :END:
 
-   Serves SR-AREQ2.
+   Serves SR-REQ2.
 
 *** Deliverables
     - [ ] Each hub reports the teams and workspaces the connecting user can reach on it when a daemon connects; the daemon keeps the latest answer.
@@ -129,7 +129,7 @@
    :external_prereqs: Fleet-Observability.md
    :END:
 
-   Serves SR-AREQ3. Shares the aggregate list with FOBS-M5 of
+   Serves SR-REQ3. Shares the aggregate list with FOBS-M5 of
    2026-11-04-Fleet-Observability.milestones.org.
 
 *** Deliverables
@@ -147,7 +147,7 @@
    :complexity: medium
    :END:
 
-   Serves SR-AREQ4.
+   Serves SR-REQ4.
 
 *** Deliverables
     - [ ] ah sessions move <ID> --hub <NAME>: the new hub receives the whole recording, the old hub keeps its copy marked moved and accepts no more uploads for it; session_moved is logged.

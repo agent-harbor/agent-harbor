@@ -17,7 +17,8 @@
   decision to its session "as an ordinary answer to its question", through the session's owning
   manager. The command that would answer an inbox item, =ah inbox answer <ITEM> <TEXT>=, is
   Manager-Agent.md FM-AREQ54, which reads "☐ Proposed (2026-11-25), not approved". Today
-  =ah inbox= has only =list= (CLI/inbox.md), and FM9 adds =watch|next|prev=.
+  =ah inbox= has only =list= (CLI/inbox.md), and Inbox-Prioritization M17 adds
+  =watch|next|prev=.
 
 * Expected
 

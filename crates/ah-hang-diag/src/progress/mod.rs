@@ -77,6 +77,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod busy;
 mod decision;
 mod monitor;
 mod real_sampler;
@@ -92,7 +93,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-pub use decision::{TimeoutDecision, should_timeout};
+pub use decision::{TimeoutDecision, should_timeout, works_while_output_unknown};
 pub use monitor::{
     DEFAULT_MAX_EXTENSIONS, DEFAULT_SAMPLING_INTERVAL_MS, DEFAULT_WINDOW_SIZE, MonitorConfig,
     MonitorError, ProgressMonitor,

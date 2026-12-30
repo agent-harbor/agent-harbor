@@ -184,7 +184,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
+use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID, command_id_for_pid};
 // What a command is: the selection shared with the command-trace shim, which
 // applies it at spawn time for the takeover transport.
 pub use ah_command_trace_proto::command_selection::invokes_shell_command;
@@ -243,6 +243,15 @@ const CHANNEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// concurrently; ending the command at the first check that finds it gone
 /// would race that message and lose the exit status.
 const GONE_GRACE: Duration = Duration::from_secs(1);
+
+/// How much later than a process's `ReportsEnd` its output or file write
+/// must be stamped to show that it reports again. The shim stops reporting,
+/// reads the clock and then sends the record on a connection of its own, so
+/// a chunk written just before can carry a timestamp a little after it and
+/// arrive later still: that is a late arrival, not a resumption. A
+/// `CommandStart` never ends the state (`specs/Agent-Anti-Halting.md`,
+/// "Output unknown").
+const LATE_REPORT_TOLERANCE_NS: u64 = 10_000_000;
 
 /// The most standard-output bytes held while deciding whether a command
 /// speaks a protocol ([`speaks_protocol`]): its first line.
@@ -636,6 +645,8 @@ enum LiveInput {
         command_id: u64,
         stream: u8,
         data: Vec<u8>,
+        /// `CommandChunk::timestamp_ns`.
+        timestamp_ns: u64,
     },
     End {
         command_id: u64,
@@ -646,6 +657,21 @@ enum LiveInput {
         command_id: u64,
         path: String,
         bytes_written: u64,
+        /// `FileWrite::timestamp_ns`; `None` for a write another source
+        /// reported ([`LiveAntiHaltingInput::record_file_write`]).
+        timestamp_ns: Option<u64>,
+    },
+    /// A traced process's reports stopped while it goes on
+    /// (`ReportsEnd`): its command's output is unknown until it reports
+    /// again ([`LiveCommands::reports_ended`]).
+    ReportsEnd {
+        command_id: u64,
+        pid: u32,
+        ppid: u32,
+        /// The image that stopped reporting (`ReportsEnd::executable`).
+        executable: String,
+        /// `ReportsEnd::timestamp_ns`.
+        timestamp_ns: u64,
     },
     /// The agent reported that a command it started keeps running after the
     /// tool call that started it returned.
@@ -742,61 +768,25 @@ impl LiveAntiHaltingInput {
     /// shim's connection is waiting on the handler, and a traced process's
     /// `write()` on the shim.
     pub fn observe(&self, request: &Request) {
-        let input = match request {
-            Request::CommandStart(start) => LiveInput::Start {
-                command_id: start.command_id,
-                pid: start.pid,
-                ppid: start.ppid,
-                executable: String::from_utf8_lossy(&start.executable).into_owned(),
-                args: start
-                    .args
-                    .iter()
-                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                    .collect(),
-                marks: StartMarks::read(&start.args, &start.env, start.ppid),
-            },
-            Request::CommandChunk(chunk) => {
-                let len = chunk.data.len();
-                let queued = self.queued_output.fetch_add(len, Ordering::Relaxed);
-                if queued.saturating_add(len) > MAX_QUEUED_OUTPUT_BYTES {
-                    self.queued_output.fetch_sub(len, Ordering::Relaxed);
-                    if !self.output_dropped.swap(true, Ordering::Relaxed) {
-                        warn!(
-                            component = "ah-agents",
-                            operation = "live_anti_halting",
-                            queued_bytes = queued,
-                            "the anti-halting monitor is behind on command output; dropping \
-                             chunks until it catches up (output is a progress signal only)"
-                        );
-                    }
-                    return;
+        if let Request::CommandChunk(chunk) = request {
+            let len = chunk.data.len();
+            let queued = self.queued_output.fetch_add(len, Ordering::Relaxed);
+            if queued.saturating_add(len) > MAX_QUEUED_OUTPUT_BYTES {
+                self.queued_output.fetch_sub(len, Ordering::Relaxed);
+                if !self.output_dropped.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        component = "ah-agents",
+                        operation = "live_anti_halting",
+                        queued_bytes = queued,
+                        "the anti-halting monitor is behind on command output; dropping \
+                         chunks until it catches up (output is a progress signal only)"
+                    );
                 }
-                LiveInput::Output {
-                    command_id: chunk.command_id,
-                    stream: chunk.stream_type,
-                    data: chunk.data.clone(),
-                }
-            }
-            Request::CommandEnd(end) => {
-                let (exit_code, signal) = super::end_status(end);
-                LiveInput::End {
-                    command_id: end.command_id,
-                    exit_code,
-                    signal,
-                }
-            }
-            Request::FileWrite(write) => LiveInput::FileWrite {
-                command_id: write.command_id,
-                path: String::from_utf8_lossy(&write.path).into_owned(),
-                bytes_written: write.bytes_written,
-            },
-            Request::Handshake(_)
-            | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_)
-            | Request::ExecCheck(_)
-            | Request::ReportsEnd(_) => {
                 return;
             }
+        }
+        let Some(input) = LiveInput::of_request(request) else {
+            return;
         };
         // The task is gone only after shutdown; nothing is left to tell.
         let _ = self.sender.send(input);
@@ -810,6 +800,7 @@ impl LiveAntiHaltingInput {
             command_id: UNATTRIBUTED_COMMAND_ID,
             path: path.into(),
             bytes_written,
+            timestamp_ns: None,
         });
     }
 
@@ -847,6 +838,61 @@ impl LiveAntiHaltingInput {
         if self.sender.send(LiveInput::EndTakenOver(done)).is_ok() {
             let _ = tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT * 2, finished).await;
         }
+    }
+}
+
+impl LiveInput {
+    /// The monitor's input for one command-trace request, or `None` for a
+    /// request it does not take. A chunk's queue accounting is the
+    /// caller's ([`LiveAntiHaltingInput::observe`]).
+    fn of_request(request: &Request) -> Option<Self> {
+        let input = match request {
+            Request::CommandStart(start) => LiveInput::Start {
+                command_id: start.command_id,
+                pid: start.pid,
+                ppid: start.ppid,
+                executable: String::from_utf8_lossy(&start.executable).into_owned(),
+                args: start
+                    .args
+                    .iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+                marks: StartMarks::read(&start.args, &start.env, start.ppid),
+            },
+            Request::CommandChunk(chunk) => LiveInput::Output {
+                command_id: chunk.command_id,
+                stream: chunk.stream_type,
+                data: chunk.data.clone(),
+                timestamp_ns: chunk.timestamp_ns,
+            },
+            Request::CommandEnd(end) => {
+                let (exit_code, signal) = super::end_status(end);
+                LiveInput::End {
+                    command_id: end.command_id,
+                    exit_code,
+                    signal,
+                }
+            }
+            Request::FileWrite(write) => LiveInput::FileWrite {
+                command_id: write.command_id,
+                path: String::from_utf8_lossy(&write.path).into_owned(),
+                bytes_written: write.bytes_written,
+                timestamp_ns: Some(write.timestamp_ns),
+            },
+            Request::ReportsEnd(end) => LiveInput::ReportsEnd {
+                command_id: end.command_id,
+                pid: end.pid,
+                ppid: end.ppid,
+                executable: String::from_utf8_lossy(&end.executable).into_owned(),
+                timestamp_ns: end.timestamp_ns,
+            },
+            Request::Handshake(_)
+            | Request::AllowlistInsert(_)
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_)
+            | Request::ExecCheckWithEnvironment(_) => return None,
+        };
+        Some(input)
     }
 }
 
@@ -1424,6 +1470,52 @@ fn command_return_of(
 type CommandReturnSender =
     Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<ah_notification_routing::CommandReturn>>>>;
 
+/// A traced process whose reports stopped while it goes on (`ReportsEnd`),
+/// or that shares that silence (its child, or a parent it may share memory
+/// with): what it prints and writes is no longer seen, so the output of the
+/// command it belongs to is unknown (`specs/Agent-Anti-Halting.md`, "Output
+/// unknown").
+#[derive(Debug, Clone, Copy)]
+struct SilentProcess {
+    /// The monitored command it belongs to, once placed: resolved by the
+    /// refresh that follows its record, or the first later one that can
+    /// place it, and kept, so that its parent exiting later does not take
+    /// the state away ([`LiveCommands::refresh_output_unknown`]).
+    command: Option<u64>,
+    /// The process as its reports named it: placed by the command it belongs
+    /// to ([`LiveCommands::attribute`]).
+    command_id: u64,
+    /// Its parent, which places a child forked without an exec that never
+    /// reported a start of its own.
+    ppid: u32,
+    /// When its reports stopped (`ReportsEnd::timestamp_ns`): output or a
+    /// file write of its own stamped later than this, by the rule of
+    /// [`LiveCommands::reported_again`], ends the state.
+    since_ns: u64,
+    /// Its start time when it became silent here (its identity across pid
+    /// reuse), when it could be read.
+    started_at: Option<SystemTime>,
+}
+
+/// What a traced process last reported of itself, as far as a silent
+/// ancestor's silence is concerned ([`LiveCommands::adopt_silent_descendants`]).
+#[derive(Debug, Clone, Copy)]
+struct Reported {
+    /// A `CommandStart` was reported for it: it reported when it started (by
+    /// itself, or by a parent that reports), so it did not inherit a silence
+    /// from the process that forked it.
+    started: bool,
+    /// When it last reported (nanoseconds since the Unix epoch): the stamp
+    /// of its latest output or file write, or the arrival of its start. A
+    /// process under the pid that started more than a second later is
+    /// another one.
+    at_ns: u64,
+}
+
+/// The most processes remembered in [`LiveCommands::reported`]; past it,
+/// those gone are forgotten.
+const MAX_REPORTED: usize = 4096;
+
 /// The monitor task's state.
 struct LiveCommands {
     config: AntiHaltingConfig,
@@ -1523,6 +1615,15 @@ struct LiveCommands {
     /// command, remembered until its exit code says whether it passed
     /// ([`AntiHaltingMonitor::record_test_run`]).
     test_commands: HashMap<u64, String>,
+    /// Traced processes whose reports stopped while they go on, by pid
+    /// ([`Self::reports_ended`]).
+    silent: HashMap<u32, SilentProcess>,
+    /// The monitored commands whose output is unknown now, as their monitors
+    /// were last told ([`Self::refresh_output_unknown`]).
+    output_unknown: HashSet<u64>,
+    /// What traced processes last reported, by pid ([`Reported`]): a process
+    /// that reports is never taken as silent for its ancestor's silence.
+    reported: HashMap<u32, Reported>,
 }
 
 impl LiveCommands {
@@ -1740,6 +1841,9 @@ impl LiveCommands {
             last_command_call: None,
             new_commands: 0,
             test_commands: HashMap::new(),
+            silent: HashMap::new(),
+            output_unknown: HashSet::new(),
+            reported: HashMap::new(),
         }
     }
 
@@ -1797,25 +1901,71 @@ impl LiveCommands {
                 executable,
                 args,
                 marks,
-            } => self.started(command_id, pid, ppid, &executable, &args, marks),
+            } => {
+                // A start never ends a process's silence: the parent of a
+                // `posix_spawn`ed child reports the child's start after the
+                // spawn returns, so it can be stamped after the child's own
+                // record, and the message does not say who sent it. The
+                // child's output after an exec does end it.
+                self.note_report(pid, true, wall_clock_ns());
+                self.started(command_id, pid, ppid, &executable, &args, marks);
+            }
             LiveInput::Output {
                 command_id,
                 stream,
                 data,
+                timestamp_ns,
             } => {
-                self.queued_output.fetch_sub(data.len(), Ordering::Relaxed);
+                // Saturating: a test feeds inputs that never went through
+                // `observe`'s accounting.
+                let len = data.len();
+                let _ = self.queued_output.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |queued| Some(queued.saturating_sub(len)),
+                );
+                if let Ok(pid) = u32::try_from(command_id) {
+                    self.note_report(pid, false, timestamp_ns);
+                    self.reported_again(pid, timestamp_ns);
+                }
+                // Before the chunk is recorded: a monitor told that its
+                // output is known again drops what it kept from before, and
+                // this chunk is then the first of the known output.
+                self.refresh_output_unknown();
                 self.output(command_id, stream, &data);
             }
             LiveInput::End {
                 command_id,
                 exit_code,
                 signal,
-            } => self.ended(command_id, exit_code, signal),
+            } => {
+                // An ended process no longer makes its command's output
+                // unknown, whenever its end was stamped.
+                if let Ok(pid) = u32::try_from(command_id) {
+                    self.silent.remove(&pid);
+                    self.reported.remove(&pid);
+                }
+                self.ended(command_id, exit_code, signal);
+            }
             LiveInput::FileWrite {
                 command_id,
                 path,
                 bytes_written,
-            } => self.file_written(command_id, &path, bytes_written),
+                timestamp_ns,
+            } => {
+                if let (Ok(pid), Some(at)) = (u32::try_from(command_id), timestamp_ns) {
+                    self.note_report(pid, false, at);
+                    self.reported_again(pid, at);
+                }
+                self.file_written(command_id, &path, bytes_written);
+            }
+            LiveInput::ReportsEnd {
+                command_id,
+                pid,
+                ppid,
+                executable,
+                timestamp_ns,
+            } => self.reports_ended(command_id, pid, ppid, &executable, timestamp_ns),
             LiveInput::BackgroundLaunch(launch) => self.background_launched(launch),
             LiveInput::Activity(activity) => self.agent_activity(activity),
             #[cfg(unix)]
@@ -1837,7 +1987,305 @@ impl LiveCommands {
             }
             LiveInput::Shutdown(_) => {}
         }
+        // A start places processes, and an end or a release removes
+        // commands: either can change which command a silent process
+        // belongs to.
+        self.refresh_output_unknown();
         self.take_conclusions();
+    }
+
+    /// The process `pid` (`command_id`, child of `ppid`, running
+    /// `executable`) stopped reporting at `since_ns` while it goes on
+    /// (`ReportsEnd`): until it reports again, the command it belongs to has
+    /// unknown output, never none. The record itself concludes, extends and
+    /// ends nothing (`specs/Agent-Anti-Halting.md`, "Output unknown").
+    fn reports_ended(
+        &mut self,
+        command_id: u64,
+        pid: u32,
+        ppid: u32,
+        executable: &str,
+        since_ns: u64,
+    ) {
+        // Only a live process can make output unknown: one already gone (its
+        // end may have arrived first, on another connection) prints nothing
+        // more.
+        let started_at = match self.engine.inspector().get_process_info(pid) {
+            Ok(info) if info.state == ProcessState::Zombie => return,
+            // Another parent here than the one reported: not this process
+            // (the shim ran in a PID namespace), as `start_monitoring` holds.
+            Ok(info) if ppid != 0 && info.ppid != ppid => return,
+            // Started after the record: a later process under a reused pid.
+            Ok(info) if started_after(info.start_time, since_ns) => return,
+            Ok(info) => Some(info.start_time),
+            Err(InspectError::ProcessNotFound(_) | InspectError::ProcessExited(_)) => {
+                debug!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    pid,
+                    "a process whose reports ended is already gone"
+                );
+                return;
+            }
+            Err(_) => None,
+        };
+        debug!(
+            component = "ah-agents",
+            operation = "live_anti_halting",
+            session_id = %self.session_id,
+            pid,
+            ppid,
+            "a traced process stopped reporting; its command's output is unknown until it \
+             reports again"
+        );
+        self.mark_silent(
+            pid,
+            SilentProcess {
+                command: None,
+                command_id,
+                ppid,
+                since_ns,
+                started_at,
+            },
+        );
+        // After `vfork` parent and child share memory, and with it the
+        // shim's silence (Command-Execution-Tracing.md § 10). A child that
+        // stops reporting before an exec of its own runs its parent's image,
+        // which is how a vfork child looks; a forked one looks the same, and
+        // is taken alike rather than miss the parent's silence. A child that
+        // exec'ed runs an image of its own and leaves its parent as it is.
+        // Only a parent inside a monitored command's tree: the agent itself
+        // re-executing its own image (a sandbox helper) must not make every
+        // command under it unknown.
+        if ppid > 1 {
+            if let Ok(parent) = self.engine.inspector().get_process_info(ppid) {
+                if parent.state != ProcessState::Zombie
+                    && parent.exe.to_string_lossy() == executable
+                {
+                    let parent = SilentProcess {
+                        command: None,
+                        command_id: command_id_for_pid(ppid),
+                        ppid: parent.ppid,
+                        since_ns,
+                        started_at: Some(parent.start_time),
+                    };
+                    if let Some(command) = self.silent_command(&parent) {
+                        self.mark_silent(
+                            ppid,
+                            SilentProcess {
+                                command: Some(command),
+                                ..parent
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record `pid` as silent; the refresh after every input places it. A
+    /// second record for the same process (it exec'ed, and the new image
+    /// stopped too) moves the mark forward, never back.
+    fn mark_silent(&mut self, pid: u32, silent: SilentProcess) {
+        if self.silent.get(&pid).is_some_and(|known| known.since_ns >= silent.since_ns) {
+            return;
+        }
+        self.silent.insert(pid, silent);
+    }
+
+    /// The process `pid` reported, stamped `at_ns`; `started` for a start
+    /// ([`Reported`]).
+    fn note_report(&mut self, pid: u32, started: bool, at_ns: u64) {
+        if !self.reported.contains_key(&pid) && self.reported.len() >= MAX_REPORTED {
+            let engine = Arc::clone(&self.engine);
+            self.reported.retain(|&known, _| still_running(&engine, known, None));
+            if self.reported.len() >= MAX_REPORTED {
+                self.reported.clear();
+            }
+        }
+        let entry = self.reported.entry(pid).or_insert(Reported { started, at_ns });
+        if started {
+            // A start names the process now under the pid: what an earlier
+            // one reported is not its own.
+            *entry = Reported { started, at_ns };
+        } else {
+            entry.at_ns = entry.at_ns.max(at_ns);
+        }
+    }
+
+    /// Whether `process` reports for itself, as far as a silence that began
+    /// at `since_ns` is concerned: a start was reported for it, or it
+    /// reported output or a file write stamped after that silence, or it is
+    /// the root of a monitored command.
+    fn reports_for_itself(&self, process: &ah_proc_inspect::ProcessInfo, since_ns: u64) -> bool {
+        if self.commands.contains_key(&command_id_for_pid(process.pid)) {
+            return true;
+        }
+        self.reported.get(&process.pid).is_some_and(|reported| {
+            !started_after(process.start_time, reported.at_ns)
+                && (reported.started
+                    || reported.at_ns > since_ns.saturating_add(LATE_REPORT_TOLERANCE_NS))
+        })
+    }
+
+    /// The process `pid` reported output or a file write stamped `at`: if
+    /// it was silent, this ends that when it is more than
+    /// [`LATE_REPORT_TOLERANCE_NS`] later than the record. Messages travel
+    /// on separate connections, so order is the timestamps', never the
+    /// arrival's: an earlier one is a late arrival from before the reports
+    /// stopped, still counted as what it is by the caller.
+    fn reported_again(&mut self, pid: u32, at: u64) {
+        let Some(silent) = self.silent.get(&pid) else {
+            return;
+        };
+        if at > silent.since_ns.saturating_add(LATE_REPORT_TOLERANCE_NS) {
+            self.silent.remove(&pid);
+            debug!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                pid,
+                "a traced process reports again; its command's output is known"
+            );
+        }
+    }
+
+    /// The monitored command a silent process belongs to: the one its own
+    /// `command_id` places it in, or else its parent's, for a child forked
+    /// without an exec that never reported a start.
+    fn silent_command(&self, silent: &SilentProcess) -> Option<u64> {
+        let monitored = |key: u64| self.commands.contains_key(&key).then_some(key);
+        self.attribute(silent.command_id)
+            .and_then(monitored)
+            .or_else(|| self.attribute(u64::from(silent.ppid)).and_then(monitored))
+    }
+
+    /// The live processes below a silent process that inherited its
+    /// silence become silent with it: forked children inherit the shim's
+    /// silence and send no record of their own
+    /// (Command-Execution-Tracing.md § 10). Run by every check while the
+    /// silent process lives, since once it has exited its children can no
+    /// longer be found through it.
+    ///
+    /// A process that reports for itself ([`Self::reports_for_itself`]: it
+    /// reported a start, or reported after the silence began, or is a
+    /// monitored command's root) did not inherit it, and neither did
+    /// anything below it: it and its subtree are left out, so that a silence
+    /// never spreads past the processes that share it. A descendant that
+    /// reports later ends its own state by its next output or file write and
+    /// is not taken again.
+    fn adopt_silent_descendants(&mut self) {
+        if self.silent.is_empty() {
+            return;
+        }
+        let mut adopted = Vec::new();
+        // Every silent process is walked, also one below another: a walk
+        // stops at a process that reported for itself, and such a process
+        // can be silent of its own (it sent its own `ReportsEnd`), with
+        // children of its own that inherited that. A process listed by two
+        // walks is taken once.
+        for (&pid, silent) in &self.silent {
+            let Ok(tree) = self.engine.inspector().get_process_tree(pid) else {
+                continue;
+            };
+            let mut children: HashMap<u32, Vec<&ah_proc_inspect::ProcessInfo>> = HashMap::new();
+            for process in tree.iter().filter(|process| process.pid != pid) {
+                children.entry(process.ppid).or_default().push(process);
+            }
+            // Walk down from the silent process, stopping at every process
+            // that reports for itself; `seen` guards against a cycle in a
+            // tree read while it changes.
+            let mut pending = vec![pid];
+            let mut seen = HashSet::from([pid]);
+            while let Some(parent) = pending.pop() {
+                for &process in children.get(&parent).into_iter().flatten() {
+                    if !seen.insert(process.pid)
+                        || process.state == ProcessState::Zombie
+                        || self.reports_for_itself(process, silent.since_ns)
+                    {
+                        continue;
+                    }
+                    pending.push(process.pid);
+                    if self.silent.contains_key(&process.pid) {
+                        continue;
+                    }
+                    adopted.push((
+                        process.pid,
+                        SilentProcess {
+                            command: silent.command,
+                            command_id: command_id_for_pid(process.pid),
+                            ppid: process.ppid,
+                            since_ns: silent.since_ns,
+                            started_at: Some(process.start_time),
+                        },
+                    ));
+                }
+            }
+        }
+        for (pid, mut silent) in adopted {
+            // Placed in its own command when it is one, else its ancestor's.
+            silent.command = self.silent_command(&silent).or(silent.command);
+            self.silent.entry(pid).or_insert(silent);
+        }
+    }
+
+    /// Tell every monitor whose command's output became unknown, or known
+    /// again, since the last call ([`AntiHaltingMonitor::set_output_unknown`]).
+    fn refresh_output_unknown(&mut self) {
+        if self.silent.is_empty() && self.output_unknown.is_empty() {
+            return;
+        }
+        let unplaced: Vec<(u32, Option<u64>)> = self
+            .silent
+            .iter()
+            .filter(|(_, silent)| silent.command.is_none())
+            .map(|(&pid, silent)| (pid, self.silent_command(silent)))
+            .collect();
+        for (pid, command) in unplaced {
+            if let Some(silent) = self.silent.get_mut(&pid) {
+                silent.command = command;
+            }
+        }
+        let now: HashSet<u64> = self
+            .silent
+            .values()
+            .filter_map(|silent| silent.command)
+            .filter(|key| self.commands.contains_key(key))
+            .collect();
+        for key in now.symmetric_difference(&self.output_unknown) {
+            if let Some(command) = self.commands.get_mut(key) {
+                let unknown = now.contains(key);
+                command.monitor.set_output_unknown(unknown);
+                info!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = command.pid,
+                    output_unknown = unknown,
+                    "{}",
+                    if unknown {
+                        "a process of a command's tree stopped reporting; its output is unknown \
+                         and leaves the progress score"
+                    } else {
+                        "every process of a command's tree reports again; its output is known"
+                    }
+                );
+            }
+        }
+        self.output_unknown = now;
+    }
+
+    /// Forget the silent processes that ended or are gone: they no longer
+    /// make their command's output unknown. Run by every check, since such a
+    /// process reports no end of its own.
+    fn forget_gone_silent(&mut self) {
+        if self.silent.is_empty() {
+            return;
+        }
+        let engine = Arc::clone(&self.engine);
+        self.silent
+            .retain(|pid, silent| still_running(&engine, *pid, silent.started_at));
+        self.refresh_output_unknown();
     }
 
     /// The monitored command `command_id` names: the command itself, or the
@@ -2400,6 +2848,8 @@ impl LiveCommands {
     /// One tick: notice commands whose process is gone, and check the rest.
     fn check(&mut self) {
         self.checks_run.fetch_add(1, Ordering::Relaxed);
+        self.adopt_silent_descendants();
+        self.forget_gone_silent();
         let mut gone = Vec::new();
         let mut exited = Vec::new();
         for (key, command) in &mut self.commands {
@@ -3093,6 +3543,23 @@ impl LiveCommands {
             }
         }
     }
+}
+
+/// Whether a process that started at `started` started after `since_ns`
+/// (command-trace nanoseconds since the Unix epoch), past a second of margin
+/// for the coarser start time `/proc` gives: then it is not the process a
+/// record stamped `since_ns` was about.
+fn started_after(started: SystemTime, since_ns: u64) -> bool {
+    let since = SystemTime::UNIX_EPOCH + Duration::from_nanos(since_ns);
+    started.duration_since(since).is_ok_and(|after| after > Duration::from_secs(1))
+}
+
+/// The wall clock in nanoseconds since the Unix epoch, as the command-trace
+/// shim stamps its messages; 0 for a clock set before the epoch.
+fn wall_clock_ns() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    })
 }
 
 /// Whether the process `pid` monitoring started on is still running: present,
@@ -5692,11 +6159,16 @@ mod tests {
     #[cfg(unix)]
     impl Shell {
         fn spawn() -> Self {
+            Self::running("sleep 600; :")
+        }
+
+        /// A real `sh -c <script>`.
+        fn running(script: &str) -> Self {
             let mut tree = ah_test_process_tree::ProcessTree::new("live_anti_halting");
             let pid = tree
                 .spawn(
                     std::process::Command::new("/bin/sh")
-                        .args(["-c", "sleep 600; :"])
+                        .args(["-c", script])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null()),
@@ -5757,6 +6229,798 @@ mod tests {
         std::thread::sleep(GONE_GRACE + Duration::from_millis(50));
         live.check();
         assert!(live.commands.is_empty(), "then it is no longer monitored");
+    }
+
+    /// `ReportsEnd`: a process that stopped reporting while it goes on makes
+    /// its command's output unknown until it reports again, judged by the
+    /// messages' timestamps (`specs/Agent-Anti-Halting.md`, "Output
+    /// unknown"; `specs/Command-Execution-Tracing.md` § 10, "The last
+    /// report"). Real processes, the real engine, and the inputs the bridge
+    /// makes of real requests.
+    #[cfg(unix)]
+    mod reports_end {
+        use super::*;
+        use ah_command_trace_proto::{
+            CommandChunk, CommandStart, FileWrite, REPORTS_END_SECCOMP_FILTER, ReportsEnd,
+            command_id_for_pid,
+        };
+
+        /// The command-trace clock: nanoseconds since the Unix epoch.
+        fn now_ns() -> u64 {
+            let since = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past the epoch");
+            u64::try_from(since.as_nanos()).expect("nanoseconds fit")
+        }
+
+        /// Feed `request` as the bridge does ([`LiveAntiHaltingInput::observe`]).
+        fn feed(live: &mut LiveCommands, request: &Request) {
+            live.handle(LiveInput::of_request(request).expect("the monitor takes it"));
+        }
+
+        fn start_of(pid: u32, ppid: u32, at: u64, script: &str) -> Request {
+            Request::CommandStart(CommandStart {
+                command_id: command_id_for_pid(pid),
+                pid,
+                ppid,
+                cwd: b"/".to_vec(),
+                executable: b"/bin/sh".to_vec(),
+                args: ["sh", "-c", script].iter().map(|word| word.as_bytes().to_vec()).collect(),
+                env: Vec::new(),
+                start_time_ns: at,
+            })
+        }
+
+        /// An image no process of these tests runs, so a record naming it
+        /// is never taken for a vfork child's (one running its parent's
+        /// image).
+        const FILTERED_IMAGE: &str = "/nonexistent/libexec/filtered-image";
+
+        fn reports_end(pid: u32, ppid: u32, at: u64) -> Request {
+            reports_end_running(pid, ppid, at, FILTERED_IMAGE)
+        }
+
+        /// The record of `pid` stopping while it runs `executable`.
+        fn reports_end_running(pid: u32, ppid: u32, at: u64, executable: &str) -> Request {
+            Request::ReportsEnd(ReportsEnd {
+                command_id: command_id_for_pid(pid),
+                pid,
+                ppid,
+                executable: executable.as_bytes().to_vec(),
+                cause: REPORTS_END_SECCOMP_FILTER,
+                timestamp_ns: at,
+            })
+        }
+
+        fn end_of(pid: u32) -> Request {
+            Request::CommandEnd(ah_command_trace_proto::CommandEnd {
+                command_id: command_id_for_pid(pid),
+                exit_code: 0,
+                signal: 0,
+                end_time_ns: now_ns(),
+            })
+        }
+
+        /// The processes of `pid`'s tree below it, once there are `count`
+        /// (the shell has forked them), as the monitor's inspector reads them.
+        fn descendants(
+            live: &LiveCommands,
+            pid: u32,
+            count: usize,
+        ) -> Vec<ah_proc_inspect::ProcessInfo> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let below: Vec<_> = live
+                    .engine
+                    .inspector()
+                    .get_process_tree(pid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|process| process.pid != pid)
+                    .collect();
+                if below.len() >= count {
+                    return below;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{pid} forked {count} processes: {below:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// The one process of `processes` whose parent is `ppid`.
+        fn child_of(processes: &[ah_proc_inspect::ProcessInfo], ppid: u32) -> u32 {
+            let children: Vec<u32> = processes
+                .iter()
+                .filter(|process| process.ppid == ppid)
+                .map(|process| process.pid)
+                .collect();
+            assert_eq!(children.len(), 1, "one child of {ppid}: {processes:?}");
+            children[0]
+        }
+
+        /// Kill one process of a test's tree, by its pid.
+        fn kill(pid: u32) {
+            let pid = libc::pid_t::try_from(pid).expect("a pid");
+            // SAFETY: kill(2) has no memory preconditions; the pid is a
+            // process this test started and read back from its tree.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+
+        /// Until `done` holds or 10 s pass, run the monitor's checks.
+        fn check_until(live: &mut LiveCommands, done: impl Fn(&LiveCommands) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(live) && Instant::now() < deadline {
+                live.check();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn chunk(pid: u32, at: u64, data: &[u8]) -> Request {
+            Request::CommandChunk(CommandChunk {
+                command_id: command_id_for_pid(pid),
+                stream_type: STDOUT_STREAM,
+                sequence_no: 0,
+                data: data.to_vec(),
+                pty_offset: None,
+                timestamp_ns: at,
+            })
+        }
+
+        fn file_write(pid: u32, at: u64) -> Request {
+            Request::FileWrite(FileWrite {
+                command_id: command_id_for_pid(pid),
+                path: b"/work/out.o".to_vec(),
+                bytes_written: 4096,
+                is_create: false,
+                timestamp_ns: at,
+            })
+        }
+
+        /// Ten milliseconds, the tolerance for a late output or file write.
+        const TOLERANCE: u64 = LATE_REPORT_TOLERANCE_NS;
+
+        /// A monitor of one real `sh -c <script>` command started by this
+        /// process, with `config`.
+        fn monitoring(config: AntiHaltingConfig, script: &str) -> (LiveCommands, Shell) {
+            let setup = LiveAntiHaltingSetup::new(config, "ses_reports_end").with_max_commands(4);
+            let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+            let shell = Shell::running(script);
+            feed(
+                &mut live,
+                &start_of(shell.pid(), std::process::id(), now_ns(), script),
+            );
+            assert!(
+                live.commands.contains_key(&u64::from(shell.pid())),
+                "the shell is a monitored command"
+            );
+            (live, shell)
+        }
+
+        fn output_unknown(live: &LiveCommands, shell: &Shell) -> bool {
+            live.commands[&u64::from(shell.pid())].monitor.output_unknown()
+        }
+
+        /// A chunk written before the reports stopped can arrive after the
+        /// record, and be stamped a little after it: it counts as output,
+        /// and the output stays unknown. Only one stamped more than 10 ms
+        /// after the record shows the process reporting again.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_late_chunk_after_the_record_counts_and_leaves_the_output_unknown() {
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), "sleep 600; :");
+            let pid = shell.pid();
+            let mark = now_ns();
+            feed(&mut live, &reports_end(pid, std::process::id(), mark));
+            assert!(
+                output_unknown(&live, &shell),
+                "the record makes the output unknown"
+            );
+
+            feed(&mut live, &chunk(pid, mark - 1_000, b"late"));
+            feed(&mut live, &chunk(pid, mark + TOLERANCE, b"also late"));
+            assert!(
+                output_unknown(&live, &shell),
+                "a chunk stamped up to 10 ms after the record is a late arrival"
+            );
+            assert_eq!(
+                live.session_output_bytes, 13,
+                "late chunks still count as output"
+            );
+
+            feed(&mut live, &chunk(pid, mark + TOLERANCE + 1, b"again"));
+            assert!(
+                !output_unknown(&live, &shell),
+                "a chunk stamped more than 10 ms after the record is the process reporting again"
+            );
+            assert_eq!(
+                live.commands[&u64::from(pid)].monitor.recent_output().as_deref(),
+                Some("again"),
+                "the output from before is dropped, and the chunk that ended the state is kept"
+            );
+        }
+
+        /// A child forked without an exec never reports a start of its own:
+        /// its `ppid` places it in its parent's command. Once it has ended
+        /// (its end reported) or is gone (none reported), it no longer makes
+        /// that output unknown. A process placed in no monitored command
+        /// makes no command's output unknown.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_forked_child_known_only_through_its_parent() {
+            let (mut live, shell) = monitoring(
+                AntiHaltingConfig::default(),
+                "sleep 600 & sleep 600 & wait; sleep 600",
+            );
+            let stranger = Shell::spawn();
+            feed(
+                &mut live,
+                &reports_end(stranger.pid(), std::process::id(), now_ns()),
+            );
+            assert!(
+                !output_unknown(&live, &shell),
+                "a process of no monitored command changes nothing"
+            );
+
+            // Live processes the monitor never saw start: the forked children.
+            let children = descendants(&live, shell.pid(), 2);
+            let (ended, gone) = (children[0].pid, children[1].pid);
+            feed(&mut live, &reports_end(ended, shell.pid(), now_ns()));
+            assert!(
+                output_unknown(&live, &shell),
+                "the child is placed by its ppid"
+            );
+            feed(&mut live, &end_of(ended));
+            assert!(
+                !output_unknown(&live, &shell),
+                "a child whose end was reported no longer makes the output unknown"
+            );
+
+            feed(&mut live, &reports_end(gone, shell.pid(), now_ns()));
+            assert!(output_unknown(&live, &shell));
+            kill(gone);
+            check_until(&mut live, |live| !output_unknown(live, &shell));
+            assert!(
+                !output_unknown(&live, &shell),
+                "a silent child that is gone no longer makes the output unknown"
+            );
+            assert!(
+                live.commands.contains_key(&u64::from(shell.pid())),
+                "still monitored"
+            );
+        }
+
+        /// The command a silent process belongs to is kept from its record:
+        /// a child placed only through its parent stays placed once its
+        /// parent's end is reported, while it runs on.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_silent_child_stays_placed_after_its_parent_ends() {
+            // The shell outlives its job, so that ending the job ends no command.
+            let script = "sh -c 'sleep 600; :' & wait; sleep 600";
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let below = descendants(&live, shell.pid(), 2);
+            let parent = child_of(&below, shell.pid());
+            let child = child_of(&below, parent);
+            feed(
+                &mut live,
+                &start_of(parent, shell.pid(), now_ns(), "sh -c 'sleep 600; :'"),
+            );
+            feed(&mut live, &reports_end(child, parent, now_ns()));
+            assert!(output_unknown(&live, &shell), "placed through its parent");
+            feed(&mut live, &end_of(parent));
+            live.check();
+            assert!(
+                output_unknown(&live, &shell),
+                "the parent's end does not take the child's silence away"
+            );
+        }
+
+        /// Forked children inherit a process's silence and send no record,
+        /// and so do theirs: the whole subtree below the silent process is
+        /// taken as silent while it lives, so its exit does not end the state
+        /// while they run on. Once they are gone too, the output is known.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn children_of_a_silent_process_stay_silent_after_it_exits() {
+            // The shell outlives its job, so that ending the job ends no
+            // command. Below the silent shell: a shell, and its `sleep`.
+            let script = r#"sh -c 'sh -c "sleep 600; :"; :' & wait; sleep 600"#;
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let below = descendants(&live, shell.pid(), 3);
+            let silent = child_of(&below, shell.pid());
+            let child = child_of(&below, silent);
+            let grandchild = child_of(&below, child);
+            feed(&mut live, &reports_end(silent, shell.pid(), now_ns()));
+            assert!(output_unknown(&live, &shell));
+            // A check while the silent process lives finds its subtree.
+            live.check();
+            assert!(
+                live.silent.contains_key(&child) && live.silent.contains_key(&grandchild),
+                "the child and the grandchild inherit the silence"
+            );
+            kill(silent);
+            check_until(&mut live, |live| !live.silent.contains_key(&silent));
+            assert!(
+                !live.silent.contains_key(&silent),
+                "the exited process is forgotten"
+            );
+            assert!(
+                output_unknown(&live, &shell),
+                "its descendants, which inherited the silence, still run"
+            );
+            kill(grandchild);
+            kill(child);
+            check_until(&mut live, |live| !output_unknown(live, &shell));
+            assert!(!output_unknown(&live, &shell));
+        }
+
+        /// A child that reported its own start stops the walk below its silent
+        /// parent, but it can fall silent of its own and fork a child that
+        /// inherits that. Its own walk takes that child, so the output stays
+        /// unknown after both silent processes have exited while it runs on.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_silent_child_below_a_silent_parent_passes_its_silence_on() {
+            // The shell outlives its job. Below it: the silent shell, a
+            // shell that reports its start, and that shell's `sleep`.
+            let script = r#"sh -c 'sh -c "sleep 600; :"; :' & wait; sleep 600"#;
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let below = descendants(&live, shell.pid(), 3);
+            let parent = child_of(&below, shell.pid());
+            let child = child_of(&below, parent);
+            let grandchild = child_of(&below, child);
+            // Both shells report their start, as a process that execs does.
+            // Without the parent's, the child would be placed as a command
+            // of its own instead of in the shell's tree.
+            feed(
+                &mut live,
+                &start_of(parent, shell.pid(), now_ns(), r#"sh -c "sleep 600; :"; :"#),
+            );
+            feed(
+                &mut live,
+                &start_of(child, parent, now_ns(), "sleep 600; :"),
+            );
+            feed(&mut live, &reports_end(parent, shell.pid(), now_ns()));
+            feed(&mut live, &reports_end(child, parent, now_ns()));
+            live.check();
+            assert!(
+                live.silent.contains_key(&grandchild),
+                "the silent child's own walk takes its child"
+            );
+            kill(child);
+            check_until(&mut live, |live| !live.silent.contains_key(&child));
+            // With its child gone the parent runs its last builtin and exits.
+            check_until(&mut live, |live| !live.silent.contains_key(&parent));
+            assert!(
+                !live.silent.contains_key(&child) && !live.silent.contains_key(&parent),
+                "both silent processes are gone"
+            );
+            assert!(
+                output_unknown(&live, &shell),
+                "the grandchild, which inherited the child's silence, still runs"
+            );
+            kill(grandchild);
+            check_until(&mut live, |live| !output_unknown(live, &shell));
+            assert!(!output_unknown(&live, &shell));
+        }
+
+        /// After `vfork` parent and child share memory, and with it the
+        /// silence: a record from a process running its parent's image (as a
+        /// vfork child does before its exec) makes the parent silent too, and
+        /// the parent's state outlives the child's end until it reports
+        /// again. A child running an image of its own leaves its parent as it
+        /// is.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_child_running_its_parents_image_silences_the_parent_too() {
+            // The shell outlives its job, so that ending the job ends no command.
+            let script = "sh -c 'sleep 600; :' & wait; sleep 600";
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let below = descendants(&live, shell.pid(), 2);
+            let parent = child_of(&below, shell.pid());
+            let child = child_of(&below, parent);
+            let parent_image = live
+                .engine
+                .inspector()
+                .get_process_info(parent)
+                .expect("the parent")
+                .exe
+                .to_string_lossy()
+                .into_owned();
+
+            feed(&mut live, &reports_end(child, parent, now_ns()));
+            assert!(
+                !live.silent.contains_key(&parent),
+                "a child with an image of its own: the parent is not silent"
+            );
+            feed(&mut live, &end_of(child));
+            assert!(!output_unknown(&live, &shell));
+
+            let mark = now_ns();
+            feed(
+                &mut live,
+                &reports_end_running(child, parent, mark, &parent_image),
+            );
+            assert!(live.silent.contains_key(&parent), "the parent may share it");
+            feed(&mut live, &end_of(child));
+            assert!(
+                output_unknown(&live, &shell),
+                "the parent's silence outlives the child's end"
+            );
+            feed(&mut live, &chunk(parent, mark + TOLERANCE + 1, b"back\n"));
+            assert!(!output_unknown(&live, &shell), "the parent reports again");
+        }
+
+        /// A silence spreads only to the processes that share it: below a
+        /// silent process, a child that reported its own start did not
+        /// inherit it, nor did anything below that child; a child that never
+        /// reported did, until it reports again, and is then not taken again.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_silence_does_not_spread_past_the_processes_that_report() {
+            // The silent shell forks `sleep` (a child that never reports) and
+            // a shell that reports its start, which forks a `sleep` of its own.
+            let script = r#"sh -c 'sleep 600 & sh -c "sleep 600; :"; :' & wait; sleep 600"#;
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let (silent, forked, reporting, below_reporting) = {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let below = descendants(&live, shell.pid(), 4);
+                    let silent = child_of(&below, shell.pid());
+                    let image =
+                        |pid: u32| below.iter().find(|p| p.pid == pid).map(|p| p.exe.clone());
+                    let children: Vec<u32> =
+                        below.iter().filter(|p| p.ppid == silent).map(|p| p.pid).collect();
+                    // Settled once one child has exec'ed `sleep` and the
+                    // other is the inner shell with its own child.
+                    let (shells, others): (Vec<u32>, Vec<u32>) =
+                        children.into_iter().partition(|&pid| image(pid) == image(silent));
+                    if let ([reporting], [forked]) = (shells.as_slice(), others.as_slice()) {
+                        if below.iter().any(|p| p.ppid == *reporting) {
+                            break (silent, *forked, *reporting, child_of(&below, *reporting));
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "the tree settles: {below:?}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            // The silent shell's start comes first, so that the start below it
+            // is placed in the same command and not taken for a command of its
+            // own, which nothing spreads into anyway.
+            feed(&mut live, &start_of(silent, shell.pid(), now_ns(), "sh"));
+            feed(
+                &mut live,
+                &start_of(reporting, silent, now_ns(), "sleep 600; :"),
+            );
+            assert!(
+                !live.commands.contains_key(&u64::from(reporting)),
+                "the reporting child is no command's root"
+            );
+            let mark = now_ns();
+            feed(&mut live, &reports_end(silent, shell.pid(), mark));
+            live.check();
+            assert!(
+                live.silent.contains_key(&forked),
+                "a child that never reported inherits it"
+            );
+            assert!(
+                !live.silent.contains_key(&reporting),
+                "a child that reported its own start does not"
+            );
+            assert!(
+                !live.silent.contains_key(&below_reporting),
+                "nor does anything below that child"
+            );
+
+            feed(&mut live, &chunk(forked, mark + TOLERANCE + 1, b"x"));
+            assert!(
+                !live.silent.contains_key(&forked),
+                "the child reports again"
+            );
+            live.check();
+            assert!(
+                !live.silent.contains_key(&forked),
+                "a child that reported again is not taken again"
+            );
+            assert!(
+                output_unknown(&live, &shell),
+                "the silent shell itself still is"
+            );
+        }
+
+        /// Two commands of one agent: the first command's root stops
+        /// reporting while it runs the agent's image (as a vfork child of the
+        /// agent would), and then the agent itself stops reporting. Neither
+        /// reaches the second command: the agent is in no command's tree, so
+        /// the parent rule leaves it alone, and a command's root reports for
+        /// itself, so no silence above it is taken into it.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn the_silence_of_one_command_does_not_reach_another_of_the_same_agent() {
+            let setup = LiveAntiHaltingSetup::new(AntiHaltingConfig::default(), "ses_two_commands")
+                .with_max_commands(4);
+            let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+            let script = "sleep 600; :";
+            let (first, second) = (Shell::running(script), Shell::running(script));
+            for shell in [&first, &second] {
+                feed(
+                    &mut live,
+                    &start_of(shell.pid(), std::process::id(), now_ns(), script),
+                );
+                assert!(live.commands.contains_key(&u64::from(shell.pid())));
+            }
+            // This test process stands for the agent that started both.
+            let agent = live
+                .engine
+                .inspector()
+                .get_process_info(std::process::id())
+                .expect("this process");
+            let agent_image = agent.exe.to_string_lossy().into_owned();
+
+            feed(
+                &mut live,
+                &reports_end_running(first.pid(), agent.pid, now_ns(), &agent_image),
+            );
+            assert!(output_unknown(&live, &first));
+            assert!(
+                !live.silent.contains_key(&agent.pid),
+                "the agent is in no command's tree: the parent rule leaves it alone"
+            );
+
+            feed(&mut live, &reports_end(agent.pid, agent.ppid, now_ns()));
+            live.check();
+            assert!(
+                !live.silent.contains_key(&second.pid()),
+                "the agent's silence is not taken into a command"
+            );
+            assert!(!output_unknown(&live, &second));
+            assert!(
+                output_unknown(&live, &first),
+                "the first command's own silence holds"
+            );
+        }
+
+        /// Output that is still seen counts while the output is unknown: one
+        /// process stopped reporting (a silent helper), and another prints
+        /// steadily with no CPU to speak of. Its deadline is extended, as it
+        /// was before the helper went silent, and it is never concluded.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_silent_helper_beside_a_process_that_prints_is_not_a_stall() {
+            let mut log =
+                TakeoverLog::new("a_silent_helper_beside_a_process_that_prints_is_not_a_stall");
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let (mut live, shell) =
+                monitoring(deadline_config(evidence.path()), "sleep 600 & wait");
+            let helper = child_of(&descendants(&live, shell.pid(), 1), shell.pid());
+            feed(&mut live, &reports_end(helper, shell.pid(), now_ns()));
+            assert!(output_unknown(&live, &shell));
+            let key = u64::from(shell.pid());
+            let extensions = |live: &LiveCommands| {
+                live.commands[&key].monitor.extension_count().unwrap_or_default()
+            };
+            let until = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < until && extensions(&live) < 2 {
+                feed(
+                    &mut live,
+                    &chunk(shell.pid(), now_ns(), b"compiling module\n"),
+                );
+                live.check();
+                assert!(
+                    live.commands[&key].monitor.concluded().is_none(),
+                    "a command whose output is still seen is never concluded stalled: {log}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            log.line(format!("extensions: {}", extensions(&live)));
+            assert!(output_unknown(&live, &shell), "{log}");
+            assert!(extensions(&live) >= 2, "extended twice: {log}");
+        }
+
+        /// The kernel refused the filter: the process goes on reporting, and
+        /// its first file write stamped after the tolerance ends the state;
+        /// output after that is known output.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_refused_filter_then_normal_reports_make_the_output_known() {
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), "sleep 600; :");
+            let pid = shell.pid();
+            let mark = now_ns();
+            feed(&mut live, &reports_end(pid, std::process::id(), mark));
+            feed(&mut live, &file_write(pid, mark + TOLERANCE / 2));
+            assert!(
+                output_unknown(&live, &shell),
+                "a write within 10 ms is a late arrival"
+            );
+            feed(&mut live, &file_write(pid, mark + 2 * TOLERANCE));
+            assert!(!output_unknown(&live, &shell), "the process reports again");
+            feed(&mut live, &chunk(pid, mark + 3 * TOLERANCE, b"building\n"));
+            assert!(!output_unknown(&live, &shell));
+        }
+
+        /// A start never ends the state: a `posix_spawn` parent reports its
+        /// child's start after the spawn returns, so it can be stamped after
+        /// the child's own record, and the message does not say who sent it.
+        /// The process's own output after that does end it.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_start_stamped_after_the_record_does_not_end_it() {
+            let script = "sleep 600; :";
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), script);
+            let pid = shell.pid();
+            let mark = now_ns();
+            feed(&mut live, &reports_end(pid, std::process::id(), mark));
+            feed(
+                &mut live,
+                &start_of(pid, std::process::id(), mark + 50_000_000, script),
+            );
+            assert!(
+                output_unknown(&live, &shell),
+                "a start 50 ms after the record is no report of the process's own"
+            );
+            feed(&mut live, &chunk(pid, mark + 60_000_000, b"ready\n"));
+            assert!(!output_unknown(&live, &shell));
+        }
+
+        /// A record whose parent is not the process's parent here is about
+        /// another process (a PID namespace), and one stamped well before
+        /// the process started is about an earlier process under the pid:
+        /// neither changes anything.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_record_about_another_process_under_the_pid_changes_nothing() {
+            let (mut live, shell) = monitoring(AntiHaltingConfig::default(), "sleep 600; :");
+            let pid = shell.pid();
+            feed(
+                &mut live,
+                &reports_end(pid, std::process::id() + 1, now_ns()),
+            );
+            assert!(!output_unknown(&live, &shell), "another parent");
+            let a_minute_ago = now_ns() - 60_000_000_000;
+            feed(
+                &mut live,
+                &reports_end(pid, std::process::id(), a_minute_ago),
+            );
+            assert!(!output_unknown(&live, &shell), "before the process started");
+            feed(&mut live, &reports_end(pid, std::process::id(), now_ns()));
+            assert!(
+                output_unknown(&live, &shell),
+                "the control: this process's own"
+            );
+        }
+
+        /// Short deadlines with extensions to spare, and evidence on disk.
+        fn deadline_config(evidence: &Path) -> AntiHaltingConfig {
+            AntiHaltingConfig::default()
+                .with_initial_timeout(Duration::from_millis(200))
+                .with_max_timeout_extensions(50)
+                .with_extension_increment(Duration::from_millis(300))
+                .with_evidence_dir(evidence)
+        }
+
+        /// A quiet tree with unknown output that keeps working passes its
+        /// deadlines and is extended, never concluded: the missing output is
+        /// not read as no output.
+        ///
+        /// The work is `yes` writing to `/dev/null`: one thread, a full core,
+        /// a write call after another, and never a wait, the case a command
+        /// that computes and prints is in once its reports end. The test
+        /// first checks that the Linux sampler sees that thread's read and
+        /// write calls with its CPU (busy calls). A loop whose calls are no
+        /// reads or writes (`while :; do : > /dev/null; done`, the first
+        /// version of this test, makes only `open`, `dup2` and `close`) shows
+        /// none, and neither did a count of blocking waits, as it never
+        /// waits. Extensions are counted by the monitor itself.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_quiet_working_tree_with_unknown_output_is_not_a_stall() {
+            let mut log =
+                TakeoverLog::new("a_quiet_working_tree_with_unknown_output_is_not_a_stall");
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let (mut live, shell) =
+                monitoring(deadline_config(evidence.path()), "exec yes > /dev/null");
+            #[cfg(target_os = "linux")]
+            {
+                use ah_hang_diag::progress::linux::LinuxProgressSampler;
+                use ah_hang_diag::progress::{
+                    ProgressSampler as _, ProgressWindow, ScoringConfig, works_while_output_unknown,
+                };
+                let sampler = LinuxProgressSampler::new();
+                let sample = || {
+                    let mut sample = sampler.sample(shell.pid()).expect("the command");
+                    sample.output_unknown = true;
+                    sample
+                };
+                // Sampled every 400 ms until an interval shows the work, for
+                // up to 10 s: a loaded host may leave `yes` little CPU in one.
+                let mut window = ProgressWindow::new(ScoringConfig::default());
+                window.push(sample());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    std::thread::sleep(Duration::from_millis(400));
+                    window.push(sample());
+                    if works_while_output_unknown(&window) || Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                log.line(format!("the last interval: {:?}", window.latest_delta()));
+                assert!(
+                    works_while_output_unknown(&window),
+                    "the Linux sampler sees busy calls: {log}"
+                );
+            }
+            feed(
+                &mut live,
+                &reports_end(shell.pid(), std::process::id(), now_ns()),
+            );
+            let key = u64::from(shell.pid());
+            let extensions = |live: &LiveCommands| {
+                live.commands[&key].monitor.extension_count().unwrap_or_default()
+            };
+            let until = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < until && extensions(&live) < 2 {
+                live.check();
+                assert!(
+                    live.commands[&key].monitor.concluded().is_none(),
+                    "a working tree is never concluded stalled: {log}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            log.line(format!("extensions: {}", extensions(&live)));
+            assert!(output_unknown(&live, &shell), "{log}");
+            assert!(
+                extensions(&live) >= 2,
+                "the working tree's deadline was extended twice: {log}"
+            );
+        }
+
+        /// The same with no activity at all is still a stall, concluded from
+        /// the other signals, and its evidence says the output is unknown,
+        /// never that the command printed 0 bytes.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_tree_with_unknown_output_and_no_activity_is_still_a_stall() {
+            let mut log =
+                TakeoverLog::new("a_tree_with_unknown_output_and_no_activity_is_still_a_stall");
+            let evidence = tempfile::tempdir().expect("evidence dir");
+            let (mut live, shell) = monitoring(deadline_config(evidence.path()), "sleep 600; :");
+            feed(
+                &mut live,
+                &reports_end(shell.pid(), std::process::id(), now_ns()),
+            );
+            let key = u64::from(shell.pid());
+            let until = Instant::now() + Duration::from_secs(30);
+            while live.commands[&key].monitor.concluded().is_none() && Instant::now() < until {
+                live.check();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let conclusion =
+                live.commands[&key].monitor.concluded().cloned().unwrap_or_else(|| {
+                    panic!("a tree with no activity is concluded stalled: {log}")
+                });
+            let path = conclusion.bundle_path.expect("the bundle was persisted");
+            let bundle: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read the bundle"))
+                    .expect("the bundle is JSON");
+            log.line(serde_json::to_string_pretty(&bundle).unwrap_or_default());
+            assert_eq!(
+                bundle["progress"]["output_unknown"],
+                serde_json::Value::Bool(true),
+                "the progress evidence says the output is unknown: {log}"
+            );
+            let reasons = bundle["degradation_reasons"].as_array().cloned().unwrap_or_default();
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.as_str().is_some_and(|r| r.starts_with("output unknown"))),
+                "the bundle names why its output is unknown: {log}"
+            );
+            drop(shell);
+        }
     }
 
     /// The agent's own successful file edits are file writes; failed ones,
@@ -6995,6 +8259,7 @@ mod tests {
                 command_id: UNATTRIBUTED_COMMAND_ID,
                 path: "a.txt".into(),
                 bytes_written: 1,
+                timestamp_ns: None,
             })
             .expect("send");
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -8,12 +8,12 @@ advisory database, and how an advisory may be accepted. The configuration is
 
 IDs in this document use the namespace `DAD` (Dependency ADvisories).
 
-### DAD-AREQ1: A new advisory fails the check
+### DAD-REQ1: A new advisory fails the check
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
 `just check-cargo-deny` runs `cargo deny --all-features check advisories bans`
-over the workspace, against the pinned advisory database (DAD-AREQ6). An
+over the workspace, against the pinned advisory database (DAD-REQ6). An
 advisory that affects a crate in the graph and is not
 listed in `[advisories] ignore` of `deny.toml` fails it.
 Unmaintained and unsound crates count wherever they are in the graph, not only
@@ -30,20 +30,20 @@ cargo-deny compares advisories with crates from crates.io only. A crate that
 `Cargo.lock` takes from a git repository, such as a patched fork, is not
 checked, whatever its version; who moves such a pin checks its advisories.
 
-### DAD-AREQ2: Every accepted advisory has a reason of its own and a date
+### DAD-REQ2: Every accepted advisory has a reason of its own and a date
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
 Each entry of `[advisories] ignore` is a table naming the advisory `id` and a
 `reason` that ends with `review by YYYY-MM-DD`. No two entries share a reason,
-except the baseline's (DAD-AREQ3); reasons that differ only in their date
+except the baseline's (DAD-REQ3); reasons that differ only in their date
 count as shared. A review-by date is at most 366 days ahead. An advisory that is accepted because the
 affected code is not reached states, in its reason, the uses that make it so.
 The RSA advisory `RUSTSEC-2023-0071` is accepted while production code uses an
 RSA private key of that crate only for blinded signatures; it is revisited when
 `rsa` 0.10 ships a fix.
 
-### DAD-AREQ3: The baseline only shrinks
+### DAD-REQ3: The baseline only shrinks
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
@@ -54,9 +54,9 @@ their ids is frozen in `scripts/check_cargo_deny_config.py`. The entries with
 that reason and the frozen set must be the same, so an entry that leaves the
 baseline leaves both and cannot return without a change to the set. An entry leaves the
 baseline when its advisory is resolved, or when it is renewed with a reason of
-its own (DAD-AREQ2); a renewed reason does not reuse the baseline wording.
+its own (DAD-REQ2); a renewed reason does not reuse the baseline wording.
 
-### DAD-AREQ4: Review-by dates are enforced
+### DAD-REQ4: Review-by dates are enforced
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
@@ -65,20 +65,20 @@ names the entry, until it is renewed with a fresh reason or removed. From 30
 days before that date it passes with a warning that gives the days left and
 the entries that expire.
 
-### DAD-AREQ5: Where the checks run, and that none touches the network
+### DAD-REQ5: Where the checks run, and that none touches the network
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
 - **Pre-commit**, on a change to `deny.toml`, to the config check or to the
-  scripts below: the config check (DAD-AREQ2, DAD-AREQ3, and that `deny.toml`
+  scripts below: the config check (DAD-REQ2, DAD-REQ3, and that `deny.toml`
   leaves nothing out) and the tests, in well under a second. No
   date, review-by or snapshot age, ever blocks a commit.
 - **Promotion of `agents` to `dev`**: `just check-cargo-deny`, all of the
-  above with the review-by dates (DAD-AREQ4), the snapshot's age (DAD-AREQ6)
+  above with the review-by dates (DAD-REQ4), the snapshot's age (DAD-REQ6)
   and cargo-deny.
 
 No step touches the network: no pre-push hook runs cargo-deny (the gates on
-`agents` stay light, AGG-AREQ1 in
+`agents` stay light, AGG-REQ1 in
 [Agents-Branch-Gates.md](Agents-Branch-Gates.md)), and the promotion's check
 reads the advisory database from the Nix store and the dependency graph from
 `Cargo.lock`, unchanged (`--locked`), so it runs where the gate declares no
@@ -86,7 +86,7 @@ network and gives the same result for the same commit and date. The crates'
 sources and the `platform` submodule must be on the host already;
 `cargo fetch --locked` gets the crates.
 
-### DAD-AREQ6: The advisory database is a pinned snapshot
+### DAD-REQ6: The advisory database is a pinned snapshot
 
 > **Status:** Proposed 2026-12-22, pending approval.
 
@@ -108,7 +108,7 @@ sources and the `platform` submodule must be on the host already;
   the database's commit sha and date and nothing else:
   `just bump-advisory-db [sha]` makes the change and prints the message. An
   advisory the new snapshot adds fails the check until it is resolved or
-  accepted with a reason of its own (DAD-AREQ2); every bump thus shows the
+  accepted with a reason of its own (DAD-REQ2); every bump thus shows the
   advisory set that changed with it. The bump is made weekly, or on demand.
 
 ## Verification

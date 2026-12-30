@@ -208,7 +208,7 @@ OPTIONS
                            its prefix (Persistent-Agents.md § How a fork is made;
                            not `--seed-from`, whose first request is a cache
                            write) so every reviewer gets a 100% prompt-cache hit
-                           on the shared context (Variant Sweep, `FM-AREQ9`).
+                           on the shared context (Variant Sweep, `FM-REQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -612,7 +612,7 @@ DESCRIPTION
   if every gate passes flips the milestone's `:status:` to `completed` and
   records the passed review in the milestone's properties as
   `:review: passed <YYYY-MM-DD> by <who>` (operator decision, 2026-11-24; the
-  AREQ ledger's `reviewed` stage reads it, Manager-Agent.md FM-AREQ42). A
+  requirement ledger's `reviewed` stage reads it, Manager-Agent.md FM-REQ42). A
   review of a milestone that is already completed records it too. On any
   failure it exits non-zero, prints the failing gate, and leaves `:status:`
   and `:review:` unchanged. `ah milestone complete` never writes `:review:`.
@@ -631,7 +631,9 @@ DESCRIPTION
   Auto-discovers the milestone file if FILE is omitted.
 
 OPTIONS
-  --run-tests           Also run referenced tests before closing.
+  --run-tests           Rerun the milestone's verification entries at HEAD
+                        before closing, as `ah milestone complete --run-tests`
+                        does (milestone.md). Every loop passes it (☐).
   --reviewer <WHO>      Who reviewed, as `:review:` records it. Default: the
                         running session's id (`AH_SESSION_ID`), else the
                         operating-system user.

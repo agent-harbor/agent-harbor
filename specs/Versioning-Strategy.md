@@ -312,7 +312,7 @@ Decided by those words:
   a correction, something missing, or what the public messaging should
   emphasise. The release manager incorporates it.
 - Tracking breaking changes, including the compatibility window and its
-  floors (HCC-AREQ1, HCC-AREQ6), is part of this process, not a separate one.
+  floors (HCC-REQ1, HCC-REQ6), is part of this process, not a separate one.
 
 The process below is ☐ Proposed (agent-upgrades / pin-canary-spec, not the operator).
 
@@ -333,14 +333,14 @@ knows why.
   kind: breaking | deprecation | feature | fix | performance | security | internal
   audience: users | self-hosted | fleet # who notices it
   components: [cli, daemon, hub, webui, executor, llm-proxy, macos-app]
-  api: additive | breaking | none # HCC-AREQ3's classification, for the protocols it covers
-  capability: sessions.direct.upgrade-marks # when it adds one (HCC-AREQ2)
+  api: additive | breaking | none # HCC-REQ3's classification, for the protocols it covers
+  capability: sessions.direct.upgrade-marks # when it adds one (HCC-REQ2)
   ```
 
   The body is two to five sentences for a user: what changed, who it
   affects, and what to do, if anything.
 
-- **What forces an entry.** The contract check of HCC-AREQ3 (the candidate's
+- **What forces an entry.** The contract check of HCC-REQ3 (the candidate's
   OpenAPI document against the window's oldest build) and the `apiRevision`
   bump require an entry with the matching `api` value in the same branch; a
   Conventional Commit marked breaking (`!` or `BREAKING CHANGE:`, above)
@@ -350,7 +350,7 @@ knows why.
   A pin's own rollout record (Live-Upgrades.md § Rollout record) lists the
   `fleet`-audience entries it carries.
 - **Floors.** The release manager adds the entries for a floor that the
-  release advances (HCC-AREQ6) and for a floor the next minor release will
+  release advances (HCC-REQ6) and for a floor the next minor release will
   advance; no change's author writes those.
 
 ### The release manager's run
@@ -416,7 +416,7 @@ the release manager reads at the start of every run.
 manager edits the release's notes and announcement where they are published,
 and records the edit in the notes' history. The compatibility metadata of a
 published release is never changed, only added to (a newly found breaking
-change), because user fleets act on it (LU-AREQ17).
+change), because user fleets act on it (LU-REQ17).
 
 ## Pre-Release Versions
 
@@ -448,7 +448,7 @@ the build number, so each pin has its own version. A packaged
 build embeds no commit, so its version is what tells two pins apart, on each
 host (`ah --version`, `ah daemon status`) and on the hub, which shows the
 version of the daemon that registered each session
-([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ5). Proposed
+([Fleet-Observability.md](Fleet-Observability.md) FOBS-REQ5). Proposed
 consequence: a fleet pin is not cut at a commit that carries the same
 version as an earlier pin. The step belongs to the pin rollout
 ([Live-Upgrades.md § Fleet Procedure](Live-Upgrades.md#fleet-procedure)).

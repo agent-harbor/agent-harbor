@@ -23,8 +23,8 @@
 
   Work planned elsewhere, and how this plan relates to it:
   - *Moved into this plan.* The zero-model-call parts of two FCM milestones
-    sit behind FCM's manager chain (FM5 depends on FM1-FM4, FM9 on FM3 and
-    FM6), which would stall every front-end. They are done here instead, and
+    sit behind FCM's manager chain (FM5 depends on FM1-FM4, FM9 then on
+    FM3 and FM6), which would stall every front-end. They are done here instead, and
     FES-M0 records the move in the FCM file:
     - FES-M12 builds FM5's =milestone_parser= extension and
       =GET /api/v1/tasks/{id}/review-record=. FM5 keeps Fork-to-Distill,
@@ -32,8 +32,8 @@
       FES-M12.
     - FES-M13 builds FM9's =GET /api/v1/inbox/events= and the server
       cursors (=POST /api/v1/inbox/cursors/{name}/next|prev=, with the
-      visited stack). FM9 keeps =ah inbox …=, the multiplexer cascade and
-      the status line, built on FES-M13.
+      visited stack). =ah inbox …=, the multiplexer cascade and the status
+      line are Inbox-Prioritization M17's, built on FES-M13.
   - *Used as is.* =GET /api/v1/inbox= is Inbox-Prioritization M4 (depends
     only on completed M0 and M2). Inbox M5's client-side "Prev walks visited
     items" is superseded by FES-M13's server-side stack.
@@ -43,7 +43,7 @@
     is the only part FES-M5 needs; M1b (=UserPresenceState=,
     =/api/v1/ui/stream=) is not a prerequisite. =front_end_id= is an FES-M0
     descriptor id (=ah-webui=, =ah-tui=, =ah-gui=, =telegram= or an
-    extension's id), separate from =client_id=, and does not reuse FES-AREQ10
+    extension's id), separate from =client_id=, and does not reuse FES-REQ10
     =originFrontEnd=. FES-M5
     adds the small part of UI-Broker M4 it needs (=ah agent ui presence
     --json=) and records that in the UI-Broker file.
@@ -75,7 +75,7 @@
   - =ChannelCapabilities= (=crates/ah-core/src/communication.rs=) describes
     channels. Nothing describes a front-end, and nothing tells a session
     which front-end the operator is using. "Surface" already means two other
-    things: =?surface=app|tui= in Handling-AH-URL-Scheme (AUL-AREQ2) and the
+    things: =?surface=app|tui= in Handling-AH-URL-Scheme (AUL-REQ2) and the
     LLM cache surfaces of Inbox M1; this plan says "front-end".
   - =agent-harbor://= is handled by the AH Electron app
     (=electron-app/src/main/protocol-handler.ts= =parseAgentHarborUrl=;
@@ -142,15 +142,15 @@
 
 *** Deliverables
     - [ ] =specs/Remote-Test-Execution.md= (RTX): land the proposed spec (committed with this plan, =status: proposed=) and settle its Open Decisions D1-D5 with the operator. Reprobuild Distributed-Execution M2 ships the dirty working tree, which changes D2 for that backend. D5 (where traces are published) names the store FES-M7 implements. Test selection: whether a backend receives runner test ids or its own selectors (RTR-M0 assumes ids).
-    - [ ] =specs/Session-Lifecycle.md= (or the feed's section of =specs/REST-Service/API.md=): an AREQ that every session the server knows, direct sessions included, appears on =/api/v1/session-lifecycle/events= (=session_created=, =status_changed=, =completed=, =removed=), with no event written into the origin's recording; what removal of a direct session means; and that a session records the front-end it was started from.
-    - [ ] Front-end descriptors (a section of =specs/UI-Introspection-and-Steering-Broker.md=, or a new =specs/Front-End-Descriptors.md=; the spec owner picks), reconciled with AUL-AREQ2's =?surface== and the LLM cache surfaces: an id (=telegram=, =ah-tui=, =ah-webui=, =ah-gui=, and ids contributed by extensions); presentation capabilities as one vocabulary that subsumes =ChannelCapabilities= and adds front-end ones (=trace_replay=, =diff_view=, =test_run=); a skill file per front-end under =ah-lib/skills/front-ends/<id>.md=. Presence names the active front-end by id, and the session learns of it at start and on change.
+    - [ ] =specs/Session-Lifecycle.md= (or the feed's section of =specs/REST-Service/API.md=): a requirement that every session the server knows, direct sessions included, appears on =/api/v1/session-lifecycle/events= (=session_created=, =status_changed=, =completed=, =removed=), with no event written into the origin's recording; what removal of a direct session means; and that a session records the front-end it was started from.
+    - [ ] Front-end descriptors (a section of =specs/UI-Introspection-and-Steering-Broker.md=, or a new =specs/Front-End-Descriptors.md=; the spec owner picks), reconciled with AUL-REQ2's =?surface== and the LLM cache surfaces: an id (=telegram=, =ah-tui=, =ah-webui=, =ah-gui=, and ids contributed by extensions); presentation capabilities as one vocabulary that subsumes =ChannelCapabilities= and adds front-end ones (=trace_replay=, =diff_view=, =test_run=); a skill file per front-end under =ah-lib/skills/front-ends/<id>.md=. Presence names the active front-end by id, and the session learns of it at start and on change.
     - [ ] One rule for where a feedback request goes: the task's origin channel (Communication-Channels, Channel Symmetry) or where the operator is present (Notification-Routing).
     - [ ] =specs/Handling-AH-URL-Scheme.md=: trace URLs (=agent-harbor://trace/<id>= and the https form for a front-end without the scheme), cited by an agent whenever it creates a trace. Who handles them: the AH app stays the only registered handler of =agent-harbor://= and hands =trace/= URLs to the application an installed extension registers for traces (and how it learns that), else opens them in the WebUI's remote replay; or that application registers a scheme of its own. Settle one.
     - [ ] Initiatives (=specs/Manager-Agent.md= or =specs/REST-Service/API.md=): which plans a server knows (which repositories and branches it scans), how a session is tied to a plan (a launch-time field, set by =ah <launcher> --plan <path>= and =ah implement=), and =GET /api/v1/initiatives=, =/initiatives/{id}= and their event stream.
     - [ ] A base-relative diff: =ah session diff --base [<rev>]= and =GET /sessions/{id}/diff?base=<rev>=, against the merge base with the landing branch (committed work included), over all three diff paths.
     - [ ] =specs/Scenario-Format.md=: fleet scenarios (several sessions with their own timelines, plus fleet-level events: a session started elsewhere, status changes, inbox items, initiative progress, test-run events), played by the mock server.
-    - [ ] =specs/Input-Commands.md= (FES-AREQ1..5, committed with this plan as =status: proposed=): get the operator's confirmation and settle its Open Decisions, first D1 (how input commands share the launcher's =/= with workflows).
-    - [ ] Get the operator's confirmation of FES-AREQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-AREQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-AREQ8 (gaze context, =specs/Eye-Tracking.md=; reworded and confirmed 2026-11-21 by Zahary Karadjov) and the Initiative entry of =specs/Glossary.md=.
+    - [ ] =specs/Input-Commands.md= (FES-REQ1..5, committed with this plan as =status: proposed=): get the operator's confirmation and settle its Open Decisions, first D1 (how input commands share the launcher's =/= with workflows).
+    - [ ] Get the operator's confirmation of FES-REQ6 (suggested UI actions, =specs/UI-Introspection-and-Steering-Broker.md=), FES-REQ7 (inbox auto-switch, =specs/Inbox-Prioritization.md=), FES-REQ8 (gaze context, =specs/Eye-Tracking.md=; reworded and confirmed 2026-11-21 by Zahary Karadjov) and the Initiative entry of =specs/Glossary.md=.
     - [ ] Record the moves of this plan's Introduction in the FCM file (FM5, FM9: "delivered by FES-M12 / FES-M13"; FM10: reads FES-M3) and the UI-Broker file (M4: =ah agent ui presence --json= delivered by FES-M5). Re-point or retire the moved deliverables' verification entries there (FM5's =test_milestone_parser_all_three_wiki_layouts_and_review_record= becomes FES-M12's =test_milestone_parser_all_three_layouts_and_review_record=; FM9's cursor tests become FES-M13's), so no plan demands a test under a second name.
     - [ ] Every changed spec has a =*** Spec Changes= entry with =approval: approved … (feedback <id>)=, or the milestone stays =partially_completed=.
 
@@ -167,7 +167,7 @@
     - The operator reads each changed spec section and approves it; the approval is what Spec Changes cites.
 
 *** Modules to Study & Entry Points
-    - =ah-lib/guides/Spec-Driven-Development.md= and =specs/Spec-Writing.md=: AREQ form (=<NS>-AREQ<n>=, outcome, rationale, observation, =Serves:=).
+    - =ah-lib/guides/Spec-Driven-Development.md= and =specs/Spec-Writing.md=: requirement form (=<NS>-REQ<n>=, outcome, rationale, observation, =Serves:=).
     - =crates/ah-rest-server/src/session_lifecycle.rs= =SessionLifecycleJournal=; =handlers/direct_sessions.rs= =register_direct_session=, =update_registered=.
     - =crates/ah-core/src/communication.rs= =ChannelCapabilities=, =builtin_channel_capabilities()=.
     - =electron-app/src/main/protocol-handler.ts= =parseAgentHarborUrl=; =electron-app/src/main/index.ts= (=setAsDefaultProtocolClient=); =crates/ah-cli/src/open.rs=.
@@ -750,7 +750,7 @@
     - [ ] Built-in =/search= (=/s=) over federated session search and =/search-chats= (=/sc=) over the chat-history index, streaming results from every connected node, respecting what the server withholds.
     - [ ] =[[input_commands]]= in =extension.toml=: the server runs a contributed command's executable per query and relays its result frames.
     - [ ] The launcher (=crates/ah-background=) offers the commands in its autocomplete list per the D1 decision, results replacing the list as the user types; Enter opens the highlighted result through its URL.
-    - [ ] Rich results (FES-AREQ5): the server sanitizes a contributed command's =html=; the launcher renders =html= sandboxed (no scripts unless trusted, no network, height-limited) and every surface without =interactive_html= shows the text form.
+    - [ ] Rich results (FES-REQ5): the server sanitizes a contributed command's =html=; the launcher renders =html= sandboxed (no scripts unless trusted, no network, height-limited) and every surface without =interactive_html= shows the text form.
     - [ ] The mock server serves input commands from fleet scenarios (FES-M1), so other front-ends test against it.
 
 *** Verification
@@ -791,9 +791,9 @@
    :END:
 
 *** Deliverables
-    - [ ] =suggest_actions= in the UI broker (FES-AREQ6): front-end descriptors advertise an action vocabulary; a suggestion is delivered to the active front-end as one approval card; =auto_approve_actions= performs listed actions without the card and records them in the session's activity; an unadvertised action is refused.
-    - [ ] Inbox auto-switch (FES-AREQ7) in the WebUI and the TUI: after the operator's own action takes the item on screen out of its waiting state, move to the next item with its input box focused; never while typing; off by default.
-    - [ ] Gaze context (FES-AREQ8, =specs/Eye-Tracking.md=): the transcription and voice-call surfaces accept a front-end's semantic gaze records for an utterance's span, deliver them with the transcript, and give them to the ASR prompt, correction and anchoring steps.
+    - [ ] =suggest_actions= in the UI broker (FES-REQ6): front-end descriptors advertise an action vocabulary; a suggestion is delivered to the active front-end as one approval card; =auto_approve_actions= performs listed actions without the card and records them in the session's activity; an unadvertised action is refused.
+    - [ ] Inbox auto-switch (FES-REQ7) in the WebUI and the TUI: after the operator's own action takes the item on screen out of its waiting state, move to the next item with its input box focused; never while typing; off by default.
+    - [ ] Gaze context (FES-REQ8, =specs/Eye-Tracking.md=): the transcription and voice-call surfaces accept a front-end's semantic gaze records for an utterance's span, deliver them with the transcript, and give them to the ASR prompt, correction and anchoring steps.
 
 *** Verification
     - test_name: test_suggest_actions_approval_and_auto_approve

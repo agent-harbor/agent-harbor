@@ -78,7 +78,7 @@ msgctxt "session status"
 msgid "Queued"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:130
+#: webui/app/src/pages/inbox/InboxPageView.tsx:144
 msgctxt "verb"
 msgid "Expand"
 msgstr ""
@@ -267,7 +267,7 @@ msgid "All calls"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3538
-#: webui/app/src/pages/inbox/InboxPageView.tsx:345
+#: webui/app/src/pages/inbox/InboxPageView.tsx:474
 msgid "Collapse all"
 msgstr ""
 
@@ -343,7 +343,7 @@ msgctxt "verb"
 msgid "Confirm"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:423
+#: webui/app/src/pages/inbox/InboxPageView.tsx:579
 msgid "Waiting for you"
 msgstr ""
 
@@ -425,8 +425,8 @@ msgstr ""
 
 #. An app surface
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2871
-#: webui/app/src/pages/inbox/InboxPageView.tsx:271
-#: webui/app/src/pages/inbox/InboxPageView.tsx:446
+#: webui/app/src/pages/inbox/InboxPageView.tsx:340
+#: webui/app/src/pages/inbox/InboxPageView.tsx:603
 msgid "Inbox"
 msgstr ""
 
@@ -474,7 +474,7 @@ msgstr ""
 msgid "the VAPID key: HTTP {$status}"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:345
+#: webui/app/src/pages/inbox/InboxPageView.tsx:474
 msgid "Expand all"
 msgstr ""
 
@@ -492,8 +492,8 @@ msgstr ""
 msgid "{$partType} {$partId} (plugin {$pluginId})"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:156
-#: webui/app/src/pages/inbox/InboxPageView.tsx:173
+#: webui/app/src/pages/inbox/InboxPageView.tsx:170
+#: webui/app/src/pages/inbox/InboxPageView.tsx:187
 #: webui/app/src/pages/notes/NotesPageView.tsx:225
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:594
 msgid "Contents"
@@ -633,7 +633,7 @@ msgid "Not measured yet."
 msgstr ""
 
 #. changes lists what a held read changed, such as "2 new · order changed"
-#: webui/app/src/pages/inbox/InboxPageView.tsx:356
+#: webui/app/src/pages/inbox/InboxPageView.tsx:485
 msgid "Show the current order: {$changes}"
 msgstr ""
 
@@ -641,7 +641,7 @@ msgstr ""
 msgid "Sign in"
 msgstr ""
 
-#: webui/app/src/pages/inbox/inbox-page-vm.ts:138
+#: webui/app/src/pages/inbox/inbox-page-vm.ts:163
 msgid "order changed"
 msgstr ""
 
@@ -757,7 +757,7 @@ msgid ""
 "* {{{$count} waiting now}}"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:114
+#: webui/app/src/pages/inbox/InboxPageView.tsx:128
 msgctxt "verb"
 msgid "Peek"
 msgstr ""
@@ -850,7 +850,7 @@ msgstr ""
 
 #. reason is why the inbox read failed
 #. reason is why the read failed
-#: webui/app/src/pages/inbox/InboxPageView.tsx:386
+#: webui/app/src/pages/inbox/InboxPageView.tsx:515
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:527
 msgid "The request failed: {$reason}"
 msgstr ""
@@ -862,6 +862,10 @@ msgstr ""
 #. {$percent} is a whole percentage
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3005
 msgid "{$percent}% of answers"
+msgstr ""
+
+#: webui/app/src/pages/inbox/InboxPageView.tsx:356
+msgid "Search the inbox by tag or session"
 msgstr ""
 
 #. The failed call cannot be retried.
@@ -1457,7 +1461,7 @@ msgid "Starting a secure browser session…"
 msgstr ""
 
 #. Why a read failed when no reason is known
-#: webui/app/src/pages/inbox/inbox-page-vm.ts:149
+#: webui/app/src/pages/inbox/inbox-page-vm.ts:175
 #: webui/app/src/pages/workspace-index/workspace-index-page-vm.ts:66
 msgid "unavailable"
 msgstr ""
@@ -1614,6 +1618,11 @@ msgstr ""
 msgid "Audit chain: verified."
 msgstr ""
 
+#. session is the label of the session that raised the inbox item
+#: webui/app/src/components/inbox/InboxIndicators.tsx:90
+msgid "Show inbox items from {$session}"
+msgstr ""
+
 #: webui/app/src/components/marketplace/DepartmentConnectors.tsx:475
 msgid "No rejected proposals."
 msgstr ""
@@ -1701,7 +1710,7 @@ msgstr ""
 msgid "Could not be read: {$reason}"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:59
+#: webui/app/src/pages/inbox/InboxPageView.tsx:71
 msgid "No longer waiting"
 msgstr ""
 
@@ -1840,7 +1849,7 @@ msgstr ""
 
 #. server is the name of a connected Agent Harbor server
 #: webui/app/src/components/inbox/InboxItemSummary.tsx:57
-#: webui/app/src/pages/inbox/InboxPageView.tsx:43
+#: webui/app/src/pages/inbox/InboxPageView.tsx:55
 msgid "on {$server}"
 msgstr ""
 
@@ -1943,6 +1952,14 @@ msgstr ""
 msgid "Checking credentials…"
 msgstr ""
 
+#: webui/app/src/pages/inbox/inbox-page-vm.ts:155
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} no longer matching}}\n"
+"* {{{$count} no longer matching}}"
+msgstr ""
+
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:337
 msgid "Remove entry"
 msgstr ""
@@ -1984,6 +2001,11 @@ msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:956
 msgid "No usable account"
+msgstr ""
+
+#. tag is a free-form label an agent put on its question
+#: webui/app/src/components/inbox/InboxIndicators.tsx:117
+msgid "Show inbox items tagged {$tag}"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts:734
@@ -2042,7 +2064,7 @@ msgid "Revoke"
 msgstr ""
 
 #. j and k are keyboard keys and stay as they are
-#: webui/app/src/pages/inbox/InboxPageView.tsx:160
+#: webui/app/src/pages/inbox/InboxPageView.tsx:174
 msgid "Select an item, or move with j and k."
 msgstr ""
 
@@ -2165,7 +2187,7 @@ msgid "↑↓ Navigate • Enter Review Session Details"
 msgstr ""
 
 #: webui/app/src/pages/inbox/InboxCardBody.tsx:192
-#: webui/app/src/pages/inbox/InboxPageView.tsx:225
+#: webui/app/src/pages/inbox/InboxPageView.tsx:240
 msgid "Review the note"
 msgstr ""
 
@@ -2613,7 +2635,7 @@ msgstr ""
 msgid "Cache hits"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:414
+#: webui/app/src/pages/inbox/InboxPageView.tsx:570
 msgid "New items show here; the list is read again every minute."
 msgstr ""
 
@@ -2739,7 +2761,7 @@ msgstr ""
 msgid "{$what} ({$name})"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:448
+#: webui/app/src/pages/inbox/InboxPageView.tsx:605
 msgid "Toggle the item's contents sidebar"
 msgstr ""
 
@@ -2950,7 +2972,7 @@ msgid "The audit log is not available. To sign in, open the WebUI with this comm
 msgstr ""
 
 #. position is the item's place in the inbox order; explanation says why it waits
-#: webui/app/src/pages/inbox/InboxPageView.tsx:238
+#: webui/app/src/pages/inbox/InboxPageView.tsx:253
 msgid "{$position}. in the inbox · {$explanation}"
 msgstr ""
 
@@ -2958,7 +2980,7 @@ msgstr ""
 msgid "The current bottleneck is not measured: the balance could not be read."
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:412
+#: webui/app/src/pages/inbox/InboxPageView.tsx:568
 msgid "Nothing waits for you"
 msgstr ""
 
@@ -3260,7 +3282,7 @@ msgstr ""
 msgid "enabled"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:245
+#: webui/app/src/pages/inbox/InboxPageView.tsx:260
 msgid "No longer waiting: answered, or the session ended."
 msgstr ""
 
@@ -3317,6 +3339,14 @@ msgstr ""
 msgid "Off"
 msgstr ""
 
+#: webui/app/src/pages/inbox/InboxPageView.tsx:319
+msgid ""
+".local $__n = {$count :number}\n"
+".match $__n\n"
+"one {{{$count} matching}}\n"
+"* {{{$count} matching}}"
+msgstr ""
+
 #. j and k are keyboard keys and stay as they are
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:306
 msgid "Select an AREQ, or move with j and k."
@@ -3371,6 +3401,11 @@ msgstr ""
 msgid "Platform"
 msgstr ""
 
+#. query is what the person searched for
+#: webui/app/src/pages/inbox/InboxPageView.tsx:546
+msgid "No waiting item matches {$query}"
+msgstr ""
+
 #. Follows the spec section heading; line is its line number
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:269
 msgid "(line {$line})"
@@ -3409,7 +3444,7 @@ msgstr ""
 msgid "Done"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:225
+#: webui/app/src/pages/inbox/InboxPageView.tsx:240
 msgid "Open session"
 msgstr ""
 
@@ -3522,7 +3557,11 @@ msgstr ""
 msgid "Tokens per model"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:380
+#: webui/app/src/pages/inbox/InboxPageView.tsx:355
+msgid "Search tag or session"
+msgstr ""
+
+#: webui/app/src/pages/inbox/InboxPageView.tsx:509
 msgid "The inbox could not be read"
 msgstr ""
 
@@ -3899,8 +3938,8 @@ msgstr ""
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:359
 #: webui/app/src/components/sidebar/WorkspaceSidebar.tsx:970
 #: webui/app/src/components/sidebar/WorkspaceSidebar.tsx:1100
-#: webui/app/src/pages/inbox/InboxPageView.tsx:335
-#: webui/app/src/pages/inbox/InboxPageView.tsx:398
+#: webui/app/src/pages/inbox/InboxPageView.tsx:464
+#: webui/app/src/pages/inbox/InboxPageView.tsx:527
 #: webui/app/src/pages/notes/NotesPageView.tsx:330
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1361
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:540
@@ -4071,7 +4110,7 @@ msgstr ""
 msgid "Person"
 msgstr ""
 
-#: webui/app/src/pages/inbox/inbox-page-vm.ts:130
+#: webui/app/src/pages/inbox/inbox-page-vm.ts:150
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4131,7 +4170,7 @@ msgid "Paused by budget"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1569
-#: webui/app/src/pages/inbox/InboxPageView.tsx:287
+#: webui/app/src/pages/inbox/InboxPageView.tsx:308
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4384,7 +4423,7 @@ msgstr ""
 msgid "Provider"
 msgstr ""
 
-#: webui/app/src/pages/inbox/inbox-page-vm.ts:125
+#: webui/app/src/pages/inbox/inbox-page-vm.ts:145
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4896,6 +4935,11 @@ msgstr ""
 msgid "Your numbers aren't reported."
 msgstr ""
 
+#. index is the focused card's place among the cards matching the search
+#: webui/app/src/pages/inbox/InboxPageView.tsx:313
+msgid "{$index} of {$matching} matching"
+msgstr ""
+
 #. The lowest CPU load; {$load} is a percentage ("12%")
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2141
 msgid "lowest {$load}"
@@ -5236,7 +5280,7 @@ msgid "{$lead}: {$detail}"
 msgstr ""
 
 #. reason is why the last inbox read failed
-#: webui/app/src/pages/inbox/InboxPageView.tsx:303
+#: webui/app/src/pages/inbox/InboxPageView.tsx:432
 msgid "Not refreshed: {$reason}"
 msgstr ""
 
@@ -5401,6 +5445,11 @@ msgstr ""
 #. Your median answer time, compact; {$duration} is short ("4m")
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1580
 msgid "answer {$duration}"
+msgstr ""
+
+#: webui/app/src/pages/inbox/InboxPageView.tsx:417
+msgctxt "inbox navigation"
+msgid "Next ›"
 msgstr ""
 
 #: webui/app/src/pages/changes/ChangesPageView.tsx:23
@@ -5724,6 +5773,11 @@ msgstr ""
 msgid "Add per-tenant Postgres sharding to billing..."
 msgstr ""
 
+#: webui/app/src/pages/inbox/InboxPageView.tsx:381
+#: webui/app/src/pages/inbox/InboxPageView.tsx:558
+msgid "Clear search"
+msgstr ""
+
 #: webui/app/src/pages/marketplace/MarketplacePageView.tsx:32
 msgid "Marketplace sections"
 msgstr ""
@@ -5879,6 +5933,11 @@ msgstr ""
 msgid "Extension name to enable"
 msgstr ""
 
+#: webui/app/src/pages/inbox/InboxPageView.tsx:408
+msgctxt "inbox navigation"
+msgid "‹ Back"
+msgstr ""
+
 #. status: the HTTP status code
 #: webui/app/src/lib/push/push-devices.ts:138
 msgid "listing devices: HTTP {$status}"
@@ -5913,7 +5972,7 @@ msgstr ""
 msgid "Read (est.)"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:244
+#: webui/app/src/pages/inbox/InboxPageView.tsx:259
 msgid "No longer waiting: the note was reviewed or deleted."
 msgstr ""
 
@@ -6005,7 +6064,7 @@ msgstr ""
 msgid "Finished session"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:129
+#: webui/app/src/pages/inbox/InboxPageView.tsx:143
 msgctxt "verb"
 msgid "Collapse"
 msgstr ""
@@ -6107,7 +6166,7 @@ msgid ""
 "* {{AREQs}}"
 msgstr ""
 
-#: webui/app/src/pages/inbox/InboxPageView.tsx:317
+#: webui/app/src/pages/inbox/InboxPageView.tsx:446
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"

@@ -502,7 +502,7 @@ async fn a_dormant_resume_by_prompt_replay_is_annotated_and_warns() -> anyhow::R
         Ok(Arc::new(TempWorkspaceProvider { root: root.clone() }) as _)
     });
     let machinery =
-        ProductionResumeMachinery::new(factory, launcher.clone()).without_import_session();
+        ProductionResumeMachinery::new(factory, launcher.clone()).without_adapter_check();
     let resumer = RestSessionResumer::continuation(
         store.clone(),
         Arc::new(NoopController),

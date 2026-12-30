@@ -298,7 +298,7 @@ nothing else. The first and, today, only one is **OpenCode**:
   three variables for it and one `install_pinned_agent` call.
 
 The plain base image of the AWS fallback carries no agent CLI
-([Cloud VM Adapters, CVA-AREQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)):
+([Cloud VM Adapters, CVA-REQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-req3)):
 its provisioning runs `install-ah.sh` and the session services, not
 `install-agents.sh`.
 
@@ -438,7 +438,7 @@ runs `ah system enable-extensions` as `agent`, which writes that user's
 enabled-modules file and signals `fskit_agent`. Apple calls the file an
 implementation detail, so this step bypasses the consent rather than
 performing it, and the rule of
-[Packaging.md § PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
+[Packaging.md § PKG-REQ8](Packaging.md#pkg-req8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
 applies: the build names the step, and a step that does not take fails the
 build. The loud check runs on every bake: the module is listed and enabled
 for `agent`, and a real AgentHarborFS mount, a write, a snapshot and a branch

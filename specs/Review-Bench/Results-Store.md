@@ -1,13 +1,13 @@
 # Review-Bench: Results Store
 
 Part of [Adversarial Code-Review Measurement](../Adversarial-Review-Measurement.md).
-Serves: [RVB-AREQ6](Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
-[RVB-AREQ7](Requirements.md#rvb-areq7-every-score-is-traceable-to-the-findings-and-decisions-behind-it),
-[RVB-AREQ8](Requirements.md#rvb-areq8-the-cost-of-each-contestants-reviews-is-recorded).
+Serves: [RVB-REQ6](Requirements.md#rvb-req6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
+[RVB-REQ7](Requirements.md#rvb-req7-every-score-is-traceable-to-the-findings-and-decisions-behind-it),
+[RVB-REQ8](Requirements.md#rvb-req8-the-cost-of-each-contestants-reviews-is-recorded).
 
 Results are append-only records in the daemon database, alongside the account
 limits store, so that they can follow the same device-to-server merge path
-that [AL-AREQ5](../Account-Limits-Dashboard.md#al-areq5-observations-from-every-device-reach-one-place)
+that [AL-REQ5](../Account-Limits-Dashboard.md#al-req5-observations-from-every-device-reach-one-place)
 sets up. Production reviews from every device of the operator's fleet
 therefore reach one place.
 
@@ -30,7 +30,7 @@ and the record links to them.
 
 **Retention.** Records are kept for as long as a published snapshot counts
 them, so that every snapshot stays explainable
-([RVB-AREQ7](Requirements.md#rvb-areq7-every-score-is-traceable-to-the-findings-and-decisions-behind-it)).
+([RVB-REQ7](Requirements.md#rvb-req7-every-score-is-traceable-to-the-findings-and-decisions-behind-it)).
 Reviewer branches of production runs are kept until their supervisor checks
 have run, and the test and fix commits a decision cites are kept with it.
 

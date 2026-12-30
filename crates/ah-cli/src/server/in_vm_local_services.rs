@@ -604,6 +604,8 @@ fn manager_harness_launch(
     ))
 }
 
+mod session_spawn;
+
 /// Resolve the on-PATH binary for `agent_kind` ("codex", "claude", …).
 ///
 /// We use the raw kind string as the executable name; the SC5 VM image
@@ -1560,8 +1562,17 @@ fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> Pa
 
 const AGENT_RUNTIME_PATH: &str = "/usr/local/bin:/home/agent/.nix-profile/bin:/home/agent/.local/bin:/nix/var/nix/profiles/default/bin:/run/wrappers/bin:/run/current-system/sw/bin:/bin:/usr/bin";
 
+/// A test's own fixed agent `PATH` in place of [`AGENT_RUNTIME_PATH`], so
+/// that no test depends on, or looks into, this host's agent folders.
+#[cfg(test)]
+static AGENT_RUNTIME_PATH_FOR_TESTS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 fn agent_runtime_path_env(existing: Option<&str>) -> String {
-    let mut parts: Vec<&str> = AGENT_RUNTIME_PATH.split(':').collect();
+    #[cfg(test)]
+    let fixed = AGENT_RUNTIME_PATH_FOR_TESTS.lock().ok().and_then(|fixed| fixed.clone());
+    #[cfg(not(test))]
+    let fixed: Option<String> = None;
+    let mut parts: Vec<&str> = fixed.as_deref().unwrap_or(AGENT_RUNTIME_PATH).split(':').collect();
     if let Some(existing) = existing {
         for entry in existing.split(':').filter(|entry| !entry.is_empty()) {
             if !parts.contains(&entry) {
@@ -2384,6 +2395,14 @@ fn bind_placed_session_identity_env(
     if let Some(session_id) = session_id {
         upsert_launch_env(env_vars, "AH_SESSION_ID", session_id.to_string());
     }
+    placed_session_withheld_env()
+}
+
+/// The variables a placed agent is started without
+/// ([`bind_placed_session_identity_env`]). The question asked of a placed
+/// `cursor-agent` first is asked without them too
+/// (`session_spawn::placed_question`).
+fn placed_session_withheld_env() -> Vec<String> {
     crate::agent::start::INTERNAL_ENV_VARS
         .iter()
         // The fork endpoint is not in that list (a local launch sets its own),
@@ -5880,6 +5899,17 @@ impl LocalServices for InVmLocalServices {
             cwd_override = Some(scratch);
         }
 
+        // A program of Cursor CLI's name must answer as Cursor CLI, asked as
+        // the session starts it, before any file or variable of the session
+        // reaches it; the session starts the program that answered.
+        let binary = session_spawn::ensure_placed_program_is_cursor_cli(
+            binary,
+            drop_target.as_ref(),
+            &spawn_identity,
+            cwd_override.as_deref(),
+        )
+        .await?;
+
         let agent_home = agent_home_for_credentials(drop_target.as_ref());
         if !request.credential_files.is_empty() {
             install_remote_credential_files(
@@ -6238,15 +6268,8 @@ impl LocalServices for InVmLocalServices {
                 AgentPrivilegeWrapper::DirectDrop { user, home } => (user, home, false),
                 AgentPrivilegeWrapper::SudoDrop { user, home } => (user, home, true),
             };
-            let ah_bin = if sudo_bridge {
-                locate_sudo_ah_binary()
-            } else {
-                locate_ah_binary()
-            }
-            .display()
-            .to_string();
-            let mut wrapped =
-                drop_privs_exec_command_args(ah_bin.clone(), user, home, cwd_override.as_deref());
+            // The same prefix the Cursor CLI question went through.
+            let mut wrapped = session_spawn::drop_target_prefix(target, cwd_override.as_deref());
             wrapped.push(agent_program.clone());
             wrapped.extend(agent_argv);
             info!(
@@ -6258,14 +6281,8 @@ impl LocalServices for InVmLocalServices {
                 sudo_bridge = sudo_bridge,
                 "SC21 E1+E2: wrapping agent spawn in drop-privs-exec"
             );
-            if sudo_bridge {
-                let mut sudo_args = vec!["-n".to_string(), "-E".to_string(), "--".to_string()];
-                sudo_args.extend(wrapped);
-                (locate_sudo_binary().display().to_string(), sudo_args)
-            } else {
-                let command = wrapped.remove(0);
-                (command, wrapped)
-            }
+            let command = wrapped.remove(0);
+            (command, wrapped)
         } else {
             (agent_program, agent_argv)
         };
@@ -6282,13 +6299,8 @@ impl LocalServices for InVmLocalServices {
         let (spawn_command, spawn_args) = match spawn_identity.resolved() {
             None => (spawn_command, spawn_args),
             Some(identity) => {
-                let mut wrapped = crate::server::run_as_user::run_as_user_command_args(
-                    &locate_ah_binary(),
-                    identity.user(),
-                    identity.source().tag(),
-                    cwd_override.as_deref(),
-                    cwd_override.as_deref(),
-                );
+                let mut wrapped =
+                    session_spawn::run_as_user_prefix(identity, cwd_override.as_deref());
                 wrapped.push(spawn_command.clone());
                 wrapped.extend(spawn_args);
                 info!(
@@ -7661,7 +7673,8 @@ fn spawn_cmdtrace_server_with_trigger(
                     // itself (from the session's removal policy), never by a
                     // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
                     | ah_command_trace_proto::Request::ExecCheck(_)
-                    | ah_command_trace_proto::Request::ReportsEnd(_) => {
+                    | ah_command_trace_proto::Request::ReportsEnd(_)
+                    | ah_command_trace_proto::Request::ExecCheckWithEnvironment(_) => {
                         return None;
                     }
                 };

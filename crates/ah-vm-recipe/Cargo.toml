@@ -17,6 +17,9 @@ repository.workspace = true
 # runtime, capability, build, cache, or cleanup condition.
 live-docker-tests = []
 live-nix-context-tests = []
+# Rootless podman with its own storage folder; fails with "not run here"
+# where podman is missing (tests/outside_refusal_podman_live.rs).
+live-podman-tests = []
 
 [dependencies]
 ah-proc-contain = { workspace = true }
@@ -58,3 +61,11 @@ required-features = ["live-docker-tests"]
 name = "dependency_context_nix_live"
 path = "tests/dependency_context_nix_live.rs"
 required-features = ["live-nix-context-tests"]
+
+[[test]]
+name = "outside_refusal_podman_live"
+path = "tests/outside_refusal_podman_live.rs"
+required-features = ["live-podman-tests"]
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs"] }

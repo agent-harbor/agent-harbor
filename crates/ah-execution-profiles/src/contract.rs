@@ -42,6 +42,7 @@ use serde_json::Value;
 use crate::catalog::ResolvedProfile;
 use crate::merge::{Contribution, Merged, MergedField};
 use crate::normalize::{AnonymousProfile, TaskLaunchInput, launch_request};
+use crate::rules::is_one_inline_field;
 use crate::session_policy::{RepoLlmPolicyInputs, expansion_conflict, resolve_session_llm_policy};
 use crate::validate::{validate_contribution, validate_merged};
 
@@ -270,7 +271,7 @@ pub fn resolve_contract(settings: &LaunchSettings) -> ResolvedExecutionContract 
                 validate_contribution(&contribution.table, &contribution.origin);
             diagnostics.append(&mut found);
             for (path, value) in crate::rules::flatten(&table) {
-                if overridden.contains(&path) {
+                if overridden.iter().any(|set| is_one_inline_field(set, &path)) {
                     diagnostics.push(FieldDiagnostic::warning(
                         path.clone(),
                         DiagnosticCode::AmbiguousField,
@@ -279,7 +280,11 @@ pub fn resolve_contract(settings: &LaunchSettings) -> ResolvedExecutionContract 
                     ));
                     continue;
                 }
-                match merged.field(&path) {
+                let existing = merged.fields().iter().find(|(set, field)| {
+                    is_one_inline_field(set, &path)
+                        && !matches!(field.origins[..], [FieldOrigin::Inline { .. }])
+                });
+                match existing.map(|(_, field)| field) {
                     Some(existing) => {
                         let mut origins = existing.origins.clone();
                         origins.push(contribution.origin.clone());

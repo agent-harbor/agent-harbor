@@ -429,17 +429,19 @@ export function sortIssues(items: readonly WorkspaceIssue[], sort: IssueSort): W
   });
 }
 
-/** `FM-AREQ12` → `['FM', 12]`. */
+const REQ_ID_RE = /^([A-Z0-9-]+)-A?REQ(\d+)$/;
+
+/** `FM-REQ12` (or legacy `FM-AREQ12`) → `['FM', 12]`. */
 const idParts = (id: string): [string, number] => {
-  const [ns, n] = id.split('-AREQ');
-  return [ns ?? id, Number(n)];
+  const match = REQ_ID_RE.exec(id);
+  return match ? [match[1]!, Number(match[2])] : [id, Number.NaN];
 };
 
 export function sortAreqs(items: readonly WorkspaceAreq[], sort: AreqSort): WorkspaceAreq[] {
   const byId = (a: WorkspaceAreq, b: WorkspaceAreq) => {
     const [na, xa] = idParts(a.id);
     const [nb, xb] = idParts(b.id);
-    return byText(na, nb) || xa - xb;
+    return byText(na, nb) || (Number.isNaN(xa - xb) ? byText(a.id, b.id) : xa - xb);
   };
   const rank = (s: WorkspaceAreqStatus) => AREQ_STATUS_ORDER.indexOf(s);
   return [...items].sort((a, b) => {

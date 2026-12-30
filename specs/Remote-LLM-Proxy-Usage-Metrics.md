@@ -7,7 +7,7 @@
 >
 > **Status:** 🚧 Proposed. Specs only; nothing here is implemented until the operator approves this PR. The
 > requirements are `[status:proposed]`. The consumer is the infra repository's fleet observability
-> (`metacraft-pm` `infrastructure/fleet-observability.md` OBS-AREQ16 and § 4.8, landed 2026-11-21, milestone
+> (`metacraft-pm` `infrastructure/fleet-observability.md` OBS-REQ16 and § 4.8, landed 2026-11-21, milestone
 > OBS-M12), which scrapes these series and draws the dashboard; it needs no change to scraping, because the
 > fleet's probe already copies every `ah_llm_proxy_` line.
 
@@ -15,7 +15,7 @@
 
 The remote LLM proxy (`llm-api-proxy serve-remote`) carries the fleet's agents to Anthropic, OpenAI, Google
 and other providers, and sees every response. It already reads the usage object of each one for the
-cold-cache ledger ([Loss-Metrics.md](Loss-Metrics.md) LOSS-AREQ3), and it exports account health, limit
+cold-cache ledger ([Loss-Metrics.md](Loss-Metrics.md) LOSS-REQ3), and it exports account health, limit
 windows and losses. It exports **no token count and no dollar figure**, so the operator's question
 (2026-11-21: "aggregate tokens per second, reported API rate costs, etc.") cannot be answered from
 Prometheus.
@@ -64,19 +64,19 @@ separate path, see [Relation to the OpenTelemetry export](#rum-otel)).
 | ID    | Decision                                                                                                                                                                                                 |
 | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | RUM-1 | The proxy counts usage; no per-device exporter is needed for these series (operator, 2026-11-21).                                                                                                        |
-| RUM-2 | Provider terms are normalized to the token types of [RUM-AREQ1](#rum-areq1) (operator, 2026-11-21).                                                                                                      |
+| RUM-2 | Provider terms are normalized to the token types of [RUM-REQ1](#rum-req1) (operator, 2026-11-21).                                                                                                        |
 | RUM-3 | Tokens and list-price dollars are separate families; no series carries both (operator, "both, separate series").                                                                                         |
 | RUM-4 | The dollars are the API-equivalent figure of `request_cost`, never the subscription real cost (`RealCostBasis`, `plan_real_cost`).                                                                       |
 | RUM-5 | A request that cannot be priced is counted apart, never as 0.                                                                                                                                            |
 | RUM-6 | A provider cost field (`usage.cost`) is used verbatim where sent (`reported_cost_usd`); none of Anthropic, OpenAI or Gemini sends one, and whether a provider in use does is open ([RUM-Q1](#rum-open)). |
 
-<a id="rum-areqs"></a>
+<a id="rum-requirements"></a>
 
 ## Requirements
 
-<a id="rum-areq1"></a>
+<a id="rum-req1"></a>
 
-### RUM-AREQ1: Tokens are counted by type, with one meaning for every provider `[status:proposed]`
+### RUM-REQ1: Tokens are counted by type, with one meaning for every provider `[status:proposed]`
 
 - _Outcome_: For every exchange whose response carries a usage object, the proxy adds the reported token
   counts to `ah_llm_proxy_usage_tokens_total{agent,provider,account,model,type}`, a counter. `type` is one of
@@ -110,14 +110,14 @@ outside `UsageBreakdown` and outside this spec.
 
 `provider` is `anthropic`, `openai`, `gemini`, `xai` or `other`, from the upstream the exchange went to.
 
-<a id="rum-areq2"></a>
+<a id="rum-req2"></a>
 
-### RUM-AREQ2: How much of the traffic the figures cover is a series `[status:proposed]`
+### RUM-REQ2: How much of the traffic the figures cover is a series `[status:proposed]`
 
 - _Outcome_: `ah_llm_proxy_usage_exchanges_total{agent,provider,account,model,usage}` counts upstream responses
   the proxy relayed, with `usage` = `reported` (the response carried a usage object), `estimated` (a stream
   cut before its final usage event: the counts it carried are added to the token counters, but a count the
-  proxy estimated from streamed text, LRC-AREQ1, is **not**; only wire-reported numbers are counted), or
+  proxy estimated from streamed text, LRC-REQ1, is **not**; only wire-reported numbers are counted), or
   `absent` (a non-2xx answer, or a body with no usage object). A stream is cut when the provider breaks it off
   or when the agent cancels it (closes the connection, resets its HTTP/2 stream, or closes a WebSocket during a
   turn): the provider billed what it generated, so a cancelled stream is one exchange like any other, and the
@@ -125,7 +125,7 @@ outside `UsageBreakdown` and outside this spec.
   its terminal event, so a turn cancelled before it counts `absent`. One upstream response is one exchange; a request
   retried on another account is two exchanges, each under its own account, because each consumed upstream usage.
   The account is the one the attempt was sent on, even when the answer to it switched the session to another.
-  Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
+  Only inference requests are exchanges, as for the usage record (LRC-REQ1): a `count_tokens` call is none,
   replayed or not. An answer the proxy makes itself in place of an upstream fault (a switch's local answer) is
   not an upstream response and is not counted; the fault it replaced is. A Gemini answer whose last chunk has no
   candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. An answer the proxy
@@ -143,9 +143,9 @@ outside `UsageBreakdown` and outside this spec.
 - _Observation_: the ratio of `usage="reported"` to all exchanges; an alert candidate is a flat `reported` counter
   while `requests_total` rises (a provider changed its wire format).
 
-<a id="rum-areq3"></a>
+<a id="rum-req3"></a>
 
-### RUM-AREQ3: Dollars at list price are a separate counter, and the unpriced are counted apart `[status:proposed]`
+### RUM-REQ3: Dollars at list price are a separate counter, and the unpriced are counted apart `[status:proposed]`
 
 - _Outcome_: `ah_llm_proxy_usage_list_price_cost_usd_total{agent,provider,account,model,source}` counts, in USD,
   each priced exchange's API-equivalent cost, computed by the code `session_cost::request_cost` uses, so the
@@ -168,9 +168,9 @@ outside `UsageBreakdown` and outside this spec.
 - _Observation_: `increase(...[1h])` and `[1d]` by `account` and `model`; the dashboard titles the dollars
   "list-price equivalent" and shows the unpriced count beside them.
 
-<a id="rum-areq4"></a>
+<a id="rum-req4"></a>
 
-### RUM-AREQ4: Rate-limit headroom the provider reports is a gauge per account `[status:proposed]`
+### RUM-REQ4: Rate-limit headroom the provider reports is a gauge per account `[status:proposed]`
 
 - _Outcome_: For a provider that reports limits in response headers on an API-key account
   (`anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`,
@@ -188,9 +188,9 @@ outside `UsageBreakdown` and outside this spec.
   values; a subscription response sets none of them.
 - _Observation_: `remaining / limit` per account and resource.
 
-<a id="rum-areq5"></a>
+<a id="rum-req5"></a>
 
-### RUM-AREQ5: The labels are bounded `[status:proposed]`
+### RUM-REQ5: The labels are bounded `[status:proposed]`
 
 - _Outcome_: `account` is the raw account name, written with the same label value the existing
   `ah_llm_proxy_account_*` families use, so the usage series join to them on `account`. (`hash_account_names` is only
@@ -228,14 +228,45 @@ outside `UsageBreakdown` and outside this spec.
 - **RUM-INV1.** Counting never changes or delays an exchange: a failure to read a usage object counts the
   exchange `absent` and nothing else. The counters are updated after the response is relayed.
 - **RUM-INV2.** A counter never decreases except by a proxy restart. A price-table change never rewrites a counter
-  (RUM-AREQ3).
+  (RUM-REQ3).
 - **RUM-INV3.** A token counter holds only wire-reported numbers; the dollar counter holds only list-price or
   provider-reported dollars; neither is derived from the other in the proxy's output.
 - **RUM-INV4.** No credential, token, prompt text or response text reaches a label or a value.
-- **RUM-INV5.** A rate-limit reading (RUM-AREQ4) holds only until its own reset: once
+- **RUM-INV5.** A rate-limit reading (RUM-REQ4) holds only until its own reset: once
   `..._ratelimit_reset_timestamp_seconds` is in the past, the provider's window has restarted and a consumer
   treats that resource's `limit` and `remaining` as unknown, not as the current headroom, until a newer response
   sets them again.
+
+<a id="rum-unpriced-log"></a>
+
+## Design: unpriced models in the log
+
+This design serves [RUM-REQ3](#rum-req3) (an exchange that cannot be priced is counted apart) while
+keeping [RUM-REQ5](#rum-req5) (the labels stay bounded). The unpriced counter's `model` label is `other`
+for every name the table lacks, so it says that traffic is unpriced but not which model. When the table
+lacks a newly released model, a large share of the traffic can go unpriced with nothing naming the model;
+one log line per new name tells the table's maintainer which row is missing without making a label
+unbounded.
+
+The first time an exchange of a given model name is counted in `usage_unpriced_exchanges_total`, the proxy
+logs one WARN event `llm_proxy_model_unpriced` with two fields: `model`, the name the request gave, and
+`provider`, the closed `provider` label of [RUM-REQ1](#rum-req1). Later unpriced exchanges of that name log
+nothing. Because a client chooses the string, the name is bounded before it is kept or logged: every
+character outside printable ASCII becomes `?`, and only its first 128 characters are kept (a longer name ends
+in `...`); names equal after that are one name. At most 32 names are logged per process; the exchange that
+would log a 33rd logs `llm_proxy_unpriced_models_capped` (WARN, field `logged` = 32) once instead, and no
+unpriced name is logged after it until the proxy restarts. The event carries nothing else of the request: no
+account, session, device, request id, prompt or response. The `model` label stays the closed set of
+RUM-REQ5 (`other` for a name the table lacks); only the log names the model. The event is logged after the
+counters' lock is released.
+
+[RUM-T-9](#rum-tests) checks it: an exchange of a model no table has raises the unpriced counter and logs
+exactly one `llm_proxy_model_unpriced` naming it; a second exchange of the same name raises the counter again
+and logs nothing; an exchange of a priced model logs nothing; a name with control characters and thousands of
+characters is logged bounded; 40 distinct names log 32 events and one `capped` event.
+
+An alert on the unpriced share (more than 2% of a provider's exchanges with usage unpriced over an hour)
+points to the log for the name.
 
 <a id="rum-code"></a>
 
@@ -268,16 +299,17 @@ fleet's dashboard does not depend on it.
 
 Each is seen failing against a deliberate break, then passing.
 
-| ID      | Test                                                                                                                                                                                                                                                                                 |
-| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| RUM-T-1 | One recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, Responses, Gemini) gives the table's counters; `input` is equal for the same underlying request. Break: map OpenAI `input` to `prompt_tokens`.                                       |
-| RUM-T-2 | A cut stream counts `estimated` and adds no estimated output; a 429 and a body with no usage count `absent`. Break: count the estimate.                                                                                                                                              |
-| RUM-T-3 | The dollar counter equals `request_cost(...).api_equivalent` for one exchange per dialect; an unknown model raises `unpriced` and not the dollars; `usage.cost` is used verbatim with `source="provider_reported"`. Break: price with a stale table; add 0 for unpriced.             |
-| RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                |
-| RUM-T-5 | A thousand model strings add one `other` series; every `account` value equals the one the `ah_llm_proxy_account_*` series carry; no label is a session, request or device id. Break: label by the raw model string.                                                                  |
-| RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                   |
-| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families, and every family has its `# TYPE` line. Break: a family without its `# TYPE` line (promtool 3.11 accepts that, so the test checks the line itself).                                       |
-| RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment. |
+| ID      | Test                                                                                                                                                                                                                                                                                                                                                    |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| RUM-T-1 | One recorded exchange per dialect (Anthropic with cache read and both write tiers, OpenAI Chat, Responses, Gemini) gives the table's counters; `input` is equal for the same underlying request. Break: map OpenAI `input` to `prompt_tokens`.                                                                                                          |
+| RUM-T-2 | A cut stream counts `estimated` and adds no estimated output; a 429 and a body with no usage count `absent`. Break: count the estimate.                                                                                                                                                                                                                 |
+| RUM-T-3 | The dollar counter equals `request_cost(...).api_equivalent` for one exchange per dialect; an unknown model raises `unpriced` and not the dollars; `usage.cost` is used verbatim with `source="provider_reported"`. Break: price with a stale table; add 0 for unpriced.                                                                                |
+| RUM-T-4 | A response with the API-key limit headers sets the three gauges; a subscription response sets none. Break: drop the reset conversion.                                                                                                                                                                                                                   |
+| RUM-T-5 | A thousand model strings add one `other` series; every `account` value equals the one the `ah_llm_proxy_account_*` series carry; no label is a session, request or device id. Break: label by the raw model string.                                                                                                                                     |
+| RUM-T-6 | A body that fails to parse does not change the relayed response, and counts `absent` (RUM-INV1). Break: propagate the parse error.                                                                                                                                                                                                                      |
+| RUM-T-7 | A real `promtool check metrics` accepts the rendered exposition, including empty families, and every family has its `# TYPE` line. Break: a family without its `# TYPE` line (promtool 3.11 accepts that, so the test checks the line itself).                                                                                                          |
+| RUM-T-8 | Right after start, before any exchange, `usage_unpriced_exchanges_total` and the `provider_reported` dollar series exist at 0 for every known account and allow-listed model; one unpriced exchange then reads as an increase of 1. Break: create the series at the first increment.                                                                    |
+| RUM-T-9 | An unknown model raises `unpriced` and logs exactly one `llm_proxy_model_unpriced` with its name; a repeat of the name logs none; a priced model (one of the newest rows) logs none and raises the dollars; a hostile name is logged bounded; past 32 names one `capped` event and no more. Break: log every unpriced exchange; drop a new model's row. |
 
 <a id="rum-open"></a>
 
@@ -288,7 +320,7 @@ Each is seen failing against a deliberate break, then passing.
   `provider_reported` source exists only if one does.
 - **RUM-Q2.** Does any entry point other than `serve-remote` carry fleet traffic (see
   [Where it is produced](#rum-code))?
-- **RUM-Q3.** `stream_usage` merges an estimated output into the usage it returns; RUM-AREQ2 needs it to say which
+- **RUM-Q3.** `stream_usage` merges an estimated output into the usage it returns; RUM-REQ2 needs it to say which
   fields were estimated. _Answered (EWS12 S1):_ no change to `stream_usage` is needed. The counts come from
   `response_usage`, which merges only the usage pieces on the wire, and `stream_usage` is read only for its flag
   saying the stream was cut.

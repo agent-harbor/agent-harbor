@@ -46,6 +46,7 @@
           ../scripts/hooks/facet-bridge-v1.sh
           ../scripts/hooks/facet-superseded-v1.sh
           ../scripts/hooks/agent-harbor-prek-v1.sh
+          ../scripts/hooks/agent-harbor-prek-v2.sh
           ../scripts/hooks/pinned-launcher-lib.sh
           ../hook-launchers
           ../scripts/fixtures/git-hook-facets
@@ -59,7 +60,7 @@
             nativeBuildInputs = [
               pkgs.bash
               pkgs.coreutils
-              pkgs.git
+              pkgs.git-from-nixpkgs-agents
               pkgs.gnugrep
               pkgs.gnused
               pkgs.python3

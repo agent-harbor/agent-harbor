@@ -64,6 +64,33 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "A search (`specs/Inbox-Prioritization.md` § Searching the inbox): `tag:<value>`, `session:<value>` and bare terms; only the matching items, each keeping its `position` in the whole inbox",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Adds the term `tag:<tag>` to the search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "query",
+            "description": "Adds the term `session:<session>` to the search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -418,6 +445,87 @@
         }
       }
     },
+    "/api/v1/sessions/{id}/feedback/{request}/tags": {
+      "patch": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Change the tags of a feedback request a session raised\n(`specs/Agent-Feedback.md` § Tags): `clear` or `set`, then `remove`, then\n`add`, the result normalized. A change that leaves the tags as they are\nwrites nothing. On a daemon, a connected server's session has its change\nforwarded to that server.",
+        "operationId": "patch_session_feedback_tags",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "request",
+            "in": "path",
+            "description": "The feedback request's id, as the inbox item's `requestId`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackTagsChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The tags the request carries after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackTagsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a tags change, or a tag the rules refuse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A restricted Manager token (not on its allowlist)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such feedback request of that session for the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sessions/{id}/prompt": {
       "post": {
         "tags": [
@@ -565,6 +673,87 @@
           },
           "423": {
             "description": "The vault is locked, so the task's one-off provider key cannot be held for the session's recovery; the problem's `code` is `vault-locked` and nothing was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{id}/feedback/{fid}/tags": {
+      "patch": {
+        "tags": [
+          "feedback"
+        ],
+        "summary": "Change the tags of a feedback request of a task (`specs/Agent-Feedback.md`\n§ Tags), as [`patch_session_feedback_tags`] does by its session.",
+        "operationId": "patch_feedback_tags",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fid",
+            "in": "path",
+            "description": "The feedback request's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FeedbackTagsChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The tags the request carries after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackTagsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a tags change, or a tag the rules refuse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A restricted Manager token (not on its allowlist)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such feedback request of that task for the caller",
             "content": {
               "application/json": {
                 "schema": {
@@ -11143,13 +11332,20 @@
               },
               {
                 "$ref": "#/components/schemas/FeedbackReframes",
-                "description": "The waiting item a Manager's reframed question stands in for\n(`specs/Manager-Agent.md` § A sub-agent's question, FM-AREQ55). Sent by\nthe caller; the server checks only that the named inbox item is an\nitem of the caller's organization, and refuses one that is not with\n`400`. Reads carry it as stored."
+                "description": "The waiting item a Manager's reframed question stands in for\n(`specs/Manager-Agent.md` § A sub-agent's question, FM-REQ55). Sent by\nthe caller; the server checks only that the named inbox item is an\nitem of the caller's organization, and refuses one that is not with\n`400`. Reads carry it as stored."
               }
             ]
           },
           "sessionId": {
             "type": "string",
             "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Free-form tags (`specs/Agent-Feedback.md` § Tags, AFB-REQ8), as the\ncaller gives them; the server normalizes them\n([`crate::normalize_feedback_tags`]) and refuses a list the rules\nrefuse with `400`. Absent means none."
           },
           "timeout": {
             "type": [
@@ -11551,7 +11747,7 @@
               },
               {
                 "$ref": "#/components/schemas/ManagerRequest",
-                "description": "The Manager's consent for this session: which waiting items it may\nanswer and when it evaluates them. The same block as\n[`CreateTaskRequest::manager`], stored with the session and enforced\nthe same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive\nsession that carries it lets the Manager answer its questions and\npermission requests mid-session. Omitted, the Manager drafts only."
+                "description": "The Manager's consent for this session: which waiting items it may\nanswer and when it evaluates them. The same block as\n[`CreateTaskRequest::manager`], stored with the session and enforced\nthe same way (`specs/Manager-Agent.md` FM-REQ8). An interactive\nsession that carries it lets the Manager answer its questions and\npermission requests mid-session. Omitted, the Manager drafts only."
               }
             ]
           },
@@ -15795,6 +15991,13 @@
             "format": "int64",
             "description": "Number of results to skip (pagination)"
           },
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the requests matching the inbox search over their tags and their\nsession id (`specs/Inbox-Prioritization.md` § Searching the inbox)."
+          },
           "sessionId": {
             "type": [
               "string",
@@ -15808,6 +16011,13 @@
               "null"
             ],
             "description": "Filter by status"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the requests carrying this tag, compared ignoring case\n(`specs/Agent-Feedback.md` § Tags)."
           },
           "type": {
             "type": [
@@ -16170,6 +16380,13 @@
             "$ref": "#/components/schemas/FeedbackStatus",
             "description": "Current status of this feedback request"
           },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The request's tags (`specs/Agent-Feedback.md` § Tags, AFB-REQ8),\nalways serialized (`[]` when it has none); `[]` from a server that\npredates them."
+          },
           "taskId": {
             "type": "string",
             "description": "Task ID that owns this feedback request"
@@ -16209,6 +16426,70 @@
           "expired",
           "withdrawn"
         ]
+      },
+      "FeedbackTagsChange": {
+        "type": "object",
+        "description": "The body of the tags routes: what to do to a request's tags.\n\nApplied in this order: `clear` (empties the list) or `set` (replaces it),\nthen `remove`, then `add` ([`FeedbackTagsChange::apply`]).",
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tags appended in order; a duplicate (ignoring case) is dropped."
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "Remove every tag (before `remove` and `add`)."
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tags removed, each compared ignoring case."
+          },
+          "set": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The tags the request carries instead of its own (before `remove` and\n`add`). `Some(vec![])` is a replacement with nothing, as `clear` is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FeedbackTagsResponse": {
+        "type": "object",
+        "description": "The answer of the tags routes: the request and the tags it carries after\nthe change.",
+        "required": [
+          "id",
+          "taskId",
+          "tags"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "taskId": {
+            "type": "string"
+          }
+        }
       },
       "FeedbackType": {
         "type": "string",
@@ -17612,7 +17893,7 @@
               },
               {
                 "$ref": "#/components/schemas/InboxManagerDisposition",
-                "description": "What the Manager did with the item, when it acted on it (FM-AREQ55)."
+                "description": "What the Manager did with the item, when it acted on it (FM-REQ55)."
               }
             ]
           },
@@ -17716,6 +17997,13 @@
               }
             ]
           },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The tags of the feedback request behind the item\n(`specs/Agent-Feedback.md` § Tags, AFB-REQ8): on an\n[`InboxItemKind::AsyncFeedback`] item, and on a\n[`InboxItemKind::BlockedQuestion`] whose `requestId` names a feedback\nrequest. Omitted when empty. The inbox search reads them\n([`crate::InboxSearch`])."
+          },
           "taskId": {
             "type": [
               "string",
@@ -17812,7 +18100,7 @@
       },
       "InboxManagerDisposition": {
         "type": "object",
-        "description": "The Manager's disposition of an item: what it did, when, in which fork,\nwhy, and on what grounds (FM-AREQ55).",
+        "description": "The Manager's disposition of an item: what it did, when, in which fork,\nwhy, and on what grounds (FM-REQ55).",
         "required": [
           "kind",
           "at",
@@ -20013,7 +20301,7 @@
       },
       "ManagerDispositionKind": {
         "type": "string",
-        "description": "What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,\n`specs/REST-Service/API.md` § Inbox).",
+        "description": "What the Manager did with an item (`specs/Manager-Agent.md` FM-REQ55,\n`specs/REST-Service/API.md` § Inbox).",
         "enum": [
           "answered",
           "reframed",

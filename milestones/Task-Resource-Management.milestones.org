@@ -2868,7 +2868,7 @@
     - [X] Spec first: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] § What a ZFS Branch Keeps on Disk says
       what a branch pins, why the origin snapshot is neither dropped nor
       promoted away, and how the build caches stay warm and private
-      (FSS-AREQ-WARM1..3); [[file:../specs/CLI/snapshot.md][snapshot.md]] § Held space says what =list= and
+      (FSS-REQ-WARM1..3); [[file:../specs/CLI/snapshot.md][snapshot.md]] § Held space says what =list= and
       =show= report.
     - [ ] A branch clones the workspace dataset and each build-cache dataset
       recorded for the workspace, snapshotted with one command, and its view
@@ -2905,7 +2905,7 @@
       description: On a real ZFS test pool, a file is written in a branch and another is deleted from its source; ah branch list and its JSON report the clone's and the origin snapshot's sizes as zfs reports them, and both grow. Control: a branch whose dataset is gone shows its size as unknown, not zero
       status: pending
     - test_name: test_branch_of_a_workspace_dataset_keeps_a_warm_private_build_cache
-      description: In a branch of a workspace that is its own dataset, a build reuses the base's artifacts (FSS-AREQ-WARM1), and a write to the cache reaches neither the base's cache nor a sibling branch's (FSS-AREQ-WARM3)
+      description: In a branch of a workspace that is its own dataset, a build reuses the base's artifacts (FSS-REQ-WARM1), and a write to the cache reaches neither the base's cache nor a sibling branch's (FSS-REQ-WARM3)
       status: pending
     - test_name: test_a_branch_from_an_older_snapshot_rebuilds_a_source_changed_since
       description: A workspace is snapshotted, a source file is changed and built on the host, and a branch is made from the snapshot; a build in the branch gives the output of the old source. Control: the same snapshot paired with the host's current build output gives the output of the new source

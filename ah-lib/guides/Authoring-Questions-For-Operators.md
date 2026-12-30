@@ -6,22 +6,36 @@ little time as possible, and how to ask without blocking yourself. The
 definitions it relies on are in [specs/Agent-Feedback.md](../../specs/Agent-Feedback.md);
 this guide does not repeat them.
 
-The operator: *"They should aim to save time for me by assembling HTML files
+The operator: _"They should aim to save time for me by assembling HTML files
 that collect relevant information for me, so I can make decisions more
-effectively"* (2026-12-16), and *"The guide should promote saving the operator
+effectively"_ (2026-12-16), and _"The guide should promote saving the operator
 time by surfacing related relevant information and appropriate use of rich
-media when the question can benefit from this (screenshots, videos, etc)"*
+media when the question can benefit from this (screenshots, videos, etc)"_
 (2026-12-16 16:22).
 
-## 1. Ask only what the specs leave open
+## 1. Ask only what the specs and design principles leave open
 
-- Check the governing spec, the milestones file and earlier rulings first. A
-  question they settle is not a question: act on the text and cite it.
-- A driver asks its manager, not the operator. The manager answers from the
-  specs, or reframes the question as the specs' gaps before it reaches the
-  operator.
+- Check the governing spec, the product's approved `Design-Principles.md` (and
+  shared organization Design Principles, excluding any clause marked `PENDING`),
+  the milestones file, and earlier rulings first, using online state-of-the-art
+  research to inform technical trade-offs (web research informs choices within
+  requirements and approved principles and never acts as an authority of its
+  own; a search query states the generic technical question only, never the
+  workspace's code, internal names, paths, or private content). Within the
+  consent boundary—never for security or sandbox loosening, credentials
+  (minting, rotation, or provisioning), spending or billing, public
+  publication, or requirement/principle approval—a question already settled by
+  committed specs or approved Design Principles is not a question: follow the
+  governing spec or principle, cite it alongside supporting research, and keep
+  moving.
+- A driver asks its manager, not the operator. Within that same consent
+  boundary, the manager answers from committed specs or approved Design
+  Principles (informed by online state-of-the-art research), or reframes the
+  question as the remaining gap before it reaches the operator.
 - Batch: one request with every open point of the same decision, not one
-  request per point.
+  request per point. When several questions across a campaign share one
+  recurring trade-off, ask the underlying general Design Principle once rather
+  than filing separate point questions.
 
 ## 2. Save the operator's time
 
@@ -61,8 +75,9 @@ media when the question can benefit from this (screenshots, videos, etc)"*
 ## 4. Choose the lightest form that works
 
 - **A plain choice** (a prompt, a few options, yes/no, free text) needs no
-  HTML. In the tmux fleet, `fleet-ask quick --title <t> --story <situation>
-  --prompt <question> --option '<label> -- <implications>'...` renders a
+  HTML. In the tmux fleet,
+  `fleet-ask quick --title <t> --story <situation> --prompt <question> --option '<label> -- <implications>'...`
+  renders a
   portable page itself (`--confirm`, `--text`, `--multi`, `--spec <json>`).
   In an Agent Harbor session, a structured feedback type
   ([Feedback types](../../specs/Agent-Feedback.md#feedback-types)).

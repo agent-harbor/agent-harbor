@@ -18,6 +18,7 @@ pub mod agent_config_names;
 pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod auto_answer_timing;
+pub mod beneath;
 pub mod browser_profile;
 pub mod browser_stores;
 pub mod build_channel;

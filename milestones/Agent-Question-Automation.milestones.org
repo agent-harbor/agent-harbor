@@ -692,7 +692,7 @@
       question is parked under: the frame names it, =RecorderQuestionPipe::deliver_answer= drives
       an answer only while that question is parked and refuses any other with
       =question_answer_refused=, and the acknowledgement names the request
-      (=specs/Agent-Question-Automation.md= § Delivering to a held question, AQA-AREQ1). Today
+      (=specs/Agent-Question-Automation.md= § Delivering to a held question, AQA-REQ1). Today
       the frame carries only the answer bytes, and the pipe applies them to whatever question is
       parked when they arrive.
     - [X] Inject + confirm: =drive()=/=keystrokes_to_bytes()= are written into the recorder's
@@ -1061,7 +1061,7 @@
    :status: in_progress
    :depends_on: M12, M13, M14
    :END:
-   Delivers AQA-AREQ4 (specs/Agent-Question-Automation.md) and REST-Service/API.md
+   Delivers AQA-REQ4 (specs/Agent-Question-Automation.md) and REST-Service/API.md
    § "The held prompt", both approved 2026-12-06 by ZK. Where each agent stands:
    specs/Agent-Prompt-Parity.md.
 

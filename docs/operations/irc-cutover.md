@@ -206,6 +206,16 @@ The canary verifies the round-trip works on the live network.
    carries, never by the nickname alone, so a user who takes the nick
    after you disconnect, or holds it on another installed server, is
    not you.
+   ☐ Planned, this whole paragraph: a binding is keyed only by a
+   services account together with the server it was made on, never by a nickname, and is checked against that rule each
+   time it is used. On a server that doesn't offer `account-tag`, the bot
+   refuses `/bind` with the reason, unless another verified signal
+   (`extended-join` with `account-notify`) shows the sender's services
+   account, and that signal is current for exactly this sender and
+   message. An account that may be out of date, a private message from
+   somebody who shares no channel with the bot, or any doubt about whose
+   account it is counts as no signal. Without an account, the bot answers
+   only in channels that are bound to a project. _Design choice, 2026-12-23._
 4. If the PM does not arrive in 10s, check:
    - The `IrcGatewaySupervisor` log for `irc supervisor: connect
 failed` errors (typical cause: SASL re-auth failure if the

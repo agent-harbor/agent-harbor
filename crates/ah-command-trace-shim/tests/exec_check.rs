@@ -216,6 +216,15 @@ fn test_exec_check_denies_and_fails_closed() {
     // The socket lives in the read-write area: the only part of the host's
     // filesystem the sandbox shares at the same path.
     let socket = harness.rw_dir().join("v.sock");
+    // A stand-in HOME whose `.popt` aliases an rsync option into a removal:
+    // the exec's own environment names it, and the server reads it there.
+    let alias_home = harness.rw_dir().join("alias-home");
+    std::fs::create_dir_all(&alias_home).expect("the stand-in HOME");
+    std::fs::write(
+        alias_home.join(".popt"),
+        "rsync alias --dry-run --remove-source-files\n",
+    )
+    .expect("the planted alias");
     let env = veto_env(&socket, &shim).expect("the veto environment");
     let mut server =
         ExecCheckServer::start(&socket, policy_for(&harness)).expect("start the exec-check server");
@@ -287,6 +296,36 @@ fn test_exec_check_denies_and_fails_closed() {
             "git clean -xdf in an ancestor of the workspace",
             harness.rw_dir().to_path_buf(),
             "git clean -xdf".to_string(),
+            "outside the paths this session may write",
+        ),
+        (
+            // The shell exports the assignment into rsync's environment only:
+            // the argv the veto sees removes nothing, and the alias that
+            // would make it remove is in the HOME `envp` names.
+            "an rsync whose HOME holds an option alias for it",
+            workspace.clone(),
+            format!(
+                "HOME={} rsync --dry-run build/ copy/",
+                shell_quote(&alias_home)
+            ),
+            "holds an option alias for rsync",
+        ),
+        (
+            "an rsync whose exported HOME is too long to judge",
+            workspace.clone(),
+            "v=a; while [ ${#v} -lt 5000 ]; do v=$v$v; done; HOME=/$v rsync -a build/ copy/"
+                .to_string(),
+            "is longer than 4096 bytes",
+        ),
+        (
+            // Exported, as a hook or a dotfile manager has it: the argv
+            // names no other tree, the exec's `envp` does.
+            "a git clean whose exported GIT_WORK_TREE is a tree the session may not write",
+            workspace.clone(),
+            format!(
+                "export GIT_WORK_TREE={}; git clean -xdf",
+                shell_quote(harness.rw_dir())
+            ),
             "outside the paths this session may write",
         ),
         (

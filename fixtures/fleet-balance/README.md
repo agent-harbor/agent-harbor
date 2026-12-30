@@ -89,7 +89,7 @@ on the wall clock.
   comes after the operator's own remedies. While the operator is away no
   operator deficit is raised, so that scenario has no remedies.
 - **No dollar amounts.** No fixture carries a price
-  ([WUI-AREQ1](../../specs/WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+  ([WUI-AREQ1](../../specs/WebUI-PRD.md#wui-req1-no-dollar-costs-in-the-ui)).
 - **Not in the snapshot.** The tray header's numbers (active sessions, tokens
   per second, the target and the `degraded` suffix) come from the tray feed
   (`GET /api/v1/metrics/tokens`), not from here. The operator-away

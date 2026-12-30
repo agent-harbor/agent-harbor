@@ -754,6 +754,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         // The last agent session report recorded, likewise.
         let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
             None;
+        let mut snapshot_failures = ah_recorder::ipc::SnapshotFailures::default();
         let activity = hook_activity;
         forward_overload_resume_closes(&hook_feed, hook_events.as_ref(), abandoned_resumes).await;
         // LRC-AREQ2: a launch whose own arguments name the session it
@@ -924,6 +925,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns())
                             }
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::SnapshotFailed { reason, response_tx }) => {
+                        // A snapshot the session asked for was not taken: a
+                        // warning in the session's log, once per reason.
+                        let response = match snapshot_failures.warning(&reason, gate::now_ms()) {
+                            Some(event) => {
+                                let tag = ah_recorder::format::session_event_kind_tag(&event);
+                                match forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, tag).await {
+                                    Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                                    Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                }
+                            }
+                            None => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
                         };
                         let _ = response_tx.send(response);
                     }

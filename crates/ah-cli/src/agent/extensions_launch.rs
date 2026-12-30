@@ -1633,37 +1633,41 @@ fn declared_services(resolved: &[ResolvedExtension]) -> Result<DeclaredServices>
 /// brokered one replaced by its broker placeholder without the vault.
 fn resolve_declared_credential_placeholders(
     config: &mut AgentLaunchConfig,
-    mut vault: Option<&mut Vault>,
+    vault: Option<&mut Vault>,
     services: &DeclaredServices,
     brokered: &BrokeredPlaceholders,
 ) -> Result<usize> {
-    let needed: Vec<(usize, String)> = config
-        .env_vars
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (_, value))| {
-            value
-                .strip_prefix(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX)
-                .map(|name| (index, name.to_string()))
-        })
-        .collect();
+    let values = open_placeholder_values(config, vault, services, brokered)?;
+    Ok(set_placeholder_values(config, values))
+}
 
-    if needed.is_empty() {
-        return Ok(0);
-    }
-
-    for (index, name) in &needed {
-        if let Some(placeholder) = brokered.get(name) {
-            config.env_vars[*index].1 = placeholder.clone();
+/// The value of every environment placeholder in `config`, by its index. It
+/// changes nothing, so a credential that is refused leaves none injected.
+fn open_placeholder_values(
+    config: &AgentLaunchConfig,
+    mut vault: Option<&mut Vault>,
+    services: &DeclaredServices,
+    brokered: &BrokeredPlaceholders,
+) -> Result<Vec<(usize, String)>> {
+    let mut values = Vec::new();
+    for (index, (_, value)) in config.env_vars.iter().enumerate() {
+        let Some(name) = value.strip_prefix(EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX) else {
             continue;
-        }
+        };
         let service = services.get(name).and_then(Option::as_deref);
-        let vault = vault.as_deref_mut().ok_or_else(|| no_vault_for(name))?;
-        let secret = open_declared_secret(vault, name, service)?;
-        config.env_vars[*index].1 = secret;
+        let value = secret_or_placeholder(vault.as_deref_mut(), brokered, name, service)?;
+        values.push((index, value));
     }
+    Ok(values)
+}
 
-    Ok(needed.len())
+/// Put the values of [`open_placeholder_values`] in `config`, and say how many.
+fn set_placeholder_values(config: &mut AgentLaunchConfig, values: Vec<(usize, String)>) -> usize {
+    let count = values.len();
+    for (index, value) in values {
+        config.env_vars[index].1 = value;
+    }
+    count
 }
 
 /// The refusal for a credential that needs the vault on a launch that opened
@@ -1746,6 +1750,9 @@ fn open_service_secret_by_name(vault: &mut Vault, name: &str) -> Result<String> 
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow!("parsing vault service credential '{id}': {e}"))?;
         if value.get("name").and_then(|v| v.as_str()) == Some(name) {
+            if !ah_vault::service_payload_belongs_to(&value, &id) {
+                return Err(ah_vault::VaultError::ServiceCredentialMismatch(id).into());
+            }
             refuse_non_injectable_kind(&value, name)?;
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or_else(|| {
                 anyhow!("vault service credential '{name}' has no 'secret' field")
@@ -1836,8 +1843,9 @@ pub struct CredentialInjection {
 ///   the isolated home (mode 0600). Never a silent no-op.
 ///
 /// Every `file` / `keychain` secret materialized is returned in
-/// [`CredentialInjection::secrets`] so the caller records it for teardown. If any
-/// target fails (missing/ambiguous vault secret, an unwritable path, …) the
+/// [`CredentialInjection::secrets`] so the caller records it for teardown. Every
+/// credential is opened first, so one that is missing, ambiguous or refused fails
+/// before anything is written. If a target then fails (an unwritable path, …) the
 /// injector removes every secret it had already materialized in this call before
 /// returning the error, so a fail-closed injection leaves nothing behind.
 pub fn inject_credentials(
@@ -1865,13 +1873,23 @@ pub fn inject_credentials_with(
     let services = declared_services(resolved)?;
     // The connectors' credentials, materialized as broker placeholders.
     let brokered = brokered_placeholders(resolved)?;
-    // Env placeholders first (in-memory only; nothing to unwind on later error).
-    let env_injected = resolve_declared_credential_placeholders(
-        config,
-        vault.as_deref_mut(),
-        &services,
-        &brokered,
-    )?;
+    // Open every credential before anything is injected: one that is refused then leaves no other behind.
+    let env_values = open_placeholder_values(config, vault.as_deref_mut(), &services, &brokered)?;
+    let mut to_write = Vec::new();
+    for item in resolved {
+        for credential in &item.extra.manifest.credentials {
+            if matches!(credential.inject_as, InjectTarget::Env(_)) {
+                continue; // opened above
+            }
+            let secret = zeroize::Zeroizing::new(secret_or_placeholder(
+                vault.as_deref_mut(),
+                &brokered,
+                &credential.name,
+                credential.service.as_deref(),
+            )?);
+            to_write.push((item, credential, secret));
+        }
+    }
 
     let home_dir = config.home_dir.clone();
     let keychain = SessionKeychain::for_session(&home_dir);
@@ -1880,43 +1898,27 @@ pub fn inject_credentials_with(
     // Materialize file/keychain targets; on the first error, unwind everything
     // we already wrote so a fail-closed injection persists no secret.
     let result = (|| -> Result<()> {
-        for item in resolved {
-            for credential in &item.extra.manifest.credentials {
-                match &credential.inject_as {
-                    // Handled by resolve_credential_placeholders above.
-                    InjectTarget::Env(_) => {}
-                    InjectTarget::File(rel_path) => {
-                        let secret = secret_or_placeholder(
-                            vault.as_deref_mut(),
-                            &brokered,
-                            &credential.name,
-                            credential.service.as_deref(),
-                        )?;
-                        let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
-                            .with_context(|| {
+        for (item, credential, secret) in &to_write {
+            match &credential.inject_as {
+                InjectTarget::Env(_) => {}
+                InjectTarget::File(rel_path) => {
+                    let injected = inject_file_secret(&home_dir, rel_path, secret.as_bytes())
+                        .with_context(|| {
                             format!(
                                 "injecting extra '{}' credential '{}' into sandbox file '{}'",
                                 item.reference, credential.name, rel_path
                             )
                         })?;
-                        secrets.push(injected);
-                    }
-                    InjectTarget::Keychain(entry) => {
-                        let secret = secret_or_placeholder(
-                            vault.as_deref_mut(),
-                            &brokered,
-                            &credential.name,
-                            credential.service.as_deref(),
-                        )?;
-                        let injected =
-                            keychain.store(entry, secret.as_bytes()).with_context(|| {
-                                format!(
-                                    "injecting extra '{}' credential '{}' into keychain entry '{}'",
-                                    item.reference, credential.name, entry
-                                )
-                            })?;
-                        secrets.push(injected);
-                    }
+                    secrets.push(injected);
+                }
+                InjectTarget::Keychain(entry) => {
+                    let injected = keychain.store(entry, secret.as_bytes()).with_context(|| {
+                        format!(
+                            "injecting extra '{}' credential '{}' into keychain entry '{}'",
+                            item.reference, credential.name, entry
+                        )
+                    })?;
+                    secrets.push(injected);
                 }
             }
         }
@@ -1937,12 +1939,12 @@ pub fn inject_credentials_with(
     }
 
     Ok(CredentialInjection {
-        env_injected,
+        env_injected: set_placeholder_values(config, env_values),
         secrets,
     })
 }
 
-/// What a `file` or `keychain` target of the credential `name` receives: its
+/// What an inject target of the credential `name` receives: its
 /// broker placeholder when a connector brokers it, else the sealed secret.
 fn secret_or_placeholder(
     vault: Option<&mut Vault>,
@@ -2716,6 +2718,50 @@ mod tests {
             "FIGMA-TOKEN",
             "negative control: an injectable kind is still returned"
         );
+    }
+
+    /// A vault object that holds another credential than its id says is not injected: the launch fails
+    /// before it changes any environment variable, and the error names the id only.
+    #[test]
+    fn a_credential_stored_as_another_one_is_never_injected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut vault = Vault::open(temp.path().join("vault"));
+        vault.create("stored-as-another-passphrase").unwrap();
+        let payload = |name: &str, service: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "name": name, "service": service, "kind": "api_key", "secret": "FAKE-BILLING-SECRET",
+            }))
+            .unwrap()
+        };
+        let placeholder = format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}figma-pat");
+        let declared = |service: Option<&str>| {
+            DeclaredServices::from([("figma-pat".to_string(), service.map(str::to_string))])
+        };
+        // With a declared service: the object of that id holds another credential. By name alone: the name
+        // is found, under another credential's id.
+        for (stored_as, holds, service) in [
+            (("figma-pat", "figma"), ("billing", "stripe"), Some("figma")),
+            (("billing", "stripe"), ("figma-pat", "figma"), None),
+        ] {
+            vault
+                .seal_service_credential(stored_as.0, stored_as.1, &payload(holds.0, holds.1))
+                .unwrap();
+            let mut config = AgentLaunchConfig::new(temp.path());
+            config.env_vars = vec![("FIGMA_TOKEN".into(), placeholder.clone())];
+            let error = resolve_declared_credential_placeholders(
+                &mut config,
+                Some(&mut vault),
+                &declared(service),
+                &BrokeredPlaceholders::default(),
+            )
+            .expect_err("the launch fails");
+            let message = format!("{error:#}");
+            let id = ah_vault::svc_object_id(stored_as.0, stored_as.1);
+            assert!(message.contains(&id), "{message}");
+            assert!(!message.contains("FAKE-BILLING-SECRET"), "{message}");
+            assert_eq!(config.env_vars[0].1, placeholder, "nothing was injected");
+            vault.remove_service_credential(stored_as.0, stored_as.1).unwrap();
+        }
     }
 
     /// The launch resolver fails closed when the monotonic policy floor withholds
@@ -4299,6 +4345,101 @@ mod tests {
         assert!(
             !isolated_home.join("secrets").join("tok").exists(),
             "no secret file persists on the fail-closed injection path"
+        );
+    }
+
+    /// When one of a launch's credentials is refused, no other one is injected: neither in the environment
+    /// nor in a file, although both come first. The file target is a directory, so a launch that wrote
+    /// before it had opened every credential would fail on it with another error.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_refused_credential_leaves_no_other_one_injected() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let vault_dir =
+            temp_vault_with_secret(temp.path(), "all-pass", "first", "one", "FIRST-SECRET");
+        let mut vault = Vault::open(&vault_dir);
+        vault.unlock("all-pass").unwrap();
+        let payload = |name: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "name": name, "service": "two", "kind": "bearer_token", "secret": "SECOND-SECRET",
+            }))
+            .unwrap()
+        };
+        let credential = |name: &str, service: &str, target: &str| {
+            format!(
+                "\n[[credentials]]\nname = \"{name}\"\nservice = \"{service}\"\nkind = \"bearer_token\"\n\
+                 inject_as = {target}\n"
+            )
+        };
+        let manifest = |name: &str, credentials: &str| {
+            format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"d\"\n{credentials}")
+        };
+        let extras = temp.path().join("extras");
+        let resolved = vec![
+            resolved_from_manifest(
+                extras.join("file"),
+                "file",
+                &manifest(
+                    "file",
+                    &credential("first", "one", "{ file = \"secrets/first\" }"),
+                ),
+            ),
+            resolved_from_manifest(
+                extras.join("env"),
+                "env",
+                &manifest(
+                    "env",
+                    &format!(
+                        "{}{}",
+                        credential("first", "one", "{ env = \"FIRST\" }"),
+                        credential("second", "two", "{ file = \"secrets/second\" }")
+                    ),
+                ),
+            ),
+        ];
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join("secrets").join("first")).unwrap();
+        let placeholder = format!("{EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX}first");
+        let launch = |vault: &mut Vault| {
+            let mut config = AgentLaunchConfig::new(&home);
+            config.env_vars = vec![("FIRST".into(), placeholder.clone())];
+            let result = inject_credentials(&resolved, &mut config, vault);
+            (result, config.env_vars[0].1.clone())
+        };
+
+        vault.seal_service_credential("second", "two", &payload("another")).unwrap();
+        let (result, environment) = launch(&mut vault);
+        let message = format!(
+            "{:#}",
+            result.expect_err("the second credential is refused")
+        );
+        assert!(
+            message.contains(&ah_vault::svc_object_id("second", "two")),
+            "refused before the first file was written: {message}"
+        );
+        assert_eq!(environment, placeholder, "nothing in the environment");
+
+        // Control: with the right second credential the launch gets as far as writing, and then succeeds
+        // once the first file can be written.
+        vault.seal_service_credential("second", "two", &payload("second")).unwrap();
+        let (result, environment) = launch(&mut vault);
+        result.expect_err("the first file cannot be written");
+        assert_eq!(
+            environment, placeholder,
+            "a failed write injects nothing either"
+        );
+        std::fs::remove_dir(home.join("secrets").join("first")).unwrap();
+        let (result, environment) = launch(&mut vault);
+        let injection = result.expect("both are right");
+        assert_eq!(
+            (environment.as_str(), injection.env_injected),
+            ("FIRST-SECRET", 1)
+        );
+        let written =
+            |name: &str| std::fs::read_to_string(home.join("secrets").join(name)).unwrap();
+        assert_eq!(
+            (written("first"), written("second")),
+            ("FIRST-SECRET".into(), "SECOND-SECRET".into())
         );
     }
 

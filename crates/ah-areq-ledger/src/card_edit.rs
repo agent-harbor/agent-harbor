@@ -123,7 +123,9 @@ fn card_span(lines: &[&str], id: &str) -> Option<(usize, usize)> {
         let token = line
             .strip_prefix("### ")
             .and_then(|rest| rest.split(|c: char| c == ':' || c.is_whitespace()).next());
-        if token == Some(id) {
+        if token == Some(id)
+            || (split_areq_id(id).is_some() && token.and_then(split_areq_id) == split_areq_id(id))
+        {
             start = Some(i);
         }
     }
@@ -437,5 +439,43 @@ mod tests {
         let out = retag_card(spec, "A-AREQ1", &CardStatus::Withdrawn).unwrap();
         assert!(out.starts_with("```text\n### A-AREQ1: in a fence\n```"));
         assert!(out.contains("### A-AREQ1: real [status:withdrawn]\n"));
+    }
+
+    #[test]
+    fn cross_form_card_edits_match_namespace_and_number_without_collision() {
+        // SPEC defines `### A-AREQ1:` and `### B-AREQ1:`; addressing by `A-REQ1` finds `A-AREQ1`
+        // and rewrites its heading to `### A-REQ1:` without touching `### B-AREQ1:`.
+        let out = reword_card(
+            SPEC,
+            "A-REQ1",
+            Some("cross-form title"),
+            Some("Cross-form body."),
+        )
+        .unwrap();
+        assert!(
+            out.contains("### A-REQ1: cross-form title [status:proposed]"),
+            "{out}"
+        );
+        assert!(!out.contains("### A-AREQ1:"), "{out}");
+        assert!(out.contains("Cross-form body."), "{out}");
+        assert!(out.contains("### B-AREQ1:"), "sibling card untouched");
+
+        // Addressing a `### P-REQ7:` card by legacy `P-AREQ7` also matches.
+        let req_spec = "### P-REQ7: seven [status:proposed]\n\nSeven.\n";
+        let tagged = retag_card(req_spec, "P-AREQ7", &CardStatus::Withdrawn).unwrap();
+        assert!(
+            tagged.contains("### P-REQ7: seven [status:withdrawn]"),
+            "{tagged}"
+        );
+
+        // Negative controls: different number or different namespace must not match.
+        assert_eq!(
+            retag_card(SPEC, "A-REQ99", &CardStatus::Rejected),
+            Err(EditError::NoCard("A-REQ99".into()))
+        );
+        assert_eq!(
+            retag_card(SPEC, "Z-REQ1", &CardStatus::Rejected),
+            Err(EditError::NoCard("Z-REQ1".into()))
+        );
     }
 }

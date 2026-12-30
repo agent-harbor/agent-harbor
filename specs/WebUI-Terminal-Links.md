@@ -1,7 +1,7 @@
 # WebUI Terminal Links: Session Ids, Session Names, File Paths and URLs
 
 > **Status:** Operator decisions of 2026-11-05 (request R24) and 2026-11-06
-> (request R32, session handles: TLINK-AREQ9), relayed by the
+> (request R32, session handles: TLINK-REQ9), relayed by the
 > `agent-upgrades` manager. The request is quoted verbatim under
 > [Source](#source); the requirements below were drafted from it by the
 > implementing agent and carry `[status:proposed]` until a human confirms
@@ -11,8 +11,8 @@
 > "Smart links".
 > Related: [Clickable-Identifiers.md](Clickable-Identifiers.md) (the file-open
 > target and the executor source map),
-> [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-AREQ1 warm
-> items, TDP-AREQ14 client-side route change),
+> [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) (TDP-REQ1 warm
+> items, TDP-REQ14 client-side route change),
 > [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes).
 
 The task details page shows a session's native TUI in an xterm.js terminal.
@@ -43,7 +43,7 @@ The links are an **overlay**: an xterm.js link provider
 ([Clickable-Identifiers.md](Clickable-Identifiers.md)) on the terminal's buffer, and
 nothing is ever written into the byte stream. The browser contains no recognition:
 which tokens are identifiers, and what each names, is decided once by the stage's
-registry for every surface (CLK-AREQ2, CLK-AREQ5, CLK-AREQ9). The provider places
+registry for every surface (CLK-REQ2, CLK-REQ5, CLK-REQ9). The provider places
 each span on the viewer's own grid, which may wrap lines differently from the
 recorder's, and handles hover, click and the keyboard link list. This spec says which
 tokens the terminal links and what a click, a hover and a key do.
@@ -56,14 +56,14 @@ tokens the terminal links and what a click, a hover and a key do.
 | Keyboard link list                             | `webui/app/src/components/task-details/TerminalLinksMenu.tsx` |
 | Wiring (sidebar, navigation)                   | `webui/app/src/pages/task-details/task-details-page-vm.ts`    |
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `TLINK`. They apply to the terminal panel of the task details page
 in the browser and in Electron, which loads the same WebUI.
 
-### TLINK-AREQ1: The recognized tokens `[status:proposed]`
+### TLINK-REQ1: The recognized tokens `[status:proposed]`
 
-The terminal links the tokens of every kind of CLK-AREQ2. The forms of the session, file and URL
+The terminal links the tokens of every kind of CLK-REQ2. The forms of the session, file and URL
 kinds are:
 
 - **Session ids**: a canonical UUID (`8-4-4-4-12` hex, any case), optionally
@@ -77,12 +77,12 @@ kinds are:
   itself, `@<label>` (how managers address a session) and
   `<host>:<label>` (`workspace.host`, e.g.
   `nixos-ci-bare-003:webui-term@agent-upgrades`). A session the hub reports a handle for, held or superseded, is spelled with
-  the handle instead (TLINK-AREQ9). A held handle's name is a session name
+  the handle instead (TLINK-REQ9). A held handle's name is a session name
   too, written short as `@<name>` or, when it holds `@`, bare
   (`hub-launch@agent-upgrades`), as
-  [Session-Handles.md SH-AREQ7](Session-Handles.md#sh-areq7-a-handle-is-accepted-wherever-a-session-id-is-statusproposed)
+  [Session-Handles.md SH-REQ7](Session-Handles.md#sh-req7-a-handle-is-accepted-wherever-a-session-id-is-statusproposed)
   resolves a short handle.
-- **Session handles** (TLINK-AREQ9): `<host>:<name>`, the tmux
+- **Session handles** (TLINK-REQ9): `<host>:<name>`, the tmux
   `host:window` slug (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`,
   `nixos-ci-bare-003:hub-launch`).
 - **File paths**: absolute (`/…`), home-relative (`~/…`), relative with a
@@ -114,7 +114,7 @@ paths", "session names" — plus the `path:line[:col]` and URL forms the
 manager's brief adds. _Observed by:_ the registry's kind tests on Claude Code,
 Codex and `ah` output fixtures (`tlink_areq1_*`).
 
-### TLINK-AREQ2: A token links only when it resolves `[status:proposed]`
+### TLINK-REQ2: A token links only when it resolves `[status:proposed]`
 
 Recognition proposes; resolution decides. A token is shown as a link only
 after it resolved, and the resolution is what the click acts on:
@@ -150,7 +150,7 @@ after it resolved, and the resolution is what the click acts on:
 - **URLs** link when they parse with an `http:` or `https:` scheme.
 
 A mark never covers text it was not resolved for: when a row is redrawn with other text, the stage
-retracts its spans (CLK-AREQ6). Short ids and names are matched against the registry as sessions
+retracts its spans (CLK-REQ6). Short ids and names are matched against the registry as sessions
 start, end and are renamed.
 
 _Why:_ the brief: "no false positives on arbitrary words: a name links only
@@ -158,7 +158,7 @@ when the hub knows it". A path that looks right but names nothing in the
 workspace would open an error in the sidebar. _Observed by:_ the registry's resolver
 tests and the near-miss tests (`tlink_areq2_*`).
 
-### TLINK-AREQ3: What a click does `[status:proposed]`
+### TLINK-REQ3: What a click does `[status:proposed]`
 
 - **A file** opens in the task details files sidebar through the page's
   existing opener (`createFileLinkOpener`): a file the session modified opens
@@ -170,12 +170,12 @@ tests and the near-miss tests (`tlink_areq2_*`).
   choosing one opens it, Escape dismisses it. When the files sidebar is
   hidden (the Terminal view hides it to make room for the grid), opening a
   file shows it, which resizes the terminal and hides none of it
-  (TDP-AREQ10).
+  (TDP-REQ10).
 - **A session** switches the page to that session: a client-side route
-  change to `/tasks/<id>` (TDP-AREQ14), never a document load. Hovering a
+  change to `/tasks/<id>` (TDP-REQ14), never a document load. Hovering a
   session link warms that session through the page's warm-item cache
-  (TDP-AREQ1), so that when the cache holds it the switch is the visibility
-  swap TDP-AREQ1 describes. Until TDP-AREQ1 lands the hover warms nothing and
+  (TDP-REQ1), so that when the cache holds it the switch is the visibility
+  swap TDP-REQ1 describes. Until TDP-REQ1 lands the hover warms nothing and
   the switch is the client-side route change alone.
 - **A URL** opens in a new tab, with `noopener` and `noreferrer`.
 
@@ -184,7 +184,7 @@ switch to other sessions." The brief adds "instantly, using the preloading
 design" and "URLs open in a new tab". _Observed by:_ the Playwright test
 (`tlink_areq3_*`) and the panel unit tests.
 
-### TLINK-AREQ4: Hovering shows what a link does `[status:proposed]`
+### TLINK-REQ4: Hovering shows what a link does `[status:proposed]`
 
 A resolved link is underlined and shows a pointer cursor while hovered, and a
 small tooltip over the terminal, which never takes the pointer so the click
@@ -196,7 +196,7 @@ is not a link changes nothing on hover.
 _Why:_ a link that does not say what it will do is a surprise, above all one
 that leaves the page. _Observed by:_ panel unit test (`tlink_areq4_*`).
 
-### TLINK-AREQ5: Every link is reachable from the keyboard `[status:proposed]`
+### TLINK-REQ5: Every link is reachable from the keyboard `[status:proposed]`
 
 **Ctrl+Shift+L** while the terminal has focus, and a **Links…** control
 reached with Tab (shown only while it has focus, so it never covers the
@@ -210,19 +210,19 @@ _Why:_ the brief asks for keyboard access; a link only the mouse can follow
 excludes keyboard users, and an agent that turned mouse reporting on takes
 mouse clicks for itself. _Observed by:_ component test (`tlink_areq5_*`).
 
-### TLINK-AREQ6: Read-only viewers follow links too `[status:proposed]`
+### TLINK-REQ6: Read-only viewers follow links too `[status:proposed]`
 
 Links work the same in a read-write terminal, a read-only one (an observer, a
 viewer without `executor.attach_terminal`, "Watch only") and an ended
 session's recording. Following a link never sends input to the session,
 with one exception the panel does not control: while the agent has turned
 mouse reporting on, xterm.js also reports the click to the agent. The link
-list (TLINK-AREQ5) follows links with no click at all.
+list (TLINK-REQ5) follows links with no click at all.
 
 _Why:_ following a link reads the page; it does not drive the agent. _Observed
 by:_ panel unit test with a read-only terminal (`tlink_areq6_*`).
 
-### TLINK-AREQ7: Wrapped lines, wide characters and the alternate screen `[status:proposed]`
+### TLINK-REQ7: Wrapped lines, wide characters and the alternate screen `[status:proposed]`
 
 - A token the terminal wrapped onto the next row is one link whose range
   spans both rows, whichever row the pointer is on.
@@ -237,7 +237,7 @@ _Why:_ agents print long paths that wrap at the grid width, and full-screen
 agents draw on the alternate screen. _Observed by:_ the logical-line unit
 tests and the wrapped path in the Playwright test (`tlink_areq7_*`).
 
-### TLINK-AREQ8: The byte stream is not rewritten `[status:proposed]`
+### TLINK-REQ8: The byte stream is not rewritten `[status:proposed]`
 
 The bytes written to xterm.js are exactly the bytes the session produced.
 Links exist only in the link provider; no escape sequence (OSC 8 or other)
@@ -248,31 +248,31 @@ drew (WebUI-PRD.md, "Terminal bridge decisions") would otherwise no longer
 hold, and the FM4 `anchor_byte` mapping depends on the byte count. _Observed
 by:_ panel unit test comparing written and received bytes (`tlink_areq8_*`).
 
-### TLINK-AREQ9: A session handle switches to its session `[status:proposed]`
+### TLINK-REQ9: A session handle switches to its session `[status:proposed]`
 
 _Operator request R32, 2026-11-06._ A session's **handle** is `<host>:<name>`:
 the host it runs on and the tmux window name it was launched as, with any
 `@manager`. This is the `host:window` slug agents quote
 (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`).
 [Session-Handles.md](Session-Handles.md) owns the handle: every session gets
-one (SH-AREQ1, SH-AREQ3), the hub reports it as
-`handle: { scope, qualifier, name, display }` (SH-AREQ6), and the terminal
+one (SH-REQ1, SH-REQ3), the hub reports it as
+`handle: { scope, qualifier, name, display }` (SH-REQ6), and the terminal
 compares its `display`, `<qualifier>:<name>`, which for the `host` scope
 of a home fleet is the host and the window name. A session written before
 handles existed, or stored where handles are not kept yet, has none. A handle
-marked `superseded` moved to another session (SH-AREQ5) and is not this
+marked `superseded` moved to another session (SH-REQ5) and is not this
 session's handle.
-[WebUI-PRD.md WSID-AREQ1](WebUI-PRD.md#wsid-areq1-a-session-shows-its-hostname-handle-the-one-agents-quote-statusproposed)
+[WebUI-PRD.md WSID-REQ1](WebUI-PRD.md#wsid-req1-a-session-shows-its-hostname-handle-the-one-agents-quote-statusproposed)
 says where the WebUI shows it. This requirement says what the terminal does
 with one.
 
 - **Shape.** A handle token is a host, then `:`, then a name:
   - **Host:** 1–253 letters, digits, `-`, `_` and `.`, starting with a
     letter or digit and not ending in `.`.
-  - **Name:** a name as Session-Handles.md SH-AREQ2 writes it: lowercase
+  - **Name:** a name as Session-Handles.md SH-REQ2 writes it: lowercase
     letters, digits, `.`, `_` and `-`, starting with a letter or digit, with
     at most one inner `@`. A child session's name adds `.<suffix>` to its
-    parent's (SH-AREQ1), so the token allows 128 characters where SH-AREQ2
+    parent's (SH-REQ1), so the token allows 128 characters where SH-REQ2
     allows 64. A child whose suffix has an uppercase letter, or whose name is
     longer, is not recognized. A trailing `.` or `@` is sentence punctuation, not part of the
     name. Text with an uppercase name or a second `@` cannot be a handle and
@@ -290,9 +290,9 @@ with one.
   knows it. The host is compared case-insensitively and the name exactly:
   1. A session that holds the token as its `handle` (not superseded) links.
   2. A session that never had a `handle` links when its `<workspace.host>:<description>` is the
-     token (the TLINK-AREQ1 name spelling).
+     token (the TLINK-REQ1 name spelling).
   3. A handle no live session holds resolves to the session that held it last, flagged
-     `superseded` (SH-AREQ7), and links to it. More than one live session answering to the token
+     `superseded` (SH-REQ7), and links to it. More than one live session answering to the token
      (`ambiguous_session_reference`) makes it not a link. The source re-checks a handle it
      answered, because tmux window names are reused and after a relaunch the handle may name
      another session.
@@ -311,7 +311,7 @@ with one.
   start with it does not link: on the handle's host the same window name may be another session,
   and on a host the source does not know the text names a session the broker does not know.
 
-- **Action.** As for any session link (TLINK-AREQ3): a client-side route
+- **Action.** As for any session link (TLINK-REQ3): a client-side route
   change to the session's page.
 
 _Observed by:_ the `tlink_areq9_*` tests: kind tests on real fleet output that quotes handles,

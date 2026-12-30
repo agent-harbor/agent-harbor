@@ -248,6 +248,11 @@ struct MonitoredProcess {
     /// progress signal.
     output_counter: Arc<AtomicU64>,
 
+    /// Set while the command's output is unknown
+    /// ([`AntiHaltingMonitor::set_output_unknown`]), shared read-only with
+    /// the diagnostic engine like [`Self::output_counter`].
+    output_unknown: Arc<AtomicBool>,
+
     /// The last [`OUTPUT_TAIL_BYTES`] of output, for the evidence bundle.
     output_tail: VecDeque<u8>,
 
@@ -281,6 +286,7 @@ impl MonitoredProcess {
             output_truncated: false,
             output_bytes: 0,
             output_counter: Arc::new(AtomicU64::new(0)),
+            output_unknown: Arc::new(AtomicBool::new(false)),
             output_tail: VecDeque::with_capacity(OUTPUT_TAIL_BYTES),
             diagnosis: None,
             taken_over: false,
@@ -581,6 +587,57 @@ impl AntiHaltingMonitor {
         };
         process.taken_over = true;
         true
+    }
+
+    /// Record whether the monitored command's output is **unknown**: a
+    /// process of its tree stopped reporting while it goes on (the
+    /// command-trace `ReportsEnd`), so the output it prints is not counted.
+    ///
+    /// The owner of the command's reports decides when the state begins and
+    /// ends (`ah_agents`' `LiveCommands`). While it holds, the output signal
+    /// leaves the progress score of every diagnosis of the command, a running
+    /// one included, instead of reading as none, and the output seen before
+    /// corroborates no prompt (`specs/Agent-Anti-Halting.md`, "Output
+    /// unknown"). When it ends, the output kept from before is dropped: it
+    /// is no longer the last thing the command printed, so it can neither
+    /// corroborate a prompt nor stand as the bundle's output sample. Call it
+    /// before recording the output that ended the state, which is then the
+    /// first of the known output. Nothing is concluded or extended because
+    /// of the change itself.
+    ///
+    /// Returns whether a command was being monitored to record it against.
+    pub fn set_output_unknown(&mut self, unknown: bool) -> bool {
+        let Some(process) = self.active_process.as_mut() else {
+            return false;
+        };
+        let was_unknown = process.output_unknown.swap(unknown, Ordering::Relaxed);
+        if was_unknown && !unknown {
+            process.output_tail.clear();
+        }
+        true
+    }
+
+    /// How many times the monitored command's deadline was extended because
+    /// it was progressing, or `None` while no command is monitored.
+    #[must_use]
+    pub fn extension_count(&self) -> Option<u32> {
+        self.active_process.as_ref().map(|process| process.extension_count)
+    }
+
+    /// The last output of the monitored command kept for its evidence
+    /// bundle, or `None` while none is kept or no command is monitored.
+    #[must_use]
+    pub fn recent_output(&self) -> Option<String> {
+        self.active_process.as_ref().and_then(MonitoredProcess::recent_output)
+    }
+
+    /// Whether the monitored command's output is unknown
+    /// ([`Self::set_output_unknown`]).
+    #[must_use]
+    pub fn output_unknown(&self) -> bool {
+        self.active_process
+            .as_ref()
+            .is_some_and(|process| process.output_unknown.load(Ordering::Relaxed))
     }
 
     /// Starts monitoring a command execution.
@@ -947,6 +1004,7 @@ impl AntiHaltingMonitor {
             .with_command(process.command.clone())
             .with_running_for(process.elapsed())
             .with_output_bytes(Arc::clone(&process.output_counter))
+            .with_output_unknown(Arc::clone(&process.output_unknown))
             .with_progress_aware(progress_aware);
         match process.recent_output() {
             Some(output) => request.with_recent_output(output),
@@ -1946,6 +2004,12 @@ fn degraded_bundle(process: &MonitoredProcess, why: &str, error: &DiagError) -> 
     if let Some(output) = process.recent_output() {
         bundle = bundle.with_output(OutputSample::from_output(&output, 10, 20));
     }
+    if process.output_unknown.load(Ordering::Relaxed) {
+        bundle = bundle.with_degradation(
+            "output unknown: a process of the command's tree stopped reporting while it goes on; \
+             the output sample may not be the last thing the command printed",
+        );
+    }
     bundle
 }
 
@@ -2066,6 +2130,30 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap_or(Some(AgentFeedback::stuck_process("err"))).is_none());
+    }
+
+    /// The output seen before the output became unknown is dropped when it
+    /// is known again: it would otherwise read as the last thing printed and
+    /// corroborate a prompt. Output after that is kept, and saying "known"
+    /// while it is known drops nothing.
+    #[test]
+    fn output_from_before_the_unknown_state_is_dropped_when_it_ends() {
+        let tail = AntiHaltingMonitor::recent_output;
+        let mut monitor = AntiHaltingMonitor::with_defaults();
+        monitor.start_command(12345, "sshd").ok();
+        monitor.process_output(b"Password: ").ok();
+        assert!(monitor.set_output_unknown(false));
+        assert_eq!(tail(&monitor).as_deref(), Some("Password: "));
+        monitor.set_output_unknown(true);
+        assert_eq!(
+            tail(&monitor).as_deref(),
+            Some("Password: "),
+            "kept while unknown, for the bundle, which says it may not be the last"
+        );
+        monitor.set_output_unknown(false);
+        assert_eq!(tail(&monitor), None);
+        monitor.process_output(b"done\n").ok();
+        assert_eq!(tail(&monitor).as_deref(), Some("done\n"));
     }
 
     #[test]

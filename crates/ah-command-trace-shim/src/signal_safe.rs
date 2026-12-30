@@ -317,6 +317,10 @@ pub(crate) enum FrameWriteError {
     /// Part of the frame went out: the stream's framing is broken and the
     /// connection must not carry another frame.
     Torn,
+    /// Nothing was written, because the recorder took nothing for the time
+    /// given. The connection must not carry another
+    /// frame either: each would wait as long again.
+    Stalled,
 }
 
 /// System calls issued as traps, which no interposer can reach (macOS).
@@ -350,6 +354,8 @@ mod trap {
     /// *mach_absolute_time)`: the kernel fills `tp` itself
     /// (`bsd/kern/kern_time.c`).
     pub(super) const SYS_GETTIMEOFDAY: usize = 116;
+    /// `poll(struct pollfd *fds, u_int nfds, int timeout)`.
+    pub(super) const SYS_POLL: usize = 230;
     /// `fstat64(int fd, user_addr_t ub)`: a `struct stat` with 64-bit inode
     /// numbers, the layout `libc::stat` has on this platform.
     pub(super) const SYS_FSTAT64: usize = 339;
@@ -539,31 +545,123 @@ impl Drop for ErrnoGuard {
     }
 }
 
-/// Write one whole `CommandEnd` frame to `fd`, retrying on `EINTR` and short
-/// writes. Async-signal-safe, and leaves `errno` as it found it: a signal
-/// handler's caller may be about to read it.
-pub(crate) fn write_frame(fd: i32, end: &CommandEnd) -> Result<(), FrameWriteError> {
+/// Write one whole `CommandEnd` frame to the non-blocking socket `fd`, waiting
+/// at most about `limit` in all for the recorder to take it, however many
+/// signals arrive. Nothing more is written once `fd` names something else,
+/// because the program closed it during a wait and reused its number. Async-signal-safe, and leaves `errno` as it found it: a
+/// signal handler's caller may be about to read it.
+pub(crate) fn write_frame(
+    fd: i32,
+    end: &CommandEnd,
+    limit: std::time::Duration,
+) -> Result<(), FrameWriteError> {
     let frame: [u8; COMMAND_END_FRAME_LEN] = end.encode_request_frame();
     let mut written = 0usize;
-    loop {
-        if written == frame.len() {
-            return Ok(());
-        }
+    let mut patience = Patience::new(limit);
+    let mut socket = None;
+    let mut stalled = false;
+    while written != frame.len() {
         // SAFETY: writes from a live stack buffer.
         match unsafe { raw_send(fd, &frame[written..]) } {
-            Ok(0) => {}
-            Ok(n) => {
-                written += n;
-                continue;
+            Ok(n) if n != 0 => written += n,
+            Err(libc::EINTR) => {}
+            Err(libc::EAGAIN) if patience.has_time() => {
+                let socket = socket.get_or_insert_with(|| descriptor_identity(fd));
+                patience.wait_for_room(fd);
+                if descriptor_identity(fd) != *socket {
+                    break;
+                }
             }
-            Err(libc::EINTR) => continue,
-            Err(_) => {}
+            failed => {
+                stalled = failed == Err(libc::EAGAIN);
+                break;
+            }
         }
-        return Err(if written == 0 {
-            FrameWriteError::NothingWritten
-        } else {
-            FrameWriteError::Torn
-        });
+    }
+    if written == frame.len() {
+        Ok(())
+    } else if written != 0 {
+        Err(FrameWriteError::Torn)
+    } else if stalled {
+        Err(FrameWriteError::Stalled)
+    } else {
+        Err(FrameWriteError::NothingWritten)
+    }
+}
+
+/// How long [`write_frame`] goes on waiting.
+///
+/// It adds up the time its short waits took by [`now_ns`], the only clock this
+/// path has on macOS. That one can be set, so one wait never counts for more
+/// than [`LONGEST_COUNTED_NS`], nor for less than nothing.
+struct Patience {
+    left_ns: u64,
+}
+
+const ONE_WAIT_MS: i32 = 100;
+const LONGEST_COUNTED_NS: u64 = 1_000_000_000;
+
+impl Patience {
+    fn new(limit: std::time::Duration) -> Self {
+        Self {
+            left_ns: u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn has_time(&self) -> bool {
+        self.left_ns != 0
+    }
+
+    /// Wait a little until `fd` can be written to.
+    fn wait_for_room(&mut self, fd: i32) {
+        let before = now_ns();
+        raw_poll_writable(fd, ONE_WAIT_MS);
+        // At least a microsecond, the resolution of the clock on macOS, so
+        // that the waits end whatever it says.
+        let waited = now_ns().saturating_sub(before).clamp(1_000, LONGEST_COUNTED_NS);
+        self.left_ns = self.left_ns.saturating_sub(waited);
+    }
+}
+
+/// Wait at most `wait_ms` until `fd` can be written to or a signal arrives,
+/// by a system call no hook sees ([`raw_send`]).
+fn raw_poll_writable(fd: i32, wait_ms: i32) {
+    let mut watched = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: one live pollfd, which the kernel fills in.
+        let _ = unsafe {
+            trap::call3(
+                trap::SYS_POLL,
+                &raw mut watched as usize,
+                1,
+                wait_ms as usize,
+            )
+        };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _errno = ErrnoGuard::save();
+        let mut wait = libc::timespec {
+            tv_sec: libc::time_t::from(wait_ms / 1000),
+            tv_nsec: libc::c_long::from(wait_ms % 1000) * 1_000_000,
+        };
+        // SAFETY: one live pollfd and a live timespec, both of which the
+        // kernel writes to, and no signal mask.
+        unsafe {
+            libc::syscall(
+                libc::SYS_ppoll,
+                &raw mut watched,
+                1 as libc::nfds_t,
+                &raw mut wait,
+                std::ptr::null::<libc::sigset_t>(),
+                0usize,
+            );
+        }
     }
 }
 
@@ -686,6 +784,91 @@ mod tests {
         assert_eq!(unsafe { *errno_location() }, libc::EAGAIN);
     }
 
+    const PATIENT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    extern "C" fn on_signal(_: libc::c_int) {}
+
+    /// A recorder that reads nothing is given up on, also while signals
+    /// interrupt the wait: they end after 20 s, and with them a wait that only
+    /// they prolong.
+    #[test]
+    fn signals_do_not_prolong_the_wait_for_room() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        ours.set_nonblocking(true).expect("nonblocking");
+        while std::io::Write::write(&mut &ours, &[0; COMMAND_END_FRAME_LEN]).is_ok() {}
+        while std::io::Write::write(&mut &ours, &[0]).is_ok() {}
+        // SAFETY: installs a handler that does nothing, for a signal nothing
+        // else in this test binary uses.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &raw const action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let signals_done = Arc::clone(&done);
+        // SAFETY: names the calling thread, which outlives the one below.
+        let waiting = unsafe { libc::pthread_self() } as usize;
+        let signals_end = Duration::from_secs(20);
+        let signals = std::thread::spawn(move || {
+            let end = Instant::now() + signals_end;
+            while !signals_done.load(Ordering::Relaxed) && Instant::now() < end {
+                // SAFETY: the thread is alive until this one is joined.
+                unsafe { libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR2) };
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        let result = write_frame(ours.as_raw_fd(), &end(1, 0), limit);
+        let waited = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        signals.join().expect("the signalling thread");
+        assert_eq!(result, Err(FrameWriteError::Stalled));
+        assert!(
+            waited < signals_end,
+            "signals prolonged the wait to {waited:?}"
+        );
+        assert!(waited >= limit / 2, "gave up after {waited:?}");
+    }
+
+    /// The program closes the connection during the wait and opens a file that
+    /// gets its number: the frame is not written there.
+    #[test]
+    fn a_descriptor_replaced_during_the_wait_is_left_alone() {
+        use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+        use std::time::Duration;
+
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        ours.set_nonblocking(true).expect("nonblocking");
+        while std::io::Write::write(&mut &ours, &[0; COMMAND_END_FRAME_LEN]).is_ok() {}
+        while std::io::Write::write(&mut &ours, &[0]).is_ok() {}
+        let ours = ours.into_raw_fd();
+        let file = tempfile::tempfile().expect("the program's file");
+        let descriptor = file.as_raw_fd();
+        let program = std::thread::spawn(move || {
+            // The buffer is full, so the first attempt finds no room; a second
+            // is ample for it, also on a busy host.
+            std::thread::sleep(Duration::from_secs(1));
+            // SAFETY: replaces a descriptor this test owns.
+            assert_eq!(unsafe { libc::dup2(descriptor, ours) }, ours);
+        });
+        let result = write_frame(ours, &end(1, 0), PATIENT);
+        program.join().expect("the program's thread");
+        assert_eq!(result, Err(FrameWriteError::NothingWritten));
+        assert_eq!(file.metadata().expect("the file").len(), 0);
+        // SAFETY: closes a descriptor this test owns.
+        unsafe { libc::close(ours) };
+    }
+
     #[test]
     fn a_frame_is_written_whole_and_a_closed_peer_reports_nothing_written() {
         let mut fds = [0; 2];
@@ -695,7 +878,7 @@ mod tests {
             0
         );
         let e = end(77, 3);
-        assert_eq!(write_frame(fds[0], &e), Ok(()));
+        assert_eq!(write_frame(fds[0], &e, PATIENT), Ok(()));
         let mut buf = [0u8; COMMAND_END_FRAME_LEN];
         // SAFETY: reads into a local buffer from a descriptor this test owns.
         let n = unsafe { libc::read(fds[1], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -707,7 +890,7 @@ mod tests {
         // Rust's runtime ignores SIGPIPE, so this says nothing about the
         // signal; tests/recorder_ends_first.rs does.
         assert_eq!(
-            write_frame(fds[0], &e),
+            write_frame(fds[0], &e, PATIENT),
             Err(FrameWriteError::NothingWritten)
         );
         // SAFETY: as above.

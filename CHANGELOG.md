@@ -41,6 +41,19 @@ view of the same history going forward.
   file under `[servers.<name>]` in your configuration.
 - **Telemetry export settings in a repository's `.agents/config.toml` are
   ignored.** Set them in your own configuration.
+- **`[sudo]` and `[sandbox.sudo]` in a workspace's or repository's
+  configuration are ignored**, also in an execution profile
+  (`[execution-profiles.<name>]`), with a warning that names the key and the
+  layer. This holds for `.agents/config.toml`, `.agents/config.user.toml`,
+  `.agents/workspace.toml` (enrolled or not) and the workspace's and
+  repository's settings in the database. `ah agent start`, the only command
+  that takes `[sudo]` from a file, takes it from your own, the system's or
+  the managed file or `--config`, and from your organization's or team's
+  settings. The flags and the `AH_SUDO_*` variables work as before. See
+  [Configuration](specs/Configuration.md#sudo-section).
+- **`sandbox.sudo` of an execution profile merges apart from the rest of
+  `sandbox`.** A later layer or override that sets another key of `sandbox` no
+  longer removes it; an empty `sandbox.sudo` does.
 - **The install script has one route per host.** `--nix` is refused; on NixOS
   the script prints the module configuration to use. `--variant` accepts only
   `agent-harbor`.
@@ -141,6 +154,19 @@ view of the same history going forward.
   before `--accounts-strategy`. If you set a default, launches may now
   start on a different account than before. See
   [Configuration](specs/Configuration.md).
+- **Cursor CLI is started only when `cursor-agent` answers as Cursor CLI.**
+  Before a launch, a sign-in, an ACP client or an ACP server starts
+  `cursor-agent`, Agent Harbor asks the program for its version, with no
+  Cursor credential in its environment. When it answers as another program
+  (the Grok package also installs a `cursor-agent`), the launch stops with
+  an error naming the program and its answer; name Cursor CLI's own
+  `cursor-agent` in `AH_CURSOR_BINARY` or put it first on `PATH`. `AH_CURSOR_BINARY` names
+  Cursor CLI, for the sign-in too, and a relative path in it is taken from
+  the directory `ah` runs in. Other version probes of `cursor-agent` get no
+  Cursor credential either. An enrolled executor asks a placed task's
+  `cursor-agent` the same way, as the session's user, and starts the program
+  it asked, also inside a workspace's `nix develop`. See
+  [Cursor CLI](specs/3rd-Party-Agents/Cursor-CLI.md#which-program-answers-as-cursor-agent).
 - **`llm-api-proxy proxy` closes unused client connections.** The proxy
   closes a connection that has had no request it serves open for 120
   seconds, and one that sends no request within 10 seconds; streamed answers

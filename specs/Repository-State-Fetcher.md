@@ -20,9 +20,9 @@ last_updated: 2026-11-29
 > 2026-11-19 by operator (relayed by fm-mgr), together with the pluggable
 > mirror location (§ "Where it fetches") and the decisions on the badge merge
 > target, session-less merge observations, the daemon's SSH agent and
-> background fetching by default, each recorded where it applies. RSF-AREQ1
-> and RSF-AREQ2 restate the operator's direction of 2026-11-19; RSF-AREQ3 to
-> RSF-AREQ8 were confirmed 2026-11-24 by operator (relayed by fm-mgr), under
+> background fetching by default, each recorded where it applies. RSF-REQ1
+> and RSF-REQ2 restate the operator's direction of 2026-11-19; RSF-REQ3 to
+> RSF-REQ8 were confirmed 2026-11-24 by operator (relayed by fm-mgr), under
 > the design approval of 2026-11-19.
 >
 > **Milestones:** [2026-11-19-Repository-State-Fetcher](../milestones/2026-11-19-Repository-State-Fetcher.milestones.org);
@@ -60,9 +60,9 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
 
-## Authoritative Requirements
+## Requirements
 
-### RSF-AREQ1: Agent Harbor keeps an up-to-date model of the state of every repository of the workspace
+### RSF-REQ1: Agent Harbor keeps an up-to-date model of the state of every repository of the workspace
 
 Stated by the operator on 2026-11-19 (Zahary Karadjov, relayed by fm-mgr):
 "We can do a periodic fetch to keep agent-harbor's understanding of the repos
@@ -74,7 +74,7 @@ _Observed by:_ a push, a new branch, a deleted branch and a default-branch
 change on a remote are each visible in the model within one fetch interval,
 with no command run by the user (`fetcher_models_push_new_branch_deletion_and_default_change`).
 
-### RSF-AREQ2: One shared producer; every feature that models repository state consumes it
+### RSF-REQ2: One shared producer; every feature that models repository state consumes it
 
 Stated by the operator on 2026-11-19 (relayed by fm-mgr): "Any feature that
 needs to model the state of the repos one way or another becomes a consumer of
@@ -88,7 +88,7 @@ model and run no `git fetch` or `git ls-remote` of their own
 that contain the same remote cause one fetch
 (`one_mirror_per_remote_across_workspaces_and_url_forms`).
 
-### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more
+### RSF-REQ3: The fetcher uses the git access the user already has, and never asks for more
 
 On a user's machine it fetches with the user's own git configuration,
 credential helpers and SSH agent, and never prompts: no terminal prompt, no
@@ -102,7 +102,7 @@ deputy. _Observed by:_ a remote that requires a credential the environment
 lacks yields `auth_required` with no process waiting on input
 (`fetcher_never_prompts_and_reports_auth_required`).
 
-### RSF-AREQ4: The fetcher never changes the user's checkouts
+### RSF-REQ4: The fetcher never changes the user's checkouts
 
 No ref, index, configuration, object store, hook or lock of a user's checkout
 is written, and no maintenance (`gc`, `maintenance`) runs in it, because of the
@@ -112,7 +112,7 @@ their repository's auto-gc at unexpected times. _Observed by:_ a checkout's
 `.git` is byte-identical before and after fetch rounds that observed remote
 changes (`fetcher_never_writes_the_users_checkout`).
 
-### RSF-AREQ5: Repository state stays on the machine that fetched it
+### RSF-REQ5: Repository state stays on the machine that fetched it
 
 The model (URLs, branch names, tips) is local data of the daemon or server
 that produced it. Only what a consumer's own spec already allows to leave
@@ -122,7 +122,7 @@ as the code. _Observed by:_ the fetcher makes no request other than Git's own
 to the repositories' remotes (`periodic_detection_sends_only_blinded_fields`
 for the one consumer that sends anything).
 
-### RSF-AREQ6: One unreachable or slow repository never delays the others
+### RSF-REQ6: One unreachable or slow repository never delays the others
 
 Each repository fails, times out and backs off on its own; going offline
 pauses fetching without losing the last known state, which stays readable and
@@ -133,11 +133,11 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 ## Non-goals
 
-- **RSF-AREQ7:** the fetcher does not keep the user's
+- **RSF-REQ7:** the fetcher does not keep the user's
   checkouts up to date. Fetching into, pulling or fast-forwarding a checkout
   stays the user's (or their IDE's) action; consumers compare a checkout with
   the model read-only.
-- **RSF-AREQ8:** the fetcher does not query forge APIs
+- **RSF-REQ8:** the fetcher does not query forge APIs
   (pull-request lists, review state, CI). It models what Git itself can see.
   Forge state stays with the forge integrations (badges' webhooks,
   [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3).
@@ -175,7 +175,7 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 ## Which repositories
 
-`Serves: RSF-AREQ1, RSF-AREQ2`
+`Serves: RSF-REQ1, RSF-REQ2`
 
 The set is recomputed at the start of a scheduling pass from four sources,
 then deduplicated by remote within an organization. As implemented (amended in
@@ -247,15 +247,15 @@ old checkouts from fetching all of them every few minutes.
 
 ## Where it fetches
 
-`Serves: RSF-AREQ2, RSF-AREQ4`
+`Serves: RSF-REQ2, RSF-REQ4`
 
 Three ways of obtaining the remote's objects were weighed:
 
-| Option                                                        | For                                                                                                                                 | Against                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A. `git fetch` in the user's checkouts                        | No extra disk; objects already local; the user's `origin/*` stays fresh (what IDE autofetch does)                                   | Writes the user's refs, `FETCH_HEAD`, packs and `packed-refs` behind their back: concurrent user fetches fail with "cannot lock ref"; `git status` ahead/behind changes under them; `fetch.prune` deletes refs they may rely on; `gc --auto` runs in their repository; a reference-transaction hook runs; one remote shared by five sibling workspaces is fetched five times; checkouts inside session snapshots (AgentHarborFS) must not be touched at all. Violates RSF-AREQ4. |
-| B. Mirror with persistent alternates into the user's checkout | Little extra disk                                                                                                                   | The mirror depends on objects the user's `gc` may prune or the user may delete: silent corruption (the hazard the workspace AGENTS.md warns about for the Reprobuild clones cache).                                                                                                                                                                                                                                                                                              |
-| **C. A bare mirror per (organization, remote)** (chosen)      | Never touches checkouts; one fetch per remote however many checkouts or workspaces name it; the feed's existing cache model, proven | Extra disk and an initial download per remote, unless the mirror is a Reprobuild clone cache that already exists (below)                                                                                                                                                                                                                                                                                                                                                         |
+| Option                                                        | For                                                                                                                                 | Against                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A. `git fetch` in the user's checkouts                        | No extra disk; objects already local; the user's `origin/*` stays fresh (what IDE autofetch does)                                   | Writes the user's refs, `FETCH_HEAD`, packs and `packed-refs` behind their back: concurrent user fetches fail with "cannot lock ref"; `git status` ahead/behind changes under them; `fetch.prune` deletes refs they may rely on; `gc --auto` runs in their repository; a reference-transaction hook runs; one remote shared by five sibling workspaces is fetched five times; checkouts inside session snapshots (AgentHarborFS) must not be touched at all. Violates RSF-REQ4. |
+| B. Mirror with persistent alternates into the user's checkout | Little extra disk                                                                                                                   | The mirror depends on objects the user's `gc` may prune or the user may delete: silent corruption (the hazard the workspace AGENTS.md warns about for the Reprobuild clones cache).                                                                                                                                                                                                                                                                                             |
+| **C. A bare mirror per (organization, remote)** (chosen)      | Never touches checkouts; one fetch per remote however many checkouts or workspaces name it; the feed's existing cache model, proven | Extra disk and an initial download per remote, unless the mirror is a Reprobuild clone cache that already exists (below)                                                                                                                                                                                                                                                                                                                                                        |
 
 **Choice: C, at a pluggable location** (approved 2026-11-19 by operator,
 relayed by fm-mgr). `repository-fetcher.mirror-location` selects it:
@@ -334,7 +334,7 @@ dependency (unlike option B).
 
 ### Reprobuild clone-cache mode
 
-`Serves: RSF-AREQ2, RSF-AREQ4`
+`Serves: RSF-REQ2, RSF-REQ4`
 
 Reprobuild keeps one bare clone per upstream repository in a per-user
 **pool**, `<root>/<host>/<owner>/<repo>.git`, which its workspace checkouts
@@ -550,7 +550,7 @@ disk the fetcher costs in this mode.
 
 ## Credentials
 
-`Serves: RSF-AREQ3`
+`Serves: RSF-REQ3`
 
 **On a user's machine (single-tenant: the daemon, or a single-user server)**
 git runs in the daemon's own environment, exactly as the feed's `AnyUrl` mode
@@ -682,7 +682,7 @@ tips and never hands a credential to an agent. _Approved 2026-12-01 by ZK
 
 ## A round
 
-`Serves: RSF-AREQ1`
+`Serves: RSF-REQ1`
 
 1. **Probe**: `git ls-remote --symref -- <url> HEAD 'refs/heads/*'` (one round
    trip, protocol v2; in a pool, against `origin`, rule 6). It yields every
@@ -717,7 +717,7 @@ is a reason to add `refs/tags/*` to the probe and refspec.
 
 ## Scheduling, limits, failure and offline
 
-`Serves: RSF-AREQ6`
+`Serves: RSF-REQ6`
 
 - One scheduler task per daemon or server (registered with the server's
   dependency tasks, as the feed sweep is), waking every 10 s to start the
@@ -788,7 +788,7 @@ is a reason to add `refs/tags/*` to the probe and refspec.
 
 ## Configuration
 
-`Serves: RSF-AREQ1, RSF-AREQ6`
+`Serves: RSF-REQ1, RSF-REQ6`
 
 A new `[repository-fetcher]` section
 ([Configuration.md](Configuration.md#repository-fetcher-section)). Repository
@@ -853,7 +853,7 @@ As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by
 
 ## The published model
 
-`Serves: RSF-AREQ1, RSF-AREQ2`
+`Serves: RSF-REQ1, RSF-REQ2`
 
 ### Store
 
@@ -1082,7 +1082,7 @@ it prints, the existing `url` field included, has its user info removed.
 
 ### Badge merge detection (Public-Telemetry-Badges M6, the periodic detector)
 
-`Serves: RSF-AREQ2, RSF-AREQ5`
+`Serves: RSF-REQ2, RSF-REQ5`
 
 The rule is badges' own ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md)
 §1 item 5, "Merges observed in Git") and is implemented once in
@@ -1184,13 +1184,13 @@ event uses; where the user's badge ledger is remote (hosted), the daemon sends
 it to the authenticated route `POST /api/v1/user/badge-observations`, which
 applies the same rule to the caller's own rows only and carries only the
 blinded fields above, which the badge spec already lets leave the machine
-(RSF-AREQ5). The rule and the route are specified in
+(RSF-REQ5). The rule and the route are specified in
 [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 2 and §
 "HTTP Endpoints & Caching Contract".
 
 ### Workspace feed commit producer
 
-`Serves: RSF-AREQ2`
+`Serves: RSF-REQ2`
 
 The feed stops fetching. Its producer subscribes to `RemoteChanged` for the
 remotes of enrolled workspaces, compares the branches its declarations `track`
@@ -1483,7 +1483,7 @@ a consumer started beside the badge detector (`ah_rest_server::vcs_activity_cons
 
 ## Privacy
 
-`Serves: RSF-AREQ5`
+`Serves: RSF-REQ5`
 
 - The model and mirrors are local to the machine that fetched them: the daemon
   database and a `0700` state directory, or, in Reprobuild clone-cache mode,

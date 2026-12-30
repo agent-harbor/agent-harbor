@@ -379,6 +379,15 @@ pub trait AgentExecutor: Send + Sync {
     /// Detect the installed version of this agent
     async fn detect_version(&self) -> AgentResult<AgentVersion>;
 
+    /// Refuse when the program this executor would start is not this agent,
+    /// by the program's own answer. A launch calls it before anything of the
+    /// launch reaches the program. Only an agent whose executable name other
+    /// packages also install checks anything: Cursor CLI
+    /// ([`crate::cursor_identity::ensure_program_is_cursor_cli`]).
+    async fn check_program_identity(&self) -> AgentResult<()> {
+        Ok(())
+    }
+
     /// Prepare an agent launch by setting up the environment and returning a configured Command
     ///
     /// This method sets up the temporary HOME directory, copies credentials if needed,

@@ -650,6 +650,90 @@ fn aws_credential_source_uses_the_one_vault_credential_of_its_kind() {
     assert_launch_log_names(&log_text, LEGACY_AMBIENT_LABEL, &log);
 }
 
+/// A vault object under an AWS id that holds another credential fails the launch. The environment's key
+/// works, so a launch that passed the object over would succeed with it.
+#[test]
+fn aws_credential_source_refuses_an_object_that_holds_another_credential() {
+    let log = TestLog::new("aws_credential_source_refuses_an_object_that_holds_another_credential");
+    let work = tempfile::tempdir().unwrap();
+    const OTHER_NAME: &str = "another-name";
+    const OTHER_SECRET: &str = "a-secret-of-another-credential";
+    let payload = |name: &str, service: &str, kind: &str| {
+        serde_json::json!({"name": name, "service": service, "kind": kind, "secret": OTHER_SECRET})
+            .to_string()
+    };
+    let tables = [
+        ("no table", serde_json::Value::Null),
+        (
+            "a table that names no credential",
+            serde_json::json!({"region": "us-east-1"}),
+        ),
+    ];
+    for (index, (what, sealed)) in [
+        (
+            "another service",
+            payload(OTHER_NAME, "figma", "bearer_token"),
+        ),
+        ("another name", payload(OTHER_NAME, "aws", "bearer_token")),
+        (
+            "another aws-provisioner",
+            payload(OTHER_NAME, "aws", "aws-provisioner"),
+        ),
+        (
+            "no name and no service",
+            serde_json::json!({"kind": "aws-provisioner", "secret": OTHER_SECRET}).to_string(),
+        ),
+        (
+            "no credential at all",
+            serde_json::json!(OTHER_SECRET).to_string(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (table_index, (case, table)) in tables.iter().enumerate() {
+            let case = format!("{what}, {case}");
+            let world = World::new();
+            let dir = work.path().join(format!("vault-{index}-{table_index}"));
+            let mut vault = Vault::open(&dir);
+            vault.create(VAULT_PASSPHRASE).expect("create the vault");
+            let service = ah_cloud_vm::aws_provisioner::SERVICE;
+            vault
+                .seal_service_credential(LABEL_PROD, service, sealed.as_bytes())
+                .expect("seal");
+            let store = Arc::new(VaultProvisionerStore::new(vault));
+            let error = refused(
+                world.ambient_env(),
+                world.config(table),
+                Some(store.clone()),
+            );
+            log.line(format!("{case}: {error}"));
+            for needle in [
+                ah_vault::svc_object_id(LABEL_PROD, service).as_str(),
+                "ah credentials aws add",
+            ] {
+                assert!(error.contains(needle), "{case}: `{needle}` in: {error}");
+            }
+            assert!(
+                !error.contains(OTHER_NAME) && !error.contains(OTHER_SECRET),
+                "{case}: {error}"
+            );
+            assert_no_call(&world, &case);
+            // Named in the configuration it is refused too, when it is loaded.
+            let error = store.load(LABEL_PROD).expect_err("not loaded").to_string();
+            assert!(error.contains("ah credentials aws add"), "{case}: {error}");
+            assert!(
+                !error.contains(OTHER_NAME) && !error.contains(OTHER_SECRET),
+                "{case}: {error}"
+            );
+            // Control: with the right credential saved there again, the same launch works.
+            store.put(&static_key_credential(LABEL_PROD)).expect("save it again");
+            let (orch, log_text) = launch(world.ambient_env(), world.config(table), Some(store));
+            assert_minted_with(&world, &orch, &log_text, VAULT_KEY_ID, &log);
+        }
+    }
+}
+
 #[test]
 fn aws_credential_source_refuses_two_vault_credentials_of_its_kind() {
     let log = TestLog::new("aws_credential_source_refuses_two_vault_credentials_of_its_kind");

@@ -994,6 +994,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         }
 
         // 6. Run stages.
+        let host_copies = HostCopies::new(&self.work_dir)?;
         let mut stage_outcomes: Vec<StageOutcome> = Vec::new();
         let mut stage_reports: Vec<StageReport> = Vec::new();
         let from_stage_idx = opts
@@ -1058,6 +1059,9 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                 else {
                     continue;
                 };
+                let src = host_copies.copy(&recipe_root, &src).with_context(|| {
+                    format!("stage '{}': host_file '{}'", stage.name, hf.source)
+                })?;
                 self.orch.copy_to_vm(&vm_id, &src, &hf.dest).map_err(|e| {
                     anyhow::anyhow!(
                         "stage '{}': copy host_file '{}' to '{}': {e}",
@@ -1116,15 +1120,29 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                         }
                     },
                     (None, Some(file)) => {
-                        let path = resolve_env_path(file).ok_or_else(|| {
+                        // Expanded as host_file sources are, so the gate
+                        // classifies the path this read takes.
+                        let path = crate::host_file::expand_path(file, &mut |name: &str| {
+                            std::env::var_os(name)
+                        })
+                        .map(PathBuf::from)
+                        .map_err(|error| {
                             anyhow::anyhow!(
-                                "stage '{}': secret {}: unresolved env in host_file '{}'",
+                                "stage '{}': secret {}: unresolved host_file '{}': {error}",
                                 stage.name,
                                 secret.expose_as,
                                 file
                             )
                         })?;
-                        match std::fs::read_to_string(&path) {
+                        // Beneath the checkout and through no link; a relative
+                        // path is taken from the recipe root.
+                        let read = crate::outside::open_beneath(&recipe_root, &path).and_then(
+                            |mut file| {
+                                let mut text = String::new();
+                                file.read_to_string(&mut text).map(|_| text)
+                            },
+                        );
+                        match read {
                             Ok(v) => Some(v.trim_end().to_string()),
                             Err(_) if secret.optional => None,
                             Err(e) => {
@@ -1165,7 +1183,7 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
                     StageScriptSource::FrozenDependency(plan)
                 }
                 Some(plan) => StageScriptSource::FrozenCheckout(plan),
-                None => StageScriptSource::Live(&recipe_root),
+                None => StageScriptSource::Live(&recipe_root, &host_copies),
             };
             let stage_scripts = materialize_stage_action_scripts(
                 self.orch.as_ref(),
@@ -1304,11 +1322,22 @@ impl<O: VmOrchestrator + ?Sized> RecipeDriver<O> {
         if !build_failed {
             if let Some(finalize_script) = &recipe.shutdown.finalize_script {
                 let script_path = match source_plan.as_ref() {
-                    Some(plan) => plan.frozen_checkout_file_path(Path::new(finalize_script))?,
-                    None => recipe_root.join(finalize_script),
+                    Some(plan) => Some(plan.frozen_checkout_file_path(Path::new(finalize_script))?),
+                    None => {
+                        let live = recipe_root.join(finalize_script);
+                        // A missing script is skipped, as before; one that is
+                        // there is copied through no link.
+                        if std::fs::symlink_metadata(&live).is_ok() {
+                            Some(host_copies.copy(&recipe_root, &live)?)
+                        } else {
+                            None
+                        }
+                    }
                 };
                 let dest_script = "/tmp/ah-vm-finalize.sh";
-                if self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok() {
+                if script_path.is_some_and(|script_path| {
+                    self.orch.copy_to_vm(&vm_id, &script_path, dest_script).is_ok()
+                }) {
                     let user = recipe
                         .shutdown
                         .finalize_user
@@ -2187,9 +2216,45 @@ struct MaterializedStageScripts {
 
 #[derive(Clone, Copy)]
 enum StageScriptSource<'a> {
-    Live(&'a Path),
+    Live(&'a Path, &'a HostCopies),
     FrozenDependency(&'a Layer3SourcePlan),
     FrozenCheckout(&'a Layer3SourcePlan),
+}
+
+/// Private copies of the recipe-named host files and scripts, each taken
+/// through a descriptor opened beneath the checkout without following links
+/// ([`crate::outside::copy_beneath`]). `copy_to_vm` is handed these, never the
+/// live path: a transport opens its path again, so a program of an earlier
+/// stage that swaps a checkout path for a link could otherwise redirect a
+/// later copy (`specs/Project-VM-Recipes.md` § "Secret + host-file hygiene").
+/// The folder is private (0700) and removed with the build.
+struct HostCopies {
+    dir: tempfile::TempDir,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl HostCopies {
+    fn new(work_dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(work_dir)
+            .with_context(|| format!("create {}", work_dir.display()))?;
+        let dir = tempfile::Builder::new()
+            .prefix("host-copies-")
+            .tempdir_in(work_dir)
+            .with_context(|| format!("create a private folder in {}", work_dir.display()))?;
+        Ok(Self {
+            dir,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn copy(&self, recipe_root: &Path, source: &Path) -> anyhow::Result<PathBuf> {
+        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = source.file_name().unwrap_or(std::ffi::OsStr::new("blob"));
+        let dest = self.dir.path().join(index.to_string()).join(name);
+        crate::outside::copy_beneath(recipe_root, source, &dest)
+            .with_context(|| format!("copy {}", source.display()))?;
+        Ok(dest)
+    }
 }
 
 fn materialize_stage_action_scripts<O: VmOrchestrator + ?Sized>(
@@ -2244,7 +2309,9 @@ fn copy_stage_action_script<O: VmOrchestrator + ?Sized>(
     source: StageScriptSource<'_>,
 ) -> anyhow::Result<()> {
     let script_path = match source {
-        StageScriptSource::Live(recipe_root) => recipe_root.join(script),
+        StageScriptSource::Live(recipe_root, copies) => {
+            copies.copy(recipe_root, &recipe_root.join(script))?
+        }
         StageScriptSource::FrozenDependency(plan) => {
             plan.frozen_dependency_file_path(std::path::Path::new(script))?
         }
@@ -2356,35 +2423,6 @@ fn recipe_crosses_host_os(host_platform: &str, base_family: &str) -> bool {
         None
     };
     guest_platform.is_some_and(|guest| guest != host_platform)
-}
-
-fn resolve_env_path(src: &str) -> Option<PathBuf> {
-    let mut out = String::with_capacity(src.len());
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end_rel) = src[i + 2..].find('}') {
-                let var = &src[i + 2..i + 2 + end_rel];
-                let val = std::env::var(var).ok()?;
-                out.push_str(&val);
-                i = i + 2 + end_rel + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    if let Some(stripped) = out.strip_prefix('~') {
-        if let Some(home) = std::env::var_os("HOME") {
-            let mut buf = PathBuf::from(home);
-            if let Some(rest) = stripped.strip_prefix('/') {
-                buf.push(rest);
-            }
-            return Some(buf);
-        }
-    }
-    Some(PathBuf::from(out))
 }
 
 fn build_cleanup_token() -> anyhow::Result<String> {
@@ -2647,7 +2685,13 @@ pub struct MockOrchestrator {
     create_vm_delay: Mutex<Option<Duration>>,
     transient_missing_vms: Mutex<BTreeSet<VmId>>,
     finalize_as_image_available: Mutex<bool>,
+    exec_hook: Mutex<Option<MockExecHook>>,
+    copied_host_file_bytes: Mutex<Vec<(String, Option<Vec<u8>>)>>,
 }
+
+/// A test's stand-in for a program running inside the VM: the mock calls it
+/// with each command it executes, before recording it.
+pub type MockExecHook = Box<dyn Fn(&[&str]) + Send + Sync>;
 
 impl Default for MockOrchestrator {
     fn default() -> Self {
@@ -2673,7 +2717,23 @@ impl MockOrchestrator {
             create_vm_delay: Mutex::new(None),
             transient_missing_vms: Mutex::new(BTreeSet::new()),
             finalize_as_image_available: Mutex::new(true),
+            exec_hook: Mutex::new(None),
+            copied_host_file_bytes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Run `hook` for every command the driver executes in a VM, as a program
+    /// in an earlier stage would run: it may change the host while the build
+    /// is under way.
+    pub fn set_exec_hook(&self, hook: MockExecHook) {
+        *self.exec_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// The bytes each `copy_to_vm` delivered, read from the host path at the
+    /// moment of the copy as a real transport would read it (`None` when the
+    /// path could not be read), with the guest destination.
+    pub fn copied_host_file_bytes(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        self.copied_host_file_bytes.lock().unwrap().clone()
     }
 
     fn is_dependency_addressed_layer3_reference(image: &str) -> bool {
@@ -2860,6 +2920,9 @@ impl VmOrchestrator for MockOrchestrator {
         self.inner.list_vms()
     }
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        if let Some(hook) = self.exec_hook.lock().unwrap().as_ref() {
+            hook(cmd);
+        }
         let result = self.inner.exec(vm, cmd, opts);
         if result.is_ok() && cmd.len() == 1 && cmd[0].ends_with("/script.sh") {
             self.stage_exec_timeout_secs
@@ -2886,6 +2949,10 @@ impl VmOrchestrator for MockOrchestrator {
         host_path: &std::path::Path,
         guest_path: &str,
     ) -> Result<(), VmError> {
+        self.copied_host_file_bytes
+            .lock()
+            .unwrap()
+            .push((guest_path.to_string(), std::fs::read(host_path).ok()));
         self.inner.copy_to_vm(vm, host_path, guest_path)
     }
     fn copy_from_vm(
@@ -3262,6 +3329,9 @@ tags = ["latest"]
                             arg == &root.display().to_string()
                                 || arg.ends_with("/source.txt")
                                 || arg.ends_with("/target/debug/ah")
+                                // The VM gets a private copy of the host
+                                // file, so its destination identifies it.
+                                || arg == "/tmp/ah-vm-build/host-ah"
                         }),
                         "full source or host ah entered pre-warmup context: {call:?}"
                     );
@@ -3720,9 +3790,16 @@ tags = ["latest"]
                 })
             })
             .expect("host_file copy_to_vm call");
+        // The VM gets a private copy of the file, so its bytes show where
+        // it was taken from.
+        let delivered = mock
+            .copied_host_file_bytes()
+            .into_iter()
+            .find(|(guest, _)| guest == "/tmp/ah-vm-build/helpers/project-common.sh")
+            .and_then(|(_, bytes)| bytes);
         assert_eq!(
-            host_file_copy.args.get(1).map(String::as_str),
-            Some(helper_abs.to_string_lossy().as_ref()),
+            delivered.as_deref(),
+            Some(std::fs::read(&helper_abs).unwrap().as_slice()),
             "relative stage.host_file sources must be copied from recipe_root, not the process cwd; diagnostic log: {}",
             log_path.display()
         );

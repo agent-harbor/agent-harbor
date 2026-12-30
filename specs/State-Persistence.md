@@ -44,7 +44,7 @@ migration is reset automatically at the same path, with the original kept in
 `quarantine/` and its rows imported. The full path table, the opt-in for
 sharing release state and the behaviour when a database carries another
 build's migrations are in [Local-State-Isolation.md](Local-State-Isolation.md)
-(DBISO-AREQ1 to DBISO-AREQ20).
+(DBISO-REQ1 to DBISO-REQ20).
 
 SQLite is opened in WAL mode. Migrations are applied by the shared runner
 ([Database-Migrations.md](../docs/Database-Migrations.md)).

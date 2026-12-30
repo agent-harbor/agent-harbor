@@ -56,8 +56,8 @@
     (=specs/Task-Details-Review-Sidebar.md:254-256@70a2eb2cae=). §9 has no
     audit note: "audit note" occurs only on line 196. The code follows RSB-16
     (=AreqCard.tsx:426@70a2eb2cae= shows the Enter hint). One spec must change.
-    The same edit should land the Q-966 wording (Approve during an edit saves
-    first), which is recorded separately (see Related).
+    Approve during an edit is settled separately: RSB-16 says it saves
+    first, and the code gap is WBG-M17.
 
   - [ ] *RSB-52: its own example breaks its rule.* "each tab's empty message
     names the scope and the category ("No spec changes on `ux-home`", "No

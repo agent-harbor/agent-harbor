@@ -98,7 +98,8 @@ where
                     Request::AllowlistInsert(_)
                     | Request::AllowlistMatchConsume(_)
                     | Request::ExecCheck(_)
-                    | Request::ReportsEnd(_) => None,
+                    | Request::ReportsEnd(_)
+                    | Request::ExecCheckWithEnvironment(_) => None,
                 }
             }
         };

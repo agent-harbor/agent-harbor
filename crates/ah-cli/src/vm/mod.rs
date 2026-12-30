@@ -495,6 +495,17 @@ impl VmArgs {
     /// orchestrators based on the `--orchestrator` flag and delegates to the
     /// testable handler functions.
     pub fn run(self) -> Result<()> {
+        // The recipe commands refuse an outside reference before any backend
+        // is probed, so a refused recipe reaches no runtime at all.
+        let gated_recipe = match &self.command {
+            VmCommands::Build(args) => Some(args.recipe.as_deref()),
+            VmCommands::Rebuild(args) => Some(args.recipe.as_deref()),
+            VmCommands::StartingPoint(args) => Some(args.from_recipe.as_deref()),
+            _ => None,
+        };
+        if let Some(recipe_path) = gated_recipe {
+            recipe::refuse_outside_recipe_references(recipe_path)?;
+        }
         let orchestrators = resolve_orchestrators(&self.orchestrator)?;
         let orch_refs: Vec<&dyn VmOrchestrator> =
             orchestrators.iter().map(|o| o.as_ref()).collect();

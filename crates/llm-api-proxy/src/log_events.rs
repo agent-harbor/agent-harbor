@@ -131,6 +131,31 @@ pub fn log_fell_through(request_id: &str, model: &str, provider: &str) {
     );
 }
 
+/// `llm_proxy_model_unpriced`: WARN the first time an exchange of `model`
+/// could not be priced (`specs/Remote-LLM-Proxy-Usage-Metrics.md`
+/// § Unpriced models in the log). `model` is already bounded by the caller; `provider` is the
+/// closed `provider` label. Nothing else of the request is logged.
+pub fn log_model_unpriced(model: &str, provider: &str) {
+    tracing::warn!(
+        event = "llm_proxy_model_unpriced",
+        model,
+        provider,
+        "an exchange of this model could not be priced; the price table may lack its row"
+    );
+}
+
+/// `llm_proxy_unpriced_models_capped`: WARN once, when a further unpriced
+/// model name would pass the `logged` names already logged; no unpriced
+/// name is logged after it until the proxy restarts (spec § Design:
+/// unpriced models in the log).
+pub fn log_unpriced_models_capped(logged: usize) {
+    tracing::warn!(
+        event = "llm_proxy_unpriced_models_capped",
+        logged,
+        "more models could not be priced; their names are no longer logged"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1464,7 +1464,7 @@
 
         # Version control systems
         versionControlSystems = [
-          pkgs.git
+          pkgs.git-from-nixpkgs-agents
           pkgs.lazygit
           pkgs.fossil
           pkgs.mercurial

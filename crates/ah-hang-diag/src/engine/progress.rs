@@ -13,16 +13,19 @@
 //! tree instead would make every exiting child look like negative progress.
 //!
 //! The command's output, counted by the caller, joins the CPU, system-call
-//! and I/O signals; the accumulated samples feed the shared
+//! and I/O signals, except while the caller says it is unknown (a process of
+//! the tree stopped reporting), when it leaves the score instead of reading
+//! as none; the accumulated samples feed the shared
 //! [`ProgressWindow`] and [`should_timeout`] logic
 //! (`specs/Agent-Anti-Halting.md` § "Progress-Aware Timeouts").
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use crate::evidence::ProgressEvidence;
+use crate::progress::busy::{BusyCalls, UnitReading};
 use crate::progress::{
     ProgressSample, ProgressSampler, ProgressWindow, ScoringConfig, TimeoutDecision, should_timeout,
 };
@@ -31,6 +34,7 @@ use crate::progress::{
 struct Counters {
     cpu_time_us: u64,
     syscalls: Option<u64>,
+    busy_calls: Option<u64>,
     io_bytes: u64,
     network_bytes: u64,
     file_changes: u64,
@@ -44,20 +48,43 @@ pub(crate) struct TreeProgress {
     last_seen: HashMap<u32, (Option<SystemTime>, Counters)>,
     accumulated: Counters,
     syscalls_seen: bool,
+    /// Whether any pid reported busy calls
+    /// ([`crate::progress::ProgressSample::busy_calls`]), or was judged for
+    /// them here.
+    busy_seen: bool,
+    /// The busy calls of the processes whose sampler counts no busy calls of
+    /// its own but counts their system calls (macOS): each process is judged
+    /// on its own CPU and calls, never the tree's sum, so one process's calls
+    /// do not excuse another's spinning.
+    per_process_busy: BusyCalls,
     output: Option<Arc<AtomicU64>>,
+    /// The caller's flag: the output counter does not see all the tree
+    /// prints ([`crate::DiagnosisRequest::output_unknown`]).
+    output_unknown: Option<Arc<AtomicBool>>,
+    /// Whether any sample so far was taken while the output was unknown: the
+    /// output counted over the window is then not the output printed.
+    output_unknown_seen: bool,
     first: Option<(Instant, Counters, u64)>,
     latest: Option<(Instant, Counters, u64)>,
     samples: usize,
 }
 
 impl TreeProgress {
-    pub(crate) fn new(scoring: ScoringConfig, output: Option<Arc<AtomicU64>>) -> Self {
+    pub(crate) fn new(
+        scoring: ScoringConfig,
+        output: Option<Arc<AtomicU64>>,
+        output_unknown: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             window: ProgressWindow::new(scoring),
             last_seen: HashMap::new(),
             accumulated: Counters::default(),
             syscalls_seen: false,
+            busy_seen: false,
+            per_process_busy: BusyCalls::new(),
             output,
+            output_unknown,
+            output_unknown_seen: false,
             first: None,
             latest: None,
             samples: 0,
@@ -69,6 +96,7 @@ impl TreeProgress {
     /// the tree as it is now (the engine re-reads it before each sample), so
     /// a child that started since the last sample contributes what it did.
     pub(crate) fn sample(&mut self, sampler: &dyn ProgressSampler, pids: &[u32]) {
+        let mut per_process = HashMap::new();
         for &pid in pids {
             let Ok(sample) = sampler.sample(pid) else {
                 continue;
@@ -76,6 +104,7 @@ impl TreeProgress {
             let now = Counters {
                 cpu_time_us: sample.cpu_time_us,
                 syscalls: sample.syscall_count,
+                busy_calls: sample.busy_calls,
                 io_bytes: sample.io_bytes,
                 network_bytes: sample.network_bytes,
                 file_changes: sample.file_changes_count,
@@ -83,7 +112,10 @@ impl TreeProgress {
             // A pid recycled since the last sample names a new process: it
             // contributes everything it has done, like any new pid, rather
             // than having the exited process's counters subtracted from it.
-            let before = match self.last_seen.insert(pid, (sample.process_started_at, now)) {
+            let previous = self.last_seen.insert(pid, (sample.process_started_at, now));
+            let recycled =
+                previous.is_some_and(|(started, _)| started != sample.process_started_at);
+            let before = match previous {
                 Some((started, counters)) if started == sample.process_started_at => counters,
                 _ => Counters::default(),
             };
@@ -97,10 +129,40 @@ impl TreeProgress {
                 let grown = syscalls.saturating_sub(before.syscalls.unwrap_or(0));
                 total.syscalls = Some(total.syscalls.unwrap_or(0) + grown);
             }
+            match (now.busy_calls, now.syscalls) {
+                (Some(busy), _) => {
+                    self.busy_seen = true;
+                    let grown = busy.saturating_sub(before.busy_calls.unwrap_or(0));
+                    total.busy_calls = Some(total.busy_calls.unwrap_or(0) + grown);
+                }
+                // A recycled pid is left out once, so it is anchored afresh
+                // instead of being judged against the process before it.
+                (None, Some(calls)) if !recycled => {
+                    per_process.insert(
+                        pid,
+                        UnitReading {
+                            cpu_us: now.cpu_time_us,
+                            calls,
+                        },
+                    );
+                }
+                (None, _) => {}
+            }
         }
-        let output = self.output.as_ref().map_or(0, |counter| counter.load(Ordering::Relaxed));
         let at = Instant::now();
+        if !per_process.is_empty() {
+            self.busy_seen = true;
+        }
+        let threshold = self.window.config().busyloop_syscall_threshold;
+        let judged_here = self.per_process_busy.advance(at, &per_process, threshold);
+        let output = self.output.as_ref().map_or(0, |counter| counter.load(Ordering::Relaxed));
+        let output_unknown =
+            self.output_unknown.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        self.output_unknown_seen |= output_unknown;
         let accumulated = self.accumulated;
+        let busy_calls = self
+            .busy_seen
+            .then(|| accumulated.busy_calls.unwrap_or(0).saturating_add(judged_here));
         self.window.push(
             ProgressSample::builder()
                 .timestamp(at)
@@ -110,10 +172,12 @@ impl TreeProgress {
                 } else {
                     None
                 })
+                .busy_calls(busy_calls)
                 .io_bytes(accumulated.io_bytes)
                 .network_bytes(accumulated.network_bytes)
                 .file_changes_count(accumulated.file_changes)
                 .output_bytes(output)
+                .output_unknown(output_unknown)
                 .build(),
         );
         if self.first.is_none() {
@@ -121,6 +185,11 @@ impl TreeProgress {
         }
         self.latest = Some((at, accumulated, output));
         self.samples += 1;
+    }
+
+    /// Whether any sample so far was taken while the output was unknown.
+    pub(crate) fn output_unknown_seen(&self) -> bool {
+        self.output_unknown_seen
     }
 
     /// How long ago the first sample was taken, or `None` before it.
@@ -157,6 +226,7 @@ impl TreeProgress {
             },
             io_bytes: last.io_bytes.saturating_sub(first.io_bytes),
             output_bytes: last_output.saturating_sub(first_output),
+            output_unknown: self.output_unknown_seen,
             window_ms: u64::try_from(end.saturating_duration_since(start).as_millis())
                 .unwrap_or(u64::MAX),
         })
@@ -167,13 +237,13 @@ impl TreeProgress {
         match self.evidence() {
             Some(evidence) => format!(
                 "forward progress over {} ms: score {:.2} ({} ms CPU, {} system calls, {} bytes of \
-                 file I/O, {} bytes of output)",
+                 file I/O, {})",
                 evidence.window_ms,
                 evidence.score,
                 evidence.cpu_time_ms,
                 evidence.syscalls.map_or_else(|| "?".to_string(), |s| s.to_string()),
                 evidence.io_bytes,
-                evidence.output_bytes
+                evidence.describe_output()
             ),
             None => "not enough progress samples".to_string(),
         }
@@ -217,7 +287,7 @@ mod tests {
             // pid 3 appears at the second sample.
             (3, vec![io(200_000), io(400_000)]),
         ])));
-        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None, None);
         progress.sample(&sampler, &[1, 2]);
         progress.sample(&sampler, &[1, 2, 3]);
         progress.sample(&sampler, &[1, 3]);
@@ -246,7 +316,7 @@ mod tests {
                 sample(300_000, reused_start),
             ],
         )])));
-        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None, None);
         for _ in 0..3 {
             progress.sample(&sampler, &[1]);
         }
@@ -261,7 +331,7 @@ mod tests {
     #[test]
     fn a_quiescent_tree_is_not_progressing() {
         let sampler = Scripted(Mutex::new(HashMap::from([(1, vec![io(10); 4])])));
-        let mut progress = TreeProgress::new(ScoringConfig::default(), None);
+        let mut progress = TreeProgress::new(ScoringConfig::default(), None, None);
         for _ in 0..4 {
             progress.sample(&sampler, &[1]);
         }
@@ -273,11 +343,113 @@ mod tests {
     fn output_growth_counts_as_progress() {
         let sampler = Scripted(Mutex::new(HashMap::from([(1, vec![io(0); 3])])));
         let output = Arc::new(AtomicU64::new(0));
-        let mut progress = TreeProgress::new(ScoringConfig::default(), Some(output.clone()));
+        let mut progress = TreeProgress::new(ScoringConfig::default(), Some(output.clone()), None);
         progress.sample(&sampler, &[1]);
         output.store(40_000, Ordering::Relaxed);
         progress.sample(&sampler, &[1]);
         assert!(progress.is_progressing(), "{:?}", progress.decision());
         assert_eq!(progress.evidence().map(|e| e.output_bytes), Some(40_000));
+    }
+
+    /// The busy calls the sampler counts add up over the tree like its
+    /// other counters: while the output is unknown, a tree with any is
+    /// progressing. With the output known, the same tree is judged by the
+    /// score and is not.
+    #[test]
+    fn unknown_output_busy_calls_of_the_tree_are_progress() {
+        let decide = |unknown: bool| {
+            let busy = |us: u64, calls: u64| {
+                ProgressSample::builder().cpu_time_us(us).busy_calls(Some(calls)).build()
+            };
+            let sampler = Scripted(Mutex::new(HashMap::from([
+                // Spins: CPU, no busy call.
+                (1, vec![busy(0, 10), busy(400_000, 10)]),
+                // Computes and writes: busy calls.
+                (2, vec![busy(0, 3), busy(300_000, 9)]),
+            ])));
+            let mut progress = TreeProgress::new(
+                ScoringConfig::default(),
+                None,
+                Some(Arc::new(AtomicBool::new(unknown))),
+            );
+            progress.sample(&sampler, &[1, 2]);
+            progress.sample(&sampler, &[1, 2]);
+            progress.decision()
+        };
+        assert!(
+            matches!(decide(true), TimeoutDecision::ExtendDeadline(_)),
+            "{:?}",
+            decide(true)
+        );
+        assert_eq!(decide(false), TimeoutDecision::TriggerDiagnosis);
+    }
+
+    /// Where the sampler counts no busy calls but counts system calls
+    /// (macOS), each process is judged on its own CPU and calls: a process
+    /// that spins beside one that makes calls without CPU is no work, and a
+    /// process that does both is.
+    #[test]
+    fn unknown_output_per_process_judgement_never_mixes_processes() {
+        let decide = |second: [(u64, u64); 2]| {
+            let calls = |us: u64, syscalls: u64| {
+                ProgressSample::builder().cpu_time_us(us).syscall_count(Some(syscalls)).build()
+            };
+            let sampler = Scripted(Mutex::new(HashMap::from([
+                (1, vec![calls(0, 0), calls(second[0].0, second[0].1)]),
+                (2, vec![calls(0, 0), calls(second[1].0, second[1].1)]),
+            ])));
+            let mut progress = TreeProgress::new(
+                ScoringConfig::default(),
+                None,
+                Some(Arc::new(AtomicBool::new(true))),
+            );
+            progress.sample(&sampler, &[1, 2]);
+            // Longer than the shortest interval a process is judged over.
+            std::thread::sleep(
+                crate::progress::busy::MIN_BUSY_INTERVAL + std::time::Duration::from_millis(50),
+            );
+            progress.sample(&sampler, &[1, 2]);
+            progress.decision()
+        };
+        // Pid 1 spins, pid 2 makes 5000 calls with no CPU: the tree's sums
+        // would read as work, the processes do not.
+        assert_eq!(
+            decide([(1_000_000, 0), (0, 5_000)]),
+            TimeoutDecision::TriggerDiagnosis
+        );
+        // Pid 2 computes and makes the calls.
+        assert!(matches!(
+            decide([(0, 0), (1_000_000, 5_000)]),
+            TimeoutDecision::ExtendDeadline(_)
+        ));
+    }
+
+    /// While the caller says the output is unknown (a process of the tree
+    /// stopped reporting), the evidence and its description say so instead
+    /// of reporting the bytes counted, which would read as the command
+    /// printing nothing; and the work the tree does still counts.
+    #[test]
+    fn unknown_output_is_described_as_unknown_never_as_no_output() {
+        let sampler = Scripted(Mutex::new(HashMap::from([(
+            1,
+            vec![io(0), io(400_000), io(800_000)],
+        )])));
+        let output = Arc::new(AtomicU64::new(0));
+        let unknown = Arc::new(AtomicBool::new(false));
+        let mut progress = TreeProgress::new(
+            ScoringConfig::default(),
+            Some(output.clone()),
+            Some(unknown.clone()),
+        );
+        progress.sample(&sampler, &[1]);
+        unknown.store(true, Ordering::Relaxed);
+        progress.sample(&sampler, &[1]);
+        progress.sample(&sampler, &[1]);
+        let evidence = progress.evidence().expect("evidence");
+        assert!(evidence.output_unknown, "{evidence:?}");
+        let description = progress.describe();
+        assert!(description.contains("output unknown"), "{description}");
+        assert!(!description.contains("bytes of output"), "{description}");
+        assert!(progress.is_progressing(), "{:?}", progress.decision());
     }
 }

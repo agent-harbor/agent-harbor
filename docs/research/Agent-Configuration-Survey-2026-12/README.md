@@ -15,7 +15,7 @@ Agent Harbor spec only, **M** the researcher's knowledge, not confirmed.
 | [Claude-Codex-Gemini-Qwen-Copilot.md](Claude-Codex-Gemini-Qwen-Copilot.md)                 | Claude Code 2.1.322, Codex CLI 0.169.0, Gemini CLI 0.68.0, Qwen Code, GitHub Copilot CLI                                                                                    |
 | [Cursor-OpenCode-Amp-Goose-Crush.md](Cursor-OpenCode-Amp-Goose-Crush.md)                   | Cursor CLI and Agents Window (renamed Grok Build on 2026-11-30), OpenCode 1.19.5 / 2, Amp, Goose 1.61.1, Crush 0.105.0                                                      |
 | [Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md](Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md) | Antigravity (agy 1.5.23), Grok Build (grok 1.0.77), Muse 1.4.15, ZCode 3.17.2, MiniMax Code 0.7.6, Kimi Code 2.5.3, and the cross-agent standards (AGENTS.md, Agent Skills) |
-| [Agent-Specific-Concepts.md](Agent-Specific-Concepts.md)                                   | Every agent above: concepts beyond the first design (SAC-AREQ4), which two or more agents share, and which only one has                                                     |
+| [Agent-Specific-Concepts.md](Agent-Specific-Concepts.md)                                   | Every agent above: concepts beyond the first design (SAC-REQ4), which two or more agents share, and which only one has                                                      |
 
 ## Concepts found, and how widely they are shared
 

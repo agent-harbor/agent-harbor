@@ -10,8 +10,8 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Deliver the Codex Cloud environment management required by CODEX-AREQ1 and CODEX-AREQ2.
-  :related_specs: [[file:../specs/Browser-Automation/Codex.md::### Authoritative requirements][Codex automation requirements]]
+  :initiative_goals: Deliver the Codex Cloud environment management required by CODEX-REQ1 and CODEX-REQ2.
+  :related_specs: [[file:../specs/Browser-Automation/Codex.md::### Requirements][Codex automation requirements]]
   :END:
 
 ** Executor table
@@ -32,7 +32,7 @@
     - The CLI has no environment write. Create, edit and publish are the web app's (=chatgpt.com/codex= settings). The expected shape, a draft version written and then published into a new ready version, is unverified until the web app's requests are captured.
     - Tasks: =codex cloud= and =codex apply= were removed on 2026-12-02 (=21e643d32e=). A cloud thread is started by =codex exec --cloud --env <ENV_ID>= or by ThreadService =Prewarm= with =environment_config_id= on =https://codex-cloud-backend.chatgpt.com=. A thread without a saved environment uses =asenvcfg_base= with repository overrides, so a launch needs no saved environment unless it needs a setup script or secrets.
     - Agent Harbor code to reuse: none. =crates/cloud-providers/src/codex.rs= holds only a start URL, and nothing depends on that crate. Electron's =adapters/chatgpt= drives ChatGPT chat, not Codex settings.
-    - Steps 8 and 9 of specs/Browser-Automation/Codex.md (=--codex-workspace=, =ah agent follow-cloud-task=) name a launch path the CLI no longer has. That belongs to CENV's replacement of =ah task='s =cloud-*= types and needs no change to CODEX-AREQ1 or CODEX-AREQ2.
+    - Steps 8 and 9 of specs/Browser-Automation/Codex.md (=--codex-workspace=, =ah agent follow-cloud-task=) name a launch path the CLI no longer has. That belongs to CENV's replacement of =ah task='s =cloud-*= types and needs no change to CODEX-REQ1 or CODEX-REQ2.
     - Next: capture, read-only, the requests the environment settings page sends, in a ChatGPT browser profile. Then create and edit one test environment in a test workspace. Prefer replaying those requests with the Codex login, as =ah-claude-cloud= does for Claude Code. Drive the page through the Electron host only where the requests are refused. Both steps need an account and profile the manager assigns.
 
 *** Operations, verified live (2026-12-16, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
@@ -57,7 +57,7 @@
 *** Deliverables
     - [X] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
       Operations identified and run on 2026-12-16 (notes above). An API-published install_script never runs; running it needs the onboarding-thread flow, not yet mapped.
-    - [X] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
+    - [X] Implement CODEX-REQ1 and CODEX-REQ2 in Agent Harbor's Codex Cloud automation layer.
       2026-12-16: =crates/ah-codex-cloud= (client, typed errors, login read and never refreshed; specs/Browser-Automation/Codex.md § Environment operations) and =ah cloud codex env list|show|create|update= (=crates/ah-cli/src/cloud/codex.rs=). Fixture-server tests pass (23); two falsifying mutations (no pending-draft check, a draft that rewrites =cwd=) each fail their test. The gated live test (=tests/live.rs=, =AH_TEST_REQUIRE_REAL_CODEX_CLOUD=1=) passed against Codex Cloud: create, publish to revision 2, list, edit the network policy, republish, other settings kept, delete. On arch (2026-12-16, =0102212bf1=): =ah-codex-cloud= 23 passed, 1 skipped (the gated live test); =ah-cli= =cloud::codex= unit tests 4 passed; the built =ah= ran both verification scenarios (below).
     - [X] Run both verification scenarios against Codex Cloud using a test environment. (Run by hand on 2026-12-16, see Verification runs; the entries below stay pending until a test file drives them.)
 

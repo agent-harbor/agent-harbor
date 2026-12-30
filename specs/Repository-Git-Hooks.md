@@ -207,8 +207,9 @@ Serves: RGH-REQ1.
   tree's `.pre-commit-config.yaml` with a pinned prek, and it never enters or
   evaluates a dev shell. Its checks take their tools from the environment the
   commit was started in. Inside the dev shell they have them. Outside it, they
-  fail closed on the first missing tool with the message "enter the
-  repository's dev shell and run the commit again". A missing or unreadable
+  fail closed on the first missing tool, and the launcher prints the command
+  that runs the git command again with the dev shell's tools (below). A missing
+  or unreadable
   configuration, and a pinned prek that is gone from the store, fail a
   blocking event by name. A `post-*` event only reports.
 - **A hooks directory that is no longer shared** (its linked worktrees were
@@ -224,30 +225,52 @@ Serves: RGH-REQ1.
 Serves: RGH-REQ1.
 
 ✓ Implemented: the installer writes it from the template and the rows, as
-below. ☐ Reprobuild's facet composition does not list the template yet. Its
-name, sha256 and configuration path, and Agent Harbor's state folder, are to
-be added to that section's list of launcher templates. Until then `repro
-health` reports each such launcher `warn` (closure rows unreadable) or
+below. ☐ Reprobuild's facet composition lists the earlier template and awaits
+the sha256 of the current one. Until a template is listed, `repro health`
+reports a launcher written from it `warn` (closure rows unreadable) or
 `not listed`, never `ok`.
 
-- **The template.** Its name is `agent-harbor-prek-v1`, and it is vendored as
-  `scripts/hooks/agent-harbor-prek-v1.sh`. It has two per-install lines: line
+- **The template.** Its name is `agent-harbor-prek-v2`, and it is vendored as
+  `scripts/hooks/agent-harbor-prek-v2.sh`. It has two per-install lines: line
   2, `# facet-config: <path>`, and `PREK=<store path>`. Its sha256, the one to
   be listed, is taken with those lines written as the placeholders
   `# facet-config: -` and `PREK=@PREK@`:
-  `65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de`. The
+  `0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943`. The
   one configuration path it may declare is `.pre-commit-config.yaml`.
   `scripts/hooks/pinned-launcher-lib.sh` holds the name, the sha256 and the
   configuration list. It also substitutes the template, reads the rows and
   checks a body. Nothing else restates these.
+- **The earlier template**, `agent-harbor-prek-v1` (sha256
+  `65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de`), stays
+  vendored and listed with its own rows and its own copy of them, and is never
+  written. A changed template is always a new name, never new sums for an old
+  one: every checkout of a user shares one copy of the rows, so an older and a
+  newer checkout would otherwise refuse each other's rows. Two checkouts that
+  share a hooks directory and hold different templates replace each other's
+  launcher, in either order; both launchers stay listed.
+- **A check's tool that is missing.** The launcher refuses the event and names
+  the check and the tool. For a commit and a push it prints the command that
+  runs the git command again with the dev shell's tools, alone on its line:
+  `cd '<folder>' && nix develop '<work tree>' -c git <commit or push> ...`. The
+  folder is the one git was started in, and the arguments git was given are to
+  be put in place of the dots. It prints the same where a check exited with
+  status 127. It runs nothing of this itself. It says in words to enter the dev
+  shell instead where the command could not work or would be the wrong one: any
+  other blocking event, no `flake.nix` tracked by git, or a path that holds
+  `#`, `?` or a control character. A `post-*` event only advises starting git
+  from the dev shell. A check whose `entry` is a path that does not exist is
+  named, with no such advice.
 - **A launcher as written** is the template with both lines substituted and
   every other byte unchanged. A checker accepts a body only when substituting
   the configuration path it declares and a listed store path for the host's
   system reproduces it byte for byte. It never parses the body.
 - **The closure rows** live in this repository, at
-  `hook-launchers/agent-harbor-prek-v1.closures`, in the facet composition's
+  `hook-launchers/agent-harbor-prek-v2.closures`, in the facet composition's
   format: one row per line, `<system> <prek version> <store path> <sha256>`.
-  The `<sha256>` is that of the launcher as written with that store path. There
+  The `<sha256>` is that of the launcher with that store path and its
+  configuration line left as `# facet-config: -`, so that one row serves every
+  configuration path the template lists. (The earlier template's rows hold the
+  sha256 of the launcher as written.) There
   is a row for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin` and
   `aarch64-darwin`, each naming the out path of this flake's `pkgs.prek` for
   that system as of the commit that added it. Rows are append-only. A prek
@@ -256,7 +279,7 @@ health` reports each such launcher `warn` (closure rows unreadable) or
 - **The installer's copy of the rows.** Agent Harbor's state folder is
   `${XDG_STATE_HOME:-$HOME/.local/state}/agent-harbor`. The installer keeps
   the rows it installs from at
-  `<state folder>/hook-launchers/agent-harbor-prek-v1.closures`. Its first
+  `<state folder>/hook-launchers/agent-harbor-prek-v2.closures`. Its first
   line is `# revision <commit>`, naming the commit its own checkout has at
   `HEAD`. The rest is the rows file as committed in that commit: an
   uncommitted edit of the rows file is not used. A checker reads only this
@@ -477,9 +500,10 @@ explicitly, and a refusal or failure fails the job.
 
 - `scripts/install-git-hooks.sh`;
 - the vendored `scripts/hooks/facet-dispatcher-v1.sh`, the bridge and the stub;
-- the pinned launcher's template `scripts/hooks/agent-harbor-prek-v1.sh`, its
+- the pinned launcher's templates `scripts/hooks/agent-harbor-prek-v2.sh` and
+  `scripts/hooks/agent-harbor-prek-v1.sh` (the earlier one), their
   library `scripts/hooks/pinned-launcher-lib.sh` and its closure rows
-  `hook-launchers/agent-harbor-prek-v1.closures`;
+  `hook-launchers/<template name>.closures`;
 - `scripts/hook_test_env.py`;
 - `scripts/nix-env.sh` (its hook path passes no `--accept-flake-config`);
 - `nix/devshell.nix` (`ah_install_prek_hooks`);

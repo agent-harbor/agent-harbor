@@ -11,7 +11,7 @@ last_updated: 2026-04-24
 
 > **WebUI design (2026-11-24).** The catalog's WebUI is the Feature Catalog
 > renderer of [Specialized-Spec-Renderers.md](Specialized-Spec-Renderers.md)
-> (SSR-AREQ9..SSR-AREQ13): a session's catalog opens in the right sidebar's
+> (SSR-REQ9..SSR-REQ13): a session's catalog opens in the right sidebar's
 > Specs tab with List, Graph and Milestones views and one detail, the
 > session's changes marked. That spec governs where it differs from the
 > sections below; it amends three of them: priority changes are written at

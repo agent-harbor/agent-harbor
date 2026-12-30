@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard timelinesearchoverlay usercard insturction -->
+<!-- cspell:words requirement requirements cardless coalesce coalesced coalescing Codex deuteranopia protanopia tritanopia monogram ux-home obscrures apprecaited achromatopsia activityfeed activitytimeline agentactivity branchinsertionpoint deletedcard editedcard feedbackrequestcard harnessactivitycards herocard llmrequestcard outputinspectionmodal plancard rancard readcard signifiers taskcompletedcard taskdetails thoughtcard usercard insturction -->
 
 # The activity feed (the central column's GUI view) — design brief
 
@@ -17,18 +17,18 @@ human-factors rules, evaluation criteria),
 
 **Implements:**
 [Activity-Feed-Presentation.md](../../Activity-Feed-Presentation.md)
-(AFP-AREQ1..AFP-AREQ6: hiding, coalescing, merging, the GUI styles, the patterns
+(AFP-REQ1..AFP-REQ6: hiding, coalescing, merging, the GUI styles, the patterns
 adopted from Claude Code and Grok),
-[TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
+[TDP-REQ22](../../WebUI-Task-Details-Page.md#tdp-req22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)
 (question rows at the top),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
+[TDP-REQ23](../../WebUI-Task-Details-Page.md#tdp-req23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (cardless feed, model-family avatar, one background, quiet scrollbars),
-[TDP-AREQ25](../../WebUI-Task-Details-Page.md#tdp-areq25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)
+[TDP-REQ25](../../WebUI-Task-Details-Page.md#tdp-req25-the-feed-follows-new-content-only-while-it-is-at-the-bottom)
 (follow mode, Jump to latest), the model names note under
-[TDP-AREQ24](../../WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
+[TDP-REQ24](../../WebUI-Task-Details-Page.md#tdp-req24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons),
 the Activity Card Types, Hero Card, Card Control Box, Forking and Timeline
 Search of [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-page),
-[Activity-View-Fidelity.md](../../Activity-View-Fidelity.md) (AFID-AREQ1..7),
+[Activity-View-Fidelity.md](../../Activity-View-Fidelity.md) (AFID-REQ1..7),
 file links of [Clickable-Identifiers.md](../../Clickable-Identifiers.md), and
 the operator's direction of 2026-11-21 (verbatim in
 `~/wt/.tmp-ux-home/design-campaign.md`): the model is not a row of its own
@@ -73,12 +73,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
    open question or approval is findable in under 2 s of scanning.
 3. **Dig in**: expand a coalesced group, a clamped output, a thought, a
    hidden-event run, open the full output or the diff, open the LLM request
-   in LLM (AFP-AREQ1: everything collapsed can be expanded).
+   in LLM (AFP-REQ1: everything collapsed can be expanded).
 4. **Follow live**: watch a running turn without the view jumping; scroll up
-   without being pulled back (TDP-AREQ25).
+   without being pulled back (TDP-REQ25).
 5. **Branch or edit**: branch from a point between rows, or edit an earlier
    instruction to fork (PRD Forking Behavior, Edit-to-Branch).
-6. **Change the GUI style**: Executive, Compact, Detailed, Full (AFP-AREQ4),
+6. **Change the GUI style**: Executive, Compact, Detailed, Full (AFP-REQ4),
    keeping the reading position.
 
 ## 2. Elements and states
@@ -183,7 +183,7 @@ events spends 640 px on the same name.
   own** mark on its rows; a sub-agent on the same model shows the same glyph
   with the sub-agent's colour cue (FEED-6). Model attribution is per event
   (the model that produced it, else the session's model), never a
-  hard-coded name (TDP-AREQ24 model names). In `claude_code_all_events`
+  hard-coded name (TDP-REQ24 model names). In `claude_code_all_events`
   today the messages say "Fable 5.1", the tool cards "Sonnet 4.5" and the
   card's indicator "Sonnet 4.5": the capture must show one consistent,
   correct attribution.
@@ -201,29 +201,29 @@ row's bounding box (`~/wt/.tmp-ux-home/dc-center/measure-feed.mjs`).
 
 | Kind (component)                                                                                                                      | Spec                                   | Today at 1280                                                                       |
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------- |
-| Hidden-event marker `· N hidden ·` (`ActivityHiddenMarker`)                                                                           | AFP-AREQ2                              | 21 px; 11 px text at `text-muted/80`                                                |
-| Technical row (`ActivityTechnicalRow`, Full style)                                                                                    | AFP-AREQ2, AREQ4                       | ~20 px; 11 px mono, muted                                                           |
-| Coalesced group header `● Read 4 files · a, b, +2 ▸` (`ActivityGroupHeader`)                                                          | AFP-AREQ3                              | 32 px                                                                               |
-| Turn summary (Executive style) `Worked 2m · read 6 files · …`                                                                         | AFP-AREQ4                              | 32 px (same header)                                                                 |
-| Thought stub `✻ Thinking ⎿ … +N lines (show all)` (`ActivityCompactRow`)                                                              | AFP-AREQ5                              | 72–84 px (three lines: title, stub, show all)                                       |
-| Compact tool row `● Read(path) ⎿ 4 output lines … +N lines`                                                                           | AFP-AREQ5                              | 116–132 px                                                                          |
+| Hidden-event marker `· N hidden ·` (`ActivityHiddenMarker`)                                                                           | AFP-REQ2                               | 21 px; 11 px text at `text-muted/80`                                                |
+| Technical row (`ActivityTechnicalRow`, Full style)                                                                                    | AFP-REQ2, AREQ4                        | ~20 px; 11 px mono, muted                                                           |
+| Coalesced group header `● Read 4 files · a, b, +2 ▸` (`ActivityGroupHeader`)                                                          | AFP-REQ3                               | 32 px                                                                               |
+| Turn summary (Executive style) `Worked 2m · read 6 files · …`                                                                         | AFP-REQ4                               | 32 px (same header)                                                                 |
+| Thought stub `✻ Thinking ⎿ … +N lines (show all)` (`ActivityCompactRow`)                                                              | AFP-REQ5                               | 72–84 px (three lines: title, stub, show all)                                       |
+| Compact tool row `● Read(path) ⎿ 4 output lines … +N lines`                                                                           | AFP-REQ5                               | 116–132 px                                                                          |
 | Agent message (`ThoughtCard` as message)                                                                                              | PRD THOUGHT card                       | 67 px for 1 line, 90 px for 2 lines (32 px of it the model-name header)             |
 | User / operator message (`UserCard`)                                                                                                  | PRD YOU WROTE                          | 108 px for 2 lines (header 32 + text + an empty 20 px status row)                   |
-| Command run (`RanCard`): `$ cmd` box, output box, `Inspect · 62B • 2 lines` row                                                       | PRD RAN, AFP-AREQ3b                    | 138 px (1 output line), 158 (2), 178–218 (4+)                                       |
+| Command run (`RanCard`): `$ cmd` box, output box, `Inspect · 62B • 2 lines` row                                                       | PRD RAN, AFP-REQ3b                     | 138 px (1 output line), 158 (2), 178–218 (4+)                                       |
 | File edit (`EditedCard`), 1 file                                                                                                      | PRD EDITED                             | 80 px                                                                               |
 | File read list (`ReadCard`), file delete (`DeletedCard`)                                                                              | PRD READ, DELETED                      | header 32 + one 24 px line per file                                                 |
-| Sub-agent (`ActivitySubAgentRow`) `● Agent(task) ⎿ Done (4 tool uses · 2s)` + report                                                  | AFP-AREQ5                              | 88–148 px                                                                           |
+| Sub-agent (`ActivitySubAgentRow`) `● Agent(task) ⎿ Done (4 tool uses · 2s)` + report                                                  | AFP-REQ5                               | 88–148 px                                                                           |
 | Sub-agent / delegation / orchestration cards (`HarnessActivityCards`)                                                                 | PRD, AFID                              | card per event, emoji type labels (`🤖`, `📡`, `🎯`)                                |
 | Plan / todo (`PlanCard`) `○ ● ✓`                                                                                                      | PRD PLAN, AFID                         | header + one line per entry                                                         |
 | Task completed (`TaskCompletedCard`)                                                                                                  | PRD TASK COMPLETED                     | header + markdown                                                                   |
-| LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-AREQ7, AFP-AREQ2                   | technical; card in the Full style                                                   |
-| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-AREQ22, Agent-Feedback             | card with choices / free text / answered                                            |
+| LLM request (`LlmRequestCard`), "Open in LLM"                                                                                         | LTV-REQ7, AFP-REQ2                     | technical; card in the Full style                                                   |
+| Question inline (`AgentQuestionCard`; it replaced the removed `FeedbackRequestCard`)                                                  | TDP-REQ22, Agent-Feedback              | card with choices / free text / answered                                            |
 | Approvals (`ApprovalRequestCard`, `SudoApprovalCard`, `DomainApprovalCard`, `LoginRequiredCard`), `SuggestionCard`, `BudgetPauseCard` | Agent-Feedback, Spend-Circuit-Breakers | cards; **no stories**                                                               |
 | Starting point (`StartingPointCard`, the feed's `leading`)                                                                            | Session-Starting-Points                | card above the first row                                                            |
 | Hero (the active row, `HeroCard` wrapper)                                                                                             | PRD Hero Card                          | running bullet (no left accent), elapsed and Stop on hover                          |
 | Branch insertion point (`BranchInsertionPoint`) and fork state                                                                        | PRD Forking                            | hover line "Branch here"; dimmed rows with a "Forked" badge; "Fork Point" separator |
-| Conversation turn (a `user_input`, message or `conversation_note` event; `ConversationFeed`, home page and chat history)              | WHOME, TDP-AREQ17, FEED-41             | the user bubble, agent prose or system divider                                      |
-| Plain row (`ActivityPlainRow`, a lone diff)                                                                                           | AFP-AREQ3b                             | ~32–48 px                                                                           |
+| Conversation turn (a `user_input`, message or `conversation_note` event; `ConversationFeed`, home page and chat history)              | WHOME, TDP-REQ17, FEED-41              | the user bubble, agent prose or system divider                                      |
+| Plain row (`ActivityPlainRow`, a lone diff)                                                                                           | AFP-REQ3b                              | ~32–48 px                                                                           |
 
 Requirements per kind (all styles):
 
@@ -236,23 +236,23 @@ Requirements per kind (all styles):
   it without a height change; the empty status row of today (20 px under
   every confirmed user message) is gone. Edit-to-branch appears on hover
   and focus only (FEED-46).
-- **FEED-21 Thoughts.** A thought is a one-line stub at Default (AFP-AREQ5:
+- **FEED-21 Thoughts.** A thought is a one-line stub at Default (AFP-REQ5:
   "thinking as a one-line stub"): a thought glyph, the first sentence
   truncated with an ellipsis, and the expand affordance **on the same line**
   (`+N lines`), not a second "show all" line. Expanded, it is muted prose
   (`--text-secondary`), visibly distinct from the agent's messages (italic,
   colour or a thought glyph), never mistaken for a message.
-- **FEED-22 Tool calls.** One header line per call (AFP-AREQ5): a state
+- **FEED-22 Tool calls.** One header line per call (AFP-REQ5): a state
   bullet or glyph (running, done, failed), the tool's verb and its subject
   (`Read src/lib.rs`, `Grep 'pub fn' src`, `Bash cargo test`), optional
   muted detail right-aligned (`120 lines`, `2.1 s`). An absolute workspace
   path is shown relative to the workspace (`/workspace/claude_code_all_events/src/utils.rs`
   reads `src/utils.rs`; full path in the tooltip). At Default a tool with
   output shows at most its first lines under a `⎿`-style result connector
-  (≤ 4 lines; AFP-AREQ5 clamps) with `… +N lines` on the last shown line or
+  (≤ 4 lines; AFP-REQ5 clamps) with `… +N lines` on the last shown line or
   the result line, never on a line of its own when there is room.
 - **FEED-23 Commands and shell pipelines.** A command is shown exactly once
-  (AFP-AREQ3b): today `claude_code_all_events` shows the same `printf …`
+  (AFP-REQ3b): today `claude_code_all_events` shows the same `printf …`
   as a `RanCard` and again as a compact `Bash(printf …)` row; this fails.
   The command line uses the unified command display (PRD RAN card): command
   names coloured by exit status (success, error, skipped muted, running
@@ -276,7 +276,7 @@ Requirements per kind (all styles):
 - **FEED-26 Edits and inline diffs.** A file edit is one line at Default:
   a pen glyph, the path (clickable: opens the file's diff in the Code tab),
   and `+A −D` in success / error colour **and** with the `+`/`−` signs.
-  A run of edits coalesces (AFP-AREQ3: `Edited 3 files · +42 −7 · names`)
+  A run of edits coalesces (AFP-REQ3: `Edited 3 files · +42 −7 · names`)
   at Default; at Detailed each edit is its own row with an inline diff
   preview (`task-details-cards-editedcard--with-diff-preview`) of at most
   12 lines and `+N lines`. The inline diff uses the same diff tokens as the
@@ -286,7 +286,7 @@ Requirements per kind (all styles):
 - **FEED-27 Reads, searches, deletes.** Same one-line grammar as FEED-22;
   a read shows its line range (`lines 50–100`) as muted detail; a delete is
   marked by a glyph and the word "Deleted", not only red.
-- **FEED-28 Coalesced groups.** A group header is one line (AFP-AREQ3):
+- **FEED-28 Coalesced groups.** A group header is one line (AFP-REQ3):
   bullet with the members' combined state, title (`Read 4 files`), the
   subjects (`auth.rs, session.rs, +2`), right-aligned `N failed` in error
   colour when any failed, total duration when ≥ 1 s, and a disclosure
@@ -296,7 +296,7 @@ Requirements per kind (all styles):
 - **FEED-29 Hidden-event markers.** `· N hidden ·` is one quiet line
   ≤ 20 px, centred or aligned with the rows' text, keyboard-focusable, with
   ≥ 4.5:1 text (today `text-muted/80` at 11 px fails). The row menu's
-  "Show hidden events here (N)" (AFP-AREQ2) exists on every row that has a
+  "Show hidden events here (N)" (AFP-REQ2) exists on every row that has a
   hidden run after it.
 - **FEED-30 Technical rows** (Full style, or revealed) are one line ≤ 20 px
   each, monospace, muted but ≥ 4.5:1, never styled like an authored event.
@@ -319,14 +319,14 @@ Requirements per kind (all styles):
   buttons (≥ 32 px high) and its free-text input visibly an input. Answered,
   it collapses to one line `Answered: <choice>` in the answerer's author
   colour. It is consistent with the question rows at the top of the column
-  ([feedback.md](feedback.md), TDP-AREQ22): same label words, same warning
+  ([feedback.md](feedback.md), TDP-REQ22): same label words, same warning
   hue.
 - **FEED-34 Task completed.** A completion summary is a message with a
   success cue (a check glyph and the word "Done" or "Completed"), never a
   saturated green block.
 - **FEED-35 LLM requests** (Full style, or a technical reveal) are one
   line: model mark, `N in / M out`, duration, and "Open in LLM" as a
-  hover action or link (LTV-AREQ7). Today `unknown 0 in / 0 out` with a 🔮
+  hover action or link (LTV-REQ7). Today `unknown 0 in / 0 out` with a 🔮
   emoji has been seen: an unknown model shows the fallback monogram and the
   word "unknown model" in the tooltip, never an emoji.
 - **FEED-36 Orchestration and harness events** (Manager sessions:
@@ -345,10 +345,10 @@ Requirements per kind (all styles):
   cue (a running bullet, never a left accent (Design-System.md, "Borders", rule 7)) and shows elapsed time and
   Stop on hover or focus; it never adds a row of chrome. One turn-level
   "working" line with the elapsed time is allowed at the end of the feed
-  while the agent works (AFP-AREQ5), ≤ 24 px.
+  while the agent works (AFP-REQ5), ≤ 24 px.
 - **FEED-39 Fork insertion point.** Between top-level rows, hovering (or
   focusing with the keyboard) reveals a "Fork here" line with the fork
-  glyph (TDP-AREQ7 naming, 2026-11-18); it overlays the gap and moves no row
+  glyph (TDP-REQ7 naming, 2026-11-18); it overlays the gap and moves no row
   (no layout shift ≥ 1 px). Clicking it moves the Instructions Card to that
   point (FEED-40). Never inside a row: a question with its choices,
   form and Send is one row, and an Executive turn's unfolded events are
@@ -368,7 +368,7 @@ Requirements per kind (all styles):
   instructions composer would fall off the screen, it sticks to either the
   top or the bottom of the screen depending in which direction the fork
   point is"; FST-B-57 in [activity-feed-gui.md](activity-feed-gui.md);
-  TDP-AREQ7). Inline it has no label, only its × at the top right; stuck to the top or bottom edge its
+  TDP-REQ7). Inline it has no label, only its × at the top right; stuck to the top or bottom edge its
   header strip reads "Fork Instructions · from HH:MM ↑/↓" (CARD-36 in
   [instruction-card.md](instruction-card.md)). Dismissing it (the card's ×,
   inline or in the strip, or Esc in the composer) restores every row and returns the card to
@@ -391,20 +391,20 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
 
 ### 2.4 GUI styles
 
-- **FEED-43** Each GUI style of AFP-AREQ4 (ETS-AREQ1) produces a visibly
+- **FEED-43** Each GUI style of AFP-REQ4 (ETS-REQ1) produces a visibly
   different and intentional feed on the same recording
   (`components-taskdetails-activityfeed--<recording>-<style>`): Executive
   has one closing message and one work line per turn; Compact has groups and
   clamps; Detailed has a row per call, longer clamps and `· N hidden ·`
   markers; Full shows technical rows inline. No style shows the same fact
-  twice (AFP-AREQ3b).
+  twice (AFP-REQ3b).
 - **FEED-44** The style control is the view switch's `[[E] GUI]` box
-  (ETS-AREQ2 owns its look, menu, `⌥V`/`Alt+V` key and accessible names;
+  (ETS-REQ2 owns its look, menu, `⌥V`/`Alt+V` key and accessible names;
   its placement is in [instruction-card.md](instruction-card.md)), never a
-  native `<select>`. "Save as default" (ETS-AREQ3) appears only when the
+  native `<select>`. "Save as default" (ETS-REQ3) appears only when the
   style differs from the saved one.
 - **FEED-45** Changing the style keeps the row at the top of the viewport
-  in place (± 4 px) and never scrolls to the bottom (AFP-AREQ4).
+  in place (± 4 px) and never scrolls to the bottom (AFP-REQ4).
 
 ### 2.5 Hover actions, selection and anchors
 
@@ -416,7 +416,7 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
   appear without moving any text (0 px layout shift), have ≥ 24 × 24 px
   targets, and use the shared icon-button states (§6).
 - **FEED-47** Right click on a row opens the same menu at the pointer
-  (AFP-AREQ2); the menu uses the shared popup surface (WUI-AREQ2) and is
+  (AFP-REQ2); the menu uses the shared popup surface (WUI-REQ2) and is
   fully keyboard operable (arrows, Enter, Escape returns focus to the row).
 - **FEED-48** Keyboard focus on a row (the feed's arrow-key navigation) is a
   visible focus ring (3 px `--focus-ring-width`, 6 px in large-screen
@@ -434,7 +434,7 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
   rows; the row's height grows only downward. A running tool shows a
   running state (pulsing bullet or spinner) that stops with
   motion off (Design-System.md § Motion) (a static "running" glyph remains).
-- **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
+- **FEED-51** Follow mode (TDP-REQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
   of paused follow is **Jump to latest**: a 32 px round icon button (a
   down arrow, no text label) in the feed's bottom-right corner, 12 px above
@@ -461,7 +461,7 @@ false })`, `ActivityFeed`'s `conversation`). A message or user row whose
 ### 2.7 Sticky elements
 
 - **FEED-53** At most these are sticky in the column: the question rows at
-  the top (TDP-AREQ22, at most three rows ≤ 32 px each, plus the paging
+  the top (TDP-REQ22, at most three rows ≤ 32 px each, plus the paging
   header), Jump to latest in the bottom-right corner, and the instruction card below the
   column. No row header, author label or date divider is sticky unless a
   style documents it and it is ≤ 24 px.
@@ -521,7 +521,7 @@ the gap to the next row.
   default Compact style, measured today): `claude_code_all_events` 3148 px,
   `codex_all_events` 3850 px, `webui_feed_coverage` 1580 px. Each style
   shall reach **≤ 65 %** of today (≤ 2046, ≤ 2502, ≤ 1027 px), target
-  ≤ 55 %, with every fact of today still reachable (AFP-AREQ1).
+  ≤ 55 %, with every fact of today still reachable (AFP-REQ1).
 - **FEED-60** Message header overhead: an agent message has **0 extra
   rows** over its text (the mark sits in the first line's box). A human
   message may show the author's name inline on the first line; a separate
@@ -585,7 +585,7 @@ the gap to the next row.
 - **FEED-72** UI boundaries that carry meaning (code block edges if any,
   input borders in question cards, the focus indicator, the selected-row
   outline) pass 3:1; decorative separators may be quieter but no row
-  boundary relies on a border alone (TDP-AREQ23 one background).
+  boundary relies on a border alone (TDP-REQ23 one background).
 - **FEED-73** No hard-coded hues in feed components (`cyan-400`,
   `purple-300/70`, `orange-500/20`, `bg-red-900/20`, `border-white/[0.1]`):
   tokens only (WebUI-Design-Brief token usage). The pipe byte counts
@@ -608,13 +608,13 @@ the gap to the next row.
 - **FEED-77** Whole-row click (select / focus) must not fire when the user
   selects text or clicks a link or button inside the row.
 - **FEED-78** Keyboard: Tab enters the feed; ↑/↓ move between rows, Enter
-  expands, `.` or Shift+F10 opens the row menu, Ctrl+F / `/` opens timeline
-  search (`task-details-timelinesearchoverlay--*`), matches are highlighted
-  with a token, Escape closes. The status bar lists these (TDP-AREQ21).
+  expands, `.` or Shift+F10 opens the row menu, Ctrl+F / `/` opens the
+  session search ([activity-feed-gui.md](activity-feed-gui.md) FST-B-58).
+  The status bar lists these (TDP-REQ21).
 - **FEED-79** Motion: expand/collapse ≤ 150 ms, no animation of row
   heights under reduced motion; no infinite animation except the running
   indicator, which stops under reduced motion and while the TUI view is
-  shown (TDP-AREQ15).
+  shown (TDP-REQ15).
 
 ## 7. Themes
 
@@ -663,7 +663,7 @@ the gap to the next row.
 ### `feed` (the primary group for this brief)
 
 The **capture set** is the three reference recordings, replayed by the
-Storybook stand-ins (AFP-AREQ6):
+Storybook stand-ins (AFP-REQ6):
 
 | Recording                | GUI story                                       | Also                                                                                       |
 | ------------------------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -673,7 +673,7 @@ Storybook stand-ins (AFP-AREQ6):
 
 Plus `pages-taskdetails--recorded-feed-runs-gui` and
 `components-taskdetails-activityfeed--feed-runs-{summary,default,detailed,everything}`
-(runs, failures inside runs, gaps: AFP-AREQ3).
+(runs, failures inside runs, gaps: AFP-REQ3).
 
 - Page stories: sizes 900, 1280, 1600, 1920 × dark, light, at three scroll
   positions (top, middle, bottom: the capture tool needs a scroll-fraction
@@ -703,7 +703,8 @@ Row-kind stories (1280, dark and light, each at its default story width):
 - `task-details-herocard--{running,docked-running,docked-completed,long-elapsed-time,without-stop-button}`
 - `task-details-activitytimeline--complete-activity-feed`
 - `components-agentactivity--{mixed-activity-types,empty-activity,long-content,activity-with-overflow}`
-- `task-details-timelinesearchoverlay--{active-with-matches,no-matches,many-matches}`
+- `components-taskdetails-activityfeed--session-search-{matches,no-matches,match-in-collapsed-group,bad-regex}`
+  (FST-B-58)
 - `task-details-outputinspectionmodal--{long-output,mixed-stdout-stderr}`
   (also in `popups`)
 - Live behaviour: `pages-taskdetails--streaming-feed` (its play scrolls

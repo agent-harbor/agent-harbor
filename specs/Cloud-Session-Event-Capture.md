@@ -24,9 +24,9 @@ Both cloud coding adapters and `ah ask` web-chat automations support two entry m
    and transition seamlessly into the live event stream without duplicating events or disturbing
    the remote session.
 
-## Authoritative Requirements
+## Requirements
 
-### CACP-AREQ1: Canonical real-time event stream across all cloud coding providers `[status:approved]`
+### CACP-REQ1: Canonical real-time event stream across all cloud coding providers `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -52,7 +52,7 @@ _Observed by:_ for each provider, a live (or fixture-replayed) cloud session emi
 `GET /api/v1/sessions/{id}/events` SSE; the WebUI task details view renders tool calls, assistant
 text, diffs, and terminal status from those SSE events with no provider-specific frontend branch.
 
-### CACP-AREQ2: Start new sessions and attach to existing sessions `[status:approved]`
+### CACP-REQ2: Start new sessions and attach to existing sessions `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -76,7 +76,7 @@ _Observed by:_ starting a session via `session/new` streams events from turn 0; 
 messages and tool events in order, emits newly arriving live events without duplicates, and leaves
 the remote session running undisturbed.
 
-### CACP-AREQ3: API-first capture with Electron/CDP browser automation fallback `[status:approved]`
+### CACP-REQ3: API-first capture with Electron/CDP browser automation fallback `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -96,7 +96,7 @@ browser; a provider configured for or falling back to Electron/CDP attaches a hi
 page via `automation-rpc.ts`, streams typed activity events over JSON-RPC notifications, and hands
 off via CDP remote view when login expires.
 
-### CACP-AREQ4: Append-only wire compatibility and explicit fidelity reporting `[status:approved]`
+### CACP-REQ4: Append-only wire compatibility and explicit fidelity reporting `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -118,7 +118,7 @@ indices; injecting a browser selector failure or HTTP 401 into a capture adapter
 degraded-fidelity `SessionActivityObservation` (or `LoginRequired`), falls back cleanly to the next
 available tier without crashing the session, and emits zero synthetic `ToolUse`/`FileEdit` events.
 
-### CACP-AREQ5: Resumable cursor, idempotent deduplication, and single-observer fanout `[status:approved]`
+### CACP-REQ5: Resumable cursor, idempotent deduplication, and single-observer fanout `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -137,7 +137,7 @@ writes each event once into `events.ahr`; connecting three concurrent SSE client
 `GET /api/v1/sessions/{id}/events` spawns exactly one upstream capture loop and delivers the exact
 same ordered event sequence to all three clients.
 
-### CACP-AREQ6: Uniform bidirectional control alongside live capture `[status:approved]`
+### CACP-REQ6: Uniform bidirectional control alongside live capture `[status:approved]`
 
 _Source: operator, 2026-12-17, R90._ ☐ Not implemented.
 
@@ -388,11 +388,11 @@ back and records the tier restoration.
 
 ## Related Documents
 
-- [Cloud-Environments.md](Cloud-Environments.md) — `CENV-AREQ1..6`, `CloudService` trait and 5-provider setup/launch/poll lifecycle.
+- [Cloud-Environments.md](Cloud-Environments.md) — `CENV-REQ1..6`, `CloudService` trait and 5-provider setup/launch/poll lifecycle.
 - [Session-Events.md](Session-Events.md) — unified `SessionEvent` bus and consumer fanout.
 - [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — `events.ahr` binary recording format and local observer fusion.
 - [REST-Service/API.md](REST-Service/API.md) — `GET /api/v1/sessions/{id}/events` SSE and history endpoints.
-- [ACP.md](ACP.md) — `session/new`, `session/load`, and provider sessions as ACP agents (`CLD-AREQ20`).
+- [ACP.md](ACP.md) — `session/new`, `session/load`, and provider sessions as ACP agents (`CLD-REQ20`).
 - [Browser-Automation/README.md](Browser-Automation/README.md) — Electron-hosted Chromium, `automation-rpc.ts`, and CDP screencast handoff.
 - [3rd-Party-Agents/Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md) — 5-provider capability matrix and API-vs-browser division of labor.
-- [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) — `CLD-AREQ20` (`ah acp agent claude-web` and `ah acp agent chat`).
+- [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md) — `CLD-REQ20` (`ah acp agent claude-web` and `ah acp agent chat`).

@@ -6,13 +6,13 @@
   :next_steps: ASC1 to ASC4 are completed; ASC2, ASC3 and ASC4 (the restore, `enable --from-vault`) are on agents once the driver lands branch `acc-a` through the landing queue. ASC5 is the manager's: landing through infra and agent-upgrades, the operator-supervised data fix for the two accounts, and telling MRP16 the record exists.
   :last_updated: 2026-11-17
   :current_milestone: ASC5
-  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `account-A` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `account-B` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-AREQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
+  :executive_summary: The operator found on 2026-11-15 that an account the provider suspended for an expired payment could not be taken out of use with a reason, nor put back with one command. `account-A` (payment renewed) has sealed objects in the vault but is in no device registry, so nothing could enable it; `account-B` (payment expired now) shows as `active` in `ah accounts list`. This plan adds the structured, synchronised standing record (state, detail, since, source, actor), the two verbs `ah accounts disable` and `ah accounts enable` (also on `ah credentials`), and the restore path `enable --from-vault`. It is the operator source of MAS-REQ8; the automatic sources and the selection exclusion stay in MRP16 of the Model-Access plan, which now reuses this record.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Disabling an account records why, enabling clears it, both from one short command, on every device and in the hub's database; an account whose objects are in the vault but in no registry is re-registered by one command without acquiring anything again; list, show and the REST picker never present a non-active account as available.
-  :related_specs: [[file:../specs/Account-Onboarding.md][Account-Onboarding.md]] (the verbs, the record and the restore path, milestones OB9 to OB11), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (the same verbs on ah credentials), [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-AREQ8, MAS-INV30, MAS-INV29), [[file:../specs/Vault-Account-Credentials-Operations.md][Vault-Account-Credentials-Operations.md]] (the vault objects and sync), [[file:../issues/2026-11-15-account-standing-has-no-recorded-reason.org][the standing issue]]
+  :related_specs: [[file:../specs/Account-Onboarding.md][Account-Onboarding.md]] (the verbs, the record and the restore path, milestones OB9 to OB11), [[file:../specs/CLI/credentials.md][CLI/credentials.md]] (the same verbs on ah credentials), [[file:../specs/Credentials-Management.md][Credentials-Management.md]] (MAS-REQ8, MAS-INV30, MAS-INV29), [[file:../specs/Vault-Account-Credentials-Operations.md][Vault-Account-Credentials-Operations.md]] (the vault objects and sync), [[file:../issues/2026-11-15-account-standing-has-no-recorded-reason.org][the standing issue]]
   :END:
 
   The specs are the authority; this file is the delivery ledger and defines no
@@ -22,7 +22,7 @@
 
   *What exists today (read 2026-11-15).* =ah accounts= has add, list, show, rotate and
   remove; =ah credentials= has retire, remove, merge, verify, reauth, pull and the host-local
-  free-text =note= (RLP-AREQ7). Neither has enable or disable. =AccountStatus= is only
+  free-text =note= (RLP-REQ7). Neither has enable or disable. =AccountStatus= is only
   =active=, =inactive=, =expired=, =error=, =retired=: no reason, no since-time, no source.
   =ah credentials retire= removes the secret from every device, which is the opposite of a
   disable. The vault holds =credentials/vault/objects/acct_account-A_claude.json= and
@@ -393,7 +393,7 @@
 * Notes
 ** 2026-11-15 (manager)
    - The operator asked for the two commands on 2026-11-15, preferring =ah accounts= as the
-     front door; this plan specifies and builds them. The reason set is the MAS-AREQ8 state
+     front door; this plan specifies and builds them. The reason set is the MAS-REQ8 state
      set; =--reason= takes the state name.
    - =account-A= is not a Pro (lower-limit) account, so no cap concern follows from
      re-enabling it.

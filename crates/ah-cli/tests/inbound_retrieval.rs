@@ -643,6 +643,7 @@ fn test_a_stall_evidence_pointer_resolves_through_the_cli() {
         syscalls: Some(1),
         io_bytes: 0,
         output_bytes: 0,
+        output_unknown: false,
         window_ms: 1_640,
     });
     let mut root = ProcessInfo::new(4242);

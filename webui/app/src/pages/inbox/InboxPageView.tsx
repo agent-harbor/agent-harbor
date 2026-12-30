@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The inbox page, `/inbox` (specs/WebUI-PRD.md, WINBOX-AREQ1), reached from
+ * The inbox page, `/inbox` (specs/WebUI-PRD.md, WINBOX-REQ1), reached from
  * the bell's list ("Show all"): every waiting item as a card in the browse
  * page's card list (the workspace index's), in the server's order, in the
  * task page's shell. Focusing a card (a click, j / k, the arrows) or a click
@@ -14,7 +14,18 @@
  * Renders from its ViewModel only.
  */
 
-import { Match, Show, Switch, createEffect, createMemo, onCleanup, type JSX } from 'solid-js';
+import {
+  Match,
+  Show,
+  Switch,
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  untrack,
+  type JSX,
+} from 'solid-js';
 import { PriorityChip, WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
 import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
@@ -34,6 +45,7 @@ import {
 } from '../../components/browse-page/CardList';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { indexingText } from '../../components/common/InboxNavigation';
+import { InboxIndicators } from '../../components/inbox/InboxIndicators';
 import { InboxCardBody, InboxPeek } from './InboxCardBody';
 import type { InboxCard, InboxPageVM } from './inbox-page-vm';
 
@@ -98,6 +110,8 @@ function ItemCard(props: { card: InboxCard; vm: InboxPageVM }): JSX.Element {
             <span class="flex-none font-mono text-xs text-muted">{onServer(server())}</span>
           )}
         </Show>
+        {/* The originating session and the tags (INBP-17). */}
+        <InboxIndicators item={item()} search={vm.search()} onSearch={vm.openSearch} />
         <span class="ms-auto flex flex-none items-center gap-1">
           {/* Peek shows a session's latest activity; an item no session raised has none. */}
           <Show when={sessionItem()}>
@@ -211,6 +225,7 @@ function FocusedItem(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
           )}
         </Show>
       </h2>
+      <InboxIndicators item={item()} search={vm.search()} onSearch={vm.openSearch} />
       <InboxExplanation vm={vm} card={props.card} />
       <Show when={item().question}>
         {question => <Markdown source={question()} class="text-sm" />}
@@ -250,6 +265,60 @@ function InboxExplanation(props: { vm: InboxPageVM; card: InboxCard }): JSX.Elem
 export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
   const vm = props.vm;
   const total = () => vm.cards().filter(card => card.waiting).length;
+  let searchField: HTMLInputElement | undefined;
+  // The field's text: applied to `?q=` as typed (150 ms) and on Enter (INBP-14).
+  const [typed, setTyped] = createSignal(vm.search());
+  // The search the field itself last applied: its echo through the URL is not
+  // an outside change.
+  let applied = vm.search();
+  // The URL changed from outside the field (a pill, Clear search, the
+  // browser's Back): the field follows. Only a change of the search itself
+  // re-syncs the field, never the field's own keystrokes, and the echo of the
+  // field's own commit is skipped, so text typed while the debounce runs, or
+  // after it applied, is never reset.
+  let debounce: ReturnType<typeof setTimeout> | undefined;
+  createEffect(
+    on(
+      () => vm.search(),
+      query => {
+        if (query === applied) return;
+        if (debounce) {
+          clearTimeout(debounce);
+          debounce = undefined;
+        }
+        applied = query;
+        if (query !== untrack(typed).trim()) setTyped(query);
+      },
+      { defer: true },
+    ),
+  );
+  const applyTyped = (text: string) => {
+    if (debounce) clearTimeout(debounce);
+    debounce = undefined;
+    const query = text.trim();
+    if (query !== vm.search()) {
+      applied = query;
+      vm.setSearch(text);
+    }
+  };
+  onCleanup(() => debounce && clearTimeout(debounce));
+  const countText = () => {
+    if (!vm.searchActive()) {
+      const count = total();
+      return format(tn('{$count} waiting', '{$count} waiting', { count }));
+    }
+    const { index, total: matching } = vm.walkPosition();
+    return index > 0
+      ? format(
+          t({
+            comment: "index is the focused card's place among the cards matching the search",
+          })`${index} of ${matching} matching`,
+        )
+      : (() => {
+          const count = matching;
+          return format(tn('{$count} matching', '{$count} matching', { count }));
+        })();
+  };
   const indexing = createMemo(() => (vm.loaded() ? indexingText(vm.completeness()) : null));
   const cardByKey = createMemo(() => new Map(vm.cards().map(c => [inboxItemKey(c.item), c])));
 
@@ -277,16 +346,76 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
         Its height never changes, so nothing it shows moves the cards.
       */}
       <div class="flex h-12 flex-none items-center gap-3 border-b border-bdr-subtle px-inset-panel">
+        {/* The search (INBP-14): tag or session, `?q=`. */}
+        <span class="relative flex w-60 max-w-full flex-none items-center">
+          <input
+            ref={searchField}
+            type="search"
+            class="h-7 w-full rounded border border-bdr-subtle bg-transparent ps-2 pe-6 text-xs focus:border-brand focus:outline-none"
+            placeholder={format(t`Search tag or session`)}
+            aria-label={format(t`Search the inbox by tag or session`)}
+            value={typed()}
+            data-testid="inbox-page-search"
+            onInput={event => {
+              const text = event.currentTarget.value;
+              setTyped(text);
+              if (debounce) clearTimeout(debounce);
+              debounce = setTimeout(() => applyTyped(text), 150);
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                applyTyped(event.currentTarget.value);
+              } else if (event.key === 'Escape' && event.currentTarget.value !== '') {
+                event.preventDefault();
+                event.stopPropagation();
+                setTyped('');
+                applyTyped('');
+              }
+            }}
+          />
+          <Show when={typed() !== ''}>
+            <button
+              type="button"
+              class="absolute end-1 inline-flex h-5 w-5 items-center justify-center rounded text-muted hover:text-heading focus-ring"
+              aria-label={format(t`Clear search`)}
+              data-testid="inbox-page-search-clear"
+              onClick={() => {
+                setTyped('');
+                applyTyped('');
+                searchField?.focus();
+              }}
+            >
+              ×
+            </button>
+          </Show>
+        </span>
         <span
           class="flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
           data-testid="inbox-page-count"
         >
-          <Show when={vm.loaded()}>
-            {(() => {
-              const count = total();
-              return format(tn('{$count} waiting', '{$count} waiting', { count }));
-            })()}
-          </Show>
+          <Show when={vm.loaded()}>{countText()}</Show>
+        </span>
+        {/* Back / Next through the cards walked (INBP-15). */}
+        <span class="flex flex-none items-center gap-1">
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm focus-ring"
+            disabled={!vm.canBack()}
+            onClick={() => vm.back()}
+            data-testid="inbox-page-back"
+          >
+            {format(t({ ctx: 'inbox navigation' })`‹ Back`)}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm focus-ring"
+            disabled={!vm.canNext()}
+            onClick={() => vm.next()}
+            data-testid="inbox-page-next"
+          >
+            {format(t({ ctx: 'inbox navigation' })`Next ›`)}
+          </button>
         </span>
         <span
           class="min-w-0 flex-1 truncate text-xs text-muted"
@@ -403,6 +532,33 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           <Match when={vm.loading()}>
             <CardListSkeleton testId="inbox-page-loading" layout="column" />
           </Match>
+          <Match when={vm.noMatches()}>
+            {/* The empty match (INBP-16). */}
+            <div
+              class="mx-auto flex max-w-md flex-col items-center gap-2 py-16 text-center"
+              role="status"
+              data-testid="inbox-page-no-match"
+            >
+              <h2 class="text-sm font-semibold text-heading">
+                {(() => {
+                  const query = vm.search();
+                  return format(
+                    t({
+                      comment: 'query is what the person searched for',
+                    })`No waiting item matches ${query}`,
+                  );
+                })()}
+              </h2>
+              <button
+                type="button"
+                class="btn btn-secondary mt-2 focus-ring"
+                onClick={() => vm.clearSearch()}
+                data-testid="inbox-page-clear-search"
+              >
+                {format(t`Clear search`)}
+              </button>
+            </div>
+          </Match>
           <Match when={vm.cards().length === 0}>
             <div
               class="mx-auto flex max-w-md flex-col items-center gap-1 py-16 text-center"
@@ -428,6 +584,7 @@ export function InboxPageView(props: { vm: InboxPageVM }): JSX.Element {
           loading={vm.loading()}
           onSelect={key => vm.open(key)}
           onKey={vm.onKey}
+          onFocusFilter={() => searchField?.focus()}
           card={key => (
             <Show when={cardByKey().get(key)}>{card => <ItemCard card={card()} vm={vm} />}</Show>
           )}

@@ -13,7 +13,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Establish one active tracker per scope and prevent Markdown trackers from returning to the milestone directory.
-  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md::### Authoritative requirements][Milestone file requirements MILEORG-AREQ1, MILEORG-AREQ2, and MILEORG-AREQ3]]
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md::### Requirements][Milestone file requirements MILEORG-REQ1, MILEORG-REQ2, and MILEORG-REQ3]]
   :END:
 
   [[file:../docs/archive/milestone-status/README.md][Migration inventory and archived evidence]]
@@ -36,7 +36,7 @@
 
 *** Deliverables
     - [X] Inventory every tracked =*.status.md= under =milestones/= and record the disposition and successor, where one exists.
-    - [X] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-AREQ1.
+    - [X] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-REQ1.
     - [X] Retarget repository references to the Org plan for active work or to the retained record for historical evidence.
 
 *** Verification
@@ -55,7 +55,7 @@
    :END:
 
 *** Deliverables
-    - [X] Implement the repository check covering MILEORG-AREQ2 through the normal change gates.
+    - [X] Implement the repository check covering MILEORG-REQ2 through the normal change gates.
     - [X] Retire the obsolete status migration helper and stale instructions to create Markdown trackers.
 
 *** Verification
@@ -74,7 +74,7 @@
    :END:
 
 *** Deliverables
-    - [X] Inventory the remaining tracked status files and record their Org successors or retained reference records per MILEORG-AREQ3.
+    - [X] Inventory the remaining tracked status files and record their Org successors or retained reference records per MILEORG-REQ3.
     - [X] Move unresolved milestone work to the governing Org plans. Retain dated observations and replace references to retired paths.
     - [X] Have an independent reviewer check the migrated claims against the implementation, tests, and current plans.
 

@@ -10,6 +10,7 @@ use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
+use crate::recorder_pause::RecorderPause;
 use crate::signal_safe::{self, ChildTable, FrameWriteError, PendingEnds};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{
@@ -47,6 +48,17 @@ pub(crate) fn make_shim_io() -> ShimIO {
 
 extern "C" {
     static mut environ: *mut *mut libc::c_char;
+}
+
+/// This process's environment block, `environ`, as the exec veto reads it
+/// for an `execv`/`execvp`, which pass it on.
+///
+/// # Safety
+///
+/// The block must not be changed while the caller reads it.
+pub unsafe fn environment_block() -> *const *const libc::c_char {
+    // SAFETY: reading the pointer itself; the caller reads what it points to.
+    unsafe { environ as *const *const libc::c_char }
 }
 
 // Macro to convert i32 to usize only on macOS to avoid unnecessary conversion warnings on Linux
@@ -140,6 +152,43 @@ struct ThreadClient {
     /// more. Set where dropping the client is not allowed (a signal
     /// handler); the next [`with_client`] drops it and reconnects.
     broken: bool,
+}
+
+/// How long the program waits for a recorder that does nothing: to take a
+/// connection, to answer its handshake, or to take one report. Long enough for
+/// a recorder on an overloaded host, since a report given up on is a gap in the
+/// recording.
+/// @spec specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy"
+const RECORDER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Begun when a wait of [`RECORDER_PATIENCE`] ran out; no thread connects
+/// while it holds.
+static RECORDER_PAUSE: RecorderPause = RecorderPause::new();
+
+/// The same for [`connection_for_forked_child`], whose shorter wait says less
+/// about the recorder and must not silence the threads' own connections.
+static FORK_CONNECTION_PAUSE: RecorderPause = RecorderPause::new();
+
+/// A handshake was answered.
+fn recorder_answered() {
+    RECORDER_PAUSE.end();
+    FORK_CONNECTION_PAUSE.end();
+}
+
+/// Puts the program's `errno` back when dropped: a report that failed must not
+/// change what the program reads after a call of its own that succeeded.
+struct ProgramErrno(libc::c_int);
+
+impl ProgramErrno {
+    fn save() -> Self {
+        Self(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
+impl Drop for ProgramErrno {
+    fn drop(&mut self) {
+        crate::exec_veto::fail_with(self.0);
+    }
 }
 
 /// Where the recorder connection is moved once it is open, so that a
@@ -301,16 +350,19 @@ fn current_shim_state() -> Option<ShimState> {
 /// When `f` could not send, the connection is dropped: its recorder is gone,
 /// or a frame went out only in part. The failure is logged only when
 /// `AH_CMDTRACE_LOG` asks for it: the program's stderr may be captured, reused
-/// for a file, or a pipe nobody reads any more. The next event connects again.
+/// for a file, or a pipe nobody reads any more. The next event connects again,
+/// unless the recorder did nothing for [`RECORDER_PATIENCE`]: then no event
+/// connects until [`RECORDER_PAUSE`] ends.
 /// @spec specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy"
 fn with_client<F, E>(f: F)
 where
     F: FnOnce(&mut CommandTraceClient<ShimIO>) -> Result<(), E>,
-    E: std::fmt::Display,
+    E: Into<ah_command_trace_client::Error>,
 {
     if crate::silence::is_silent() {
         return;
     }
+    let _errno = ProgramErrno::save();
     // Recursion guard. Inner writes go through libc::write which is
     // hooked; without this every trace event would recurse infinitely.
     let _trace_guard = match TraceGuard::try_enter() {
@@ -351,6 +403,7 @@ where
         if tc.owner_pid != me {
             tc.client = None;
             tc.owner_pid = me;
+            tc.broken = false;
         }
 
         // The program may have closed the connection behind our back
@@ -385,9 +438,14 @@ where
                 Some(p) => p,
                 None => return,
             };
+            if RECORDER_PAUSE.holds(signal_safe::now_ns()) {
+                return;
+            }
             let config =
                 match ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
                     .descriptor_floor(RECORDER_FD_FLOOR)
+                    .read_timeout(RECORDER_PATIENCE)
+                    .write_timeout(RECORDER_PATIENCE)
                     .build()
                 {
                     Ok(c) => c,
@@ -398,8 +456,12 @@ where
                 &config,
                 make_shim_io(),
             ) {
-                Ok(c) => c,
+                Ok(c) => {
+                    recorder_answered();
+                    c
+                }
                 Err(e) => {
+                    pause_after_timeout(&e);
                     if let Some(state) = current_shim_state() {
                         core::log_message(
                             &state,
@@ -417,6 +479,7 @@ where
             let prev = SELF_REPORTED_PID.swap(me, Ordering::Relaxed);
             if prev != me {
                 if let Err(e) = client.send_command_start(build_self_command_start()) {
+                    pause_after_timeout(&e);
                     if let Some(state) = current_shim_state() {
                         core::log_message(
                             &state,
@@ -453,12 +516,22 @@ where
             return;
         };
         if let Err(e) = f(client) {
+            let e = e.into();
             tc.client = None;
+            pause_after_timeout(&e);
             if let Some(state) = current_shim_state() {
                 core::log_message(&state, &format!("Failed to send a report: {}", e));
             }
         }
     });
+}
+
+/// Leave the recorder alone for a while if `error` says that a wait of
+/// [`RECORDER_PATIENCE`] ran out.
+fn pause_after_timeout(error: &ah_command_trace_client::Error) {
+    if ah_command_trace_client::recorder_timed_out(error) {
+        RECORDER_PAUSE.begin(signal_safe::now_ns(), RECORDER_PATIENCE);
+    }
 }
 
 /// Send every `CommandEnd` this process has queued in [`PENDING_ENDS`] over
@@ -470,8 +543,9 @@ where
 /// ([`signal_safe::descriptor_identity`], `signal_safe::write_frame`). The
 /// caller holds `tc` mutably and is
 /// inside a [`TraceGuard`], so no other frame on this connection is in
-/// flight. A frame that went out only in part marks the connection broken;
-/// its end stays queued and is sent again on the next connection.
+/// flight. A frame that went out only in part, or that the recorder did not
+/// take in time, marks the connection broken; its end stays queued and is sent
+/// again on the next connection.
 fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
     if !PENDING_ENDS.any() || tc.broken || tc.owner_pid != me {
         return;
@@ -483,17 +557,22 @@ fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
         return;
     }
     let fd = client.raw_handle();
-    let mut torn = false;
-    PENDING_ENDS.drain(me, |end| match signal_safe::write_frame(fd, end) {
-        Ok(()) => true,
-        Err(FrameWriteError::NothingWritten) => false,
-        Err(FrameWriteError::Torn) => {
-            torn = true;
-            false
+    let mut broken = None;
+    PENDING_ENDS.drain(me, |end| {
+        match signal_safe::write_frame(fd, end, RECORDER_PATIENCE) {
+            Ok(()) => true,
+            Err(FrameWriteError::NothingWritten) => false,
+            Err(why @ (FrameWriteError::Torn | FrameWriteError::Stalled)) => {
+                broken = Some(why);
+                false
+            }
         }
     });
-    if torn {
+    if let Some(why) = broken {
         tc.broken = true;
+        if why == FrameWriteError::Stalled {
+            RECORDER_PAUSE.begin(signal_safe::now_ns(), RECORDER_PATIENCE);
+        }
     }
 }
 
@@ -956,6 +1035,10 @@ fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
     if crate::silence::is_silent() {
         return None;
     }
+    if FORK_CONNECTION_PAUSE.holds(signal_safe::now_ns()) {
+        return None;
+    }
+    let _errno = ProgramErrno::save();
     let _guard = TraceGuard::try_enter()?;
     bounded_connection()
 }
@@ -968,16 +1051,30 @@ fn bounded_connection() -> Option<CommandTraceClient<ShimIO>> {
     // its `fork` takes, which on a loaded host outlasts any bounded wait, and
     // a child without this connection cannot report its exec.
     let socket_path = shim_socket_path()?;
-    // Bounded, unlike the per-thread connection: the parent waits for this
-    // handshake before every fork, and the child keeps the timeouts for the
-    // one start it sends.
+    if RECORDER_PAUSE.holds(signal_safe::now_ns()) {
+        return None;
+    }
+    // Bounded more tightly than the per-thread connection: the parent waits
+    // for this handshake before every fork, and the child keeps the timeouts
+    // for the one start it sends.
     let config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
         .descriptor_floor(RECORDER_FD_FLOOR)
         .read_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
         .write_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
         .build()
         .ok()?;
-    CommandTraceClient::connect(Path::new(socket_path), &config, make_shim_io()).ok()
+    match CommandTraceClient::connect(Path::new(socket_path), &config, make_shim_io()) {
+        Ok(client) => {
+            recorder_answered();
+            Some(client)
+        }
+        Err(e) => {
+            if ah_command_trace_client::recorder_timed_out(&e) {
+                FORK_CONNECTION_PAUSE.begin(signal_safe::now_ns(), FORKED_CHILD_CONNECTION_TIMEOUT);
+            }
+            None
+        }
+    }
 }
 
 /// How long the connection [`bounded_connection`] opens may wait on
@@ -1008,6 +1105,8 @@ fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) 
         if let Ok(mut tc) = cell.try_borrow_mut() {
             tc.client = client;
             tc.owner_pid = me;
+            // Said of the parent's connection, not of this one.
+            tc.broken = false;
         }
     });
     note_client_touched();
@@ -1129,7 +1228,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1180,7 +1279,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Inherited, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -1228,7 +1327,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Inherited, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -1283,7 +1382,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Lookup::At { dirfd, flags }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::At { dirfd, flags }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1325,7 +1424,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Environment::Given(envp), crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1372,7 +1471,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1501,7 +1600,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -2132,7 +2231,7 @@ fn send_self_end_signal_safe(exit_code: libc::c_int) {
             return;
         };
         if client.owns_connection_identified_by(signal_safe::descriptor_identity) {
-            let _ = signal_safe::write_frame(client.raw_handle(), &end);
+            let _ = signal_safe::write_frame(client.raw_handle(), &end, RECORDER_PATIENCE);
         }
     });
 }
@@ -2374,7 +2473,7 @@ stackable_hooks::hook! {
             return libc::ENOSYS;
         }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         stackable_hooks::call_next!(pidfd, path, file_actions, attrp, argv, envp)
@@ -2391,7 +2490,7 @@ stackable_hooks::hook! {
             return libc::ENOSYS;
         }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         stackable_hooks::call_next!(pidfd, file, file_actions, attrp, argv, envp)

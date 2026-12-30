@@ -631,7 +631,8 @@ impl AgentHarborFsCommands {
                     .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
         }
 
-        if let Some(socket) = opts.recorder_socket {
+        let recorder_socket = opts.recorder_socket;
+        if let Some(socket) = &recorder_socket {
             request.recorder_socket = Some(socket.into());
         }
 
@@ -644,6 +645,10 @@ impl AgentHarborFsCommands {
         let result = match ah_snapshot_service::take_snapshot(request).await {
             Ok(r) => r,
             Err(e) => {
+                // Whatever this command exits with, the session has no snapshot
+                // it can use. One may exist all the same, if the failure came
+                // after its allocation.
+                report_snapshot_not_taken(&format!("{e:#}"), recorder_socket.as_deref()).await;
                 if should_suppress_snapshot_hook_error(&e) {
                     debug!("Snapshot skipped (provider unavailable): {:#}", e);
                     return Ok(());
@@ -1219,6 +1224,34 @@ pub(crate) async fn report_activity(
         );
     }
     Ok(())
+}
+
+/// Report a snapshot that was asked for and not taken to the session's recorder
+/// (`specs/ah-agent-record.md` § 8), which puts the reason in the session's
+/// log: the hook's stderr is discarded. Best effort: the command ends as it
+/// would have without a recorder. One that predates the report closes the
+/// connection unanswered.
+async fn report_snapshot_not_taken(reason: &str, recorder_socket: Option<&str>) {
+    let socket = recorder_socket
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("AH_RECORDER_IPC_SOCKET").map(PathBuf::from));
+    let Some(socket) = socket else {
+        return;
+    };
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ah_recorder::ipc::IpcClient::new(socket).notify_snapshot_failed(reason),
+    )
+    .await;
+    match sent {
+        Ok(Ok(response)) if response.is_success() => {}
+        Ok(Ok(response)) => debug!(
+            "The recorder refused the snapshot failure: {:?}",
+            response.error_message()
+        ),
+        Ok(Err(error)) => debug!("The recorder did not take the snapshot failure: {error}"),
+        Err(_) => debug!("The recorder did not answer the snapshot failure in time"),
+    }
 }
 
 /// Report a sub-agent of the launch to the recorder (LU-M5). A start carries the

@@ -17,24 +17,24 @@ your host and that you are on macOS with Tart installed.
 - **A self-contained codex binary on the host.** The Nix-packaged `codex`
   uses a wrapper that references additional nix-store paths and does NOT
   work standalone inside a fresh Tart VM. Download the upstream release
-  asset instead and stage it somewhere persistent:
+  asset instead and stage it inside your checkout, where the recipe
+  looks for it (a recipe reads nothing outside its checkout):
 
   ```sh
-  mkdir -p ~/.cache/ah-vm-deps
+  mkdir -p target/vm-host-files
   curl -sL \
     "https://github.com/openai/codex/releases/latest/download/codex-aarch64-apple-darwin.tar.gz" \
-    | tar xz -C ~/.cache/ah-vm-deps --strip-components=0
-  mv ~/.cache/ah-vm-deps/codex-aarch64-apple-darwin ~/.cache/ah-vm-deps/codex
-  chmod +x ~/.cache/ah-vm-deps/codex
-  export CODEX_HOST_PATH=~/.cache/ah-vm-deps/codex
+    | tar xz -C target/vm-host-files --strip-components=0
+  mv target/vm-host-files/codex-aarch64-apple-darwin target/vm-host-files/codex
+  chmod +x target/vm-host-files/codex
   ```
 
-  Stage it before building the image: the `vm-recipe.toml`'s `[[stage.host_file]] source = "${CODEX_HOST_PATH}"`
-  entry scp's this blob into the VM at build time. After a successful
-  build the image carries `/usr/local/bin/codex`. The build silently
-  skips the copy when `CODEX_HOST_PATH` is unset (`optional = true`).
+  Stage it before building the image: the `vm-recipe.toml`'s `[[stage.host_file]] source = "target/vm-host-files/codex"`
+  entry copies this blob into the VM at build time. After a successful
+  build the image carries `/usr/local/bin/codex`. The build skips the
+  copy when the file is absent (`optional = true`).
 
-- **A project image built with `CODEX_HOST_PATH` set.** Run `ah vm build .ah/vm-recipe.toml` from a
+- **A project image built with the Codex binary staged.** Run `ah vm build .ah/vm-recipe.toml` from a
   repo checkout. See
   [how-to-build-the-agent-harbor-vm-image.md](how-to-build-the-agent-harbor-vm-image.md)
   for the full procedure. Confirm with `tart list | grep
@@ -284,8 +284,7 @@ once the cached `ah-macos-tahoe-agent-harbor` image is rebuilt so its
 baked `/usr/local/bin/ah` matches the host build:
 
 ```sh
-CODEX_HOST_PATH=$HOME/.cache/ah-vm-deps/codex \
-  direnv exec . "${CARGO_TARGET_DIR:-target}"/debug/ah vm rebuild --orchestrator tart .ah/vm-recipe.toml
+direnv exec . "${CARGO_TARGET_DIR:-target}"/debug/ah vm rebuild --orchestrator tart .ah/vm-recipe.toml
 ```
 
 The SC5 bootstrap script (`scripts/dev-vm/stages/agent-harbor-bootstrap.sh`)
@@ -507,7 +506,7 @@ ah agent replay --fast --no-colors \
 | `did not enroll within timeout`                                                   | The in-VM daemon couldn't reach the host                                                                               | Check `bridge101` exists (`ifconfig bridge101`). Boot any Tart VM once to create the bridge. Confirm `AH_VM_SESSION_LAUNCH_URL` and `AH_FLEET_URL` use the bridge IP, not loopback. |
 | `tenant validation failed`                                                        | `AH_VM_SESSION_TENANT_ID` not set                                                                                      | Pass the all-zero UUID until the dev-identity flow learns to honor the launch-handler-stamped tenant.                                                                               |
 | `QUIC handshake` warning in `/var/lib/ah/enrollment-daemon-internal.log` in VM    | The fleet server cert's SAN list does not include the bridge IP                                                        | Set `AH_FLEET_SERVER_EXTRA_SANS=192.168.64.1` (or the bridge IP your host uses) before `ah server start`.                                                                           |
-| `codex --version` is silent or exits 255 inside the VM                            | The image was built with the Nix-wrapper `codex`, whose `.codex-wrapped` references nix-store paths absent from the VM | Re-point `CODEX_HOST_PATH` at the upstream release asset and rebuild the image with `ah vm rebuild`.                                                                                |
+| `codex --version` is silent or exits 255 inside the VM                            | The image was built with the Nix-wrapper `codex`, whose `.codex-wrapped` references nix-store paths absent from the VM | Stage the upstream release asset at `target/vm-host-files/codex` and rebuild the image with `ah vm rebuild`.                                                                        |
 | `no bootstrap carrier found in canonical §4 paths` in `/var/log/ah-bootstrap.log` | The session VM booted before the `[[stage.share]] tag = "ah-bootstrap"` share mounted                                  | Benign during the first few seconds — the LaunchDaemon retries.                                                                                                                     |
 
 ## References

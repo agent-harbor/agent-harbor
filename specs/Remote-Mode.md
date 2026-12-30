@@ -8,11 +8,11 @@ last_updated: 2026-12-26
 
 <!-- cspell:ignore RMODE -->
 
-## Authoritative Requirements
+## Requirements
 
 Namespace `RMODE`.
 
-### RMODE-AREQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
+### RMODE-REQ1: `ah servers add --api-key` always stores the key in its own file in `keys/`, never inline `[status:approved]`
 
 ✓ Implemented 2026-11-18 in `run_add` and `migrate_inline_api_keys`
 ([`crates/ah-cli/src/server_catalog.rs`](../crates/ah-cli/src/server_catalog.rs)).
@@ -284,7 +284,7 @@ The search function across all UI surfaces (the TUI filter bar search input, Web
 
 2. **Tier 2 (Upstream Servers → Enrolled Executors)**:
    - Upon receiving the search request, each upstream server queries its central database for Agent Harbor sessions.
-   - Concurrently, the server **fans out the query to all actively enrolled executors** via the control-plane RPC: `SearchNativeSessionsRequest(query)`.
+   - Concurrently, the server **fans out the query to the enrolled executors in the caller's scope** via the control-plane RPC: `SearchNativeSessionsRequest`. [Federated-Session-Search.md](Federated-Session-Search.md) §3.3 defines the scope.
    - Each executor scans its local filesystem for **non-Agent-Harbor agent-native sessions** (Claude Code `~/.claude/projects/`, OpenAI Codex `~/.codex/sessions/`, OpenCode, Gemini, Goose, Grok, etc.).
 
 3. **Hit Classification (`session_kind`)**:

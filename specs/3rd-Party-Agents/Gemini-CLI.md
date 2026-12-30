@@ -295,7 +295,7 @@ session-scoped home, and the proxy refreshes the real login itself
 
 ### Credential switching
 
-Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
 
 **Native login rewritten:** `~/.gemini/oauth_creds.json` and `google_accounts.json` (the Google login); first-run state `settings.json` `security.auth.selectedType: oauth-personal`, which Gemini CLI's own sign-in writes. **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`; Code Assist answered by `llm-api-proxy test-server`. **Sessions:** `gemini --skip-trust -p` (headless runs refuse an untrusted folder; the flag trusts it for that session only) and the TUI (its folder-trust screen answered).
 

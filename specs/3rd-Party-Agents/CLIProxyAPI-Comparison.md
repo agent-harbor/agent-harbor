@@ -3,7 +3,7 @@
 # CLIProxyAPI Comparison
 
 > Reference study for
-> [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1). Studied
+> [Credential-Switching.md](Credential-Switching.md) (ACS-REQ1). Studied
 > revision `307803510bce87f986fcf7b1a84190f105c7b4aa` (2026-10-25) of
 > <https://github.com/router-for-me/CLIProxyAPI>, MIT-licensed. The workspace
 > declares it read-only in the `reference-projects` repo-set
@@ -24,7 +24,7 @@ accounts and selects, cools down, refreshes and persists them. Qwen, iFlow,
 Copilot, Kiro, Cursor and Amp are absent at this revision, and Gemini CLI's
 own login was removed (`internal/watcher/synthesizer/file.go`).
 
-It is the opposite end of ACS-AREQ1: the agent never runs; CLIProxyAPI is
+It is the opposite end of ACS-REQ1: the agent never runs; CLIProxyAPI is
 the agent on the wire.
 
 ## Per agent
@@ -62,9 +62,9 @@ login file.
 ## Which versions it trusts
 
 _Studied at revision `6e6afab99a1939525ecb6bb1f0873c8e7a9df877`
-(2026-11-03), for ACS-AREQ1's blessed versions._
+(2026-11-03), for ACS-REQ1's blessed versions._
 
-CLIProxyAPI gates on versions, in the opposite direction from ACS-AREQ1:
+CLIProxyAPI gates on versions, in the opposite direction from ACS-REQ1:
 rewriting is its default, and leaving a request untouched is what needs
 verification.
 
@@ -89,17 +89,17 @@ verification.
   device-profile pipeline replaces its software tuple with the baseline's
   (`normalizeClaudeDeviceProfile`).
 
-What ACS-AREQ1 takes from it is the bar for a blessing: a version's
+What ACS-REQ1 takes from it is the bar for a blessing: a version's
 requests are captured and reviewed before the proxy may touch them. What it
 does not take is the default. A version CLIProxyAPI has not reviewed is
-rewritten to look like one it has; a version ACS-AREQ1 has not blessed is
+rewritten to look like one it has; a version ACS-REQ1 has not blessed is
 left alone, and switched by stopping and resuming the session.
 
 ## Compared with this design
 
 | Concern                     | CLIProxyAPI                                                                                  | Agent Harbor (ACS)                                                                                                                                                                     |
 | --------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Who produces the request    | CLIProxyAPI, reproducing each client's wire signature per release                            | The real agent; the proxy substitutes only where the measurements leave no other way (ACS-AREQ1, M6)                                                                                   |
+| Who produces the request    | CLIProxyAPI, reproducing each client's wire signature per release                            | The real agent; the proxy substitutes only where the measurements leave no other way (ACS-REQ1, M6)                                                                                    |
 | Who holds the login         | CLIProxyAPI's `auth-dir`, one file per account                                               | The vault and the proxy's held logins; the device's agent holds a placeholder in remote mode                                                                                           |
 | Switching a running session | Transparent failover inside a request; the client never learns of it                         | The agent is made to adopt the new account's login (shim, [Credential-Switching-Shim.md](Credential-Switching-Shim.md)) so its own identity fields match; substitution is the fallback |
 | Refresh-token rotation      | Rotation-aware for Codex (re-reads the file under a lock); single-flight per token elsewhere | One holder per rotating login ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)); the agent's own refresh never reaches the provider                              |

@@ -52,7 +52,7 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `repository-source`                                                      | REST `repo` object                                                                                                  | replace                         |
 | `workspace-path`, `working-copy-mode`, `starting-point`                  | strings (REST `workspace_path`, `working_copy_mode`, `fromSnapshot`)                                                | replace                         |
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
-| `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
+| `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace; `sandbox.sudo` apart   |
 | `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
 | `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
 | `auto-answer`                                                            | REST `manager.autoAnswer`: only `safety-prompts` takes effect (approval: pending); the rest is the mandate          | replace                         |
@@ -83,7 +83,7 @@ a credential _reference_, a malformed duration.
 A layer's origin records its trust tier. The resolver itself refuses
 nothing by tier; admission does: an untrusted-tier layer (a repository's own
 configuration, a workspace file at an unenrolled revision) that set
-`sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `network`,
+`sandbox-profile`, `sandbox`, `secret-shielding`, `network`,
 `allow-lower-tier-sandbox`, `allow-wildcard-egress`, `sub-sessions` or
 `standing-approvals` (a person must have approved each entry) — the
 fields that decide how the run and its children are confined, the last
@@ -92,6 +92,12 @@ field and the layer. This is the profile-level form of the sandbox catalog's
 rule that an untrusted layer cannot turn the sandbox off or open egress
 ([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
 untrusted value a configured layer replaced is not the run's.
+
+`sudo` and `sandbox.sudo` have a rule of their own, applied earlier: no workspace or
+repository layer sets or pins them, from a file or from the database, enrolled or
+not. Such a value does not refuse the launch: the loader ignores it, with a warning,
+before the layers reach the profile, and the launch goes on without it ([Configuration](Configuration.md#sudo-section)). An organization's or a
+team's layer sets them.
 
 ### Standing approvals
 
@@ -158,7 +164,7 @@ profile's publisher held, not under a person's.
 needs (`ah execution-profile publish`: the permission to manage the team's
 resources); writing the layer needs the right to write the profile's configuration.
 No new right is added. The approver also holds every capability the entry reaches
-(APR-AREQ4) when **Always** writes it, as for **Approve during session**. The
+(APR-REQ4) when **Always** writes it, as for **Approve during session**. The
 **Always** answer shows the profile route only to an approver who holds both rights,
 and the workspace-policy route needs `org.change`.
 
@@ -168,7 +174,10 @@ A profile resolves from its layers (lowest precedence first, after pins),
 then a binding's `execution-overrides`, then a launch's explicit overrides,
 then the launch's inline fields:
 
-- **Replace** fields take the highest-precedence value.
+- **Replace** fields take the highest-precedence value. `sandbox.sudo` is a field
+  of its own: a layer that sets another key of `sandbox` does not replace it. An
+  empty `sandbox.sudo` from a layer that may set it, or from an override, turns it
+  off.
 - **Grants** are intersected across every contributor that sets them; a
   contributor that leaves one unset does not constrain it, and one that sets
   `[]` grants nothing. Every contributor is recorded as an origin.
@@ -180,7 +189,8 @@ then the launch's inline fields:
 - An **inline** field fills a field the profile leaves unset. The same field
   set inline and by the profile without an explicit override is an
   `ambiguous-field` error naming both origins; with an explicit override the
-  override applies.
+  override applies. `sandbox` is one field here, with its `sudo`: a request that
+  sets either is ambiguous with a profile that sets either.
 
 A child (sub-session, graph node) is narrowed from its parent's contract and
 what the parent used (`narrow_child`): grants and the network allowance must
@@ -393,7 +403,13 @@ persisted contract when the launch stopped before its task existed. Changed
 configuration defaults do not apply to a retry; a key reused for a different
 request is `409`. A key is the launching principal's in its team: a key
 already used by another team or principal is `409` too, and the answer names
-neither that launch nor its contract.
+neither that launch nor its contract. The server keeps a key for at least
+7 days after it admitted the launch. A client must not rely on a longer time:
+once a server has dropped a key, the same request under it is a new launch.
+A key the server made for a launch of its own (a schedule's run, a conversation
+dispatch, a supervised launch) is kept for as long as the server may still
+repeat that launch.
+_Design choice, 2026-12-27._
 
 **Dispatch.** When the executor launches a session it reads the session's
 contract (its own, or its task's — through the store's cache binding while
@@ -425,7 +441,7 @@ which is bound at launch).
 | SDK sub-session                         | narrowed from the task's contract (caller `sub-session`), `spawnSession.execution` and `launchSlot` resolved against it ([Task Orchestration SDK](Task-Orchestration-SDK.md#the-sub-sessions-execution-contract))                                                                                                                                                                                                                                                                                                                                                                                                    |
 | GW1 session operation                   | its session's contract (caller `operation`, reference the operation id); the `task_operations` record names it (`executionContract`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Conversation dispatch                   | an inbound chat message becomes a task through the same path ([External Conversation Routing](External-Conversation-Routing.md#conversation-dispatch)): caller `conversation`, reference `<channel>/<conversation>/<message>`, the dispatch as its idempotency key and the channel (`conversation:<channel-id>`) as its binding; the settings come only from the channel's registration (`execution_profile`), never from the message text                                                                                                                                                                           |
-| Manager session                         | ☐ Proposed: a session the server spawns for one evaluation of the Manager ([Manager Agent](Manager-Agent.md#the-seed-fixed-order-append-only-fm-areq22), "the fresh spawn host") is created in process through the same path: caller `manager`, reference `evaluation`, in the default organization as its owner on a single-user deployment; its settings come only from the server's Manager configuration (`manager.agent`, `manager.model`), its prompt only from the seed and the event; it has no idempotency key and no binding, so no binding budget counts it                                               |
+| Manager session                         | ☐ Proposed: a session the server spawns for one evaluation of the Manager ([Manager Agent](Manager-Agent.md#the-seed-fixed-order-append-only-fm-req22), "the fresh spawn host") is created in process through the same path: caller `manager`, reference `evaluation`, in the default organization as its owner on a single-user deployment; its settings come only from the server's Manager configuration (`manager.agent`, `manager.model`), its prompt only from the seed and the event; it has no idempotency key and no binding, so no binding budget counts it                                                |
 
 ## Planned Changes
 
@@ -553,7 +569,7 @@ forking from), and seals the contraction record. The algorithm and its
 guarantees are in [Named Starting Points](Named-Starting-Points.md#eligibility-at-admission-nsp5).
 
 **Hosted named-starting-point launches amend RAR6's trust model
-(NSP-AREQ12, developer decision 2026-11-20).** For a launch from a named
+(NSP-REQ12, developer decision 2026-11-20).** For a launch from a named
 starting point on a hosted executor (the server's own executor, which prepares
 the view as an access boundary), admission does not take the accounts from the
 caller: it decides the contraction from the accounts the server holds for the
@@ -581,8 +597,8 @@ repositories of its view.
 ✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
-`HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-AREQ1`,
-`RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ4`_), `resolve_contract`
+`HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-REQ1`,
+`RAR-REQ2`, `RAR-REQ3`, `RAR-REQ4`_), `resolve_contract`
 (`crates/ah-execution-profiles/src/contract.rs`) computes the run's **effective
 LLM provider and account policy**: the intersection of `allowed-providers` and
 `allowed-accounts` across every repository in `GovernedRepos(S)`, combined with
@@ -591,7 +607,7 @@ matching `[[credentials.routing.rules]]` from trusted scopes
 Untrusted repository scopes may only narrow this set, never widen a trusted rule
 or pin. If the resulting provider or account intersection is empty for the
 profile's selected agent (and the run is not a Manager entering manifest-only
-triage mode per `RAR-AREQ5`), admission and `execution-profile preview` refuse
+triage mode per `RAR-REQ5`), admission and `execution-profile preview` refuse
 with a `disjoint-repository-llm-policy` (`DisjointRepositoryLlmPolicy`)
 diagnostic that lists the conflicting repositories and their rule origins.
 
@@ -613,7 +629,7 @@ publish and launch admission (`RAR6`) hold no credential account registry and no
 the executor's session root, so the caller reports its accounts as labels
 (`PreviewConfiguredAccount`, `configured_accounts`) and the server resolves the policy
 against the planned closure with no parked or history-exposed members. A launch from a named
-starting point is the exception (NSP-AREQ12, above): its accounts are the server's and the
+starting point is the exception (NSP-REQ12, above): its accounts are the server's and the
 caller's labels only narrow them.
 `restore_parked_repository_in_place` always refuses a parked repository
 (`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal

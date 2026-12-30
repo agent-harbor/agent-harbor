@@ -18,9 +18,10 @@
           inputs.rust-overlay.overlays.default
           # Targeted agent bump: source the third-party ACP agents from a newer
           # nixpkgs-unstable (inputs.nixpkgs-agents) instead of the stale rev
-          # nixos-modules pins. This is surgical — only these four attrs change;
+          # nixos-modules pins. This is surgical — only these attrs change;
           # every other package still comes from the nixos-modules-pinned
           # nixpkgs, so the devshell / VM images / rust toolchain don't rebuild.
+          # `git-from-nixpkgs-agents` (below) is an addition, not a change.
           # Version delta (old nixos-modules pin -> nixpkgs-agents HEAD):
           #   claude-agent-acp 0.32.0 -> 0.52.0
           #   codex-acp        0.12.0 -> 0.13.0
@@ -51,6 +52,14 @@
                 opencode
                 amp-cli
                 ;
+
+              # Git for the development shells (nix/devshell.nix,
+              # `versionControlSystems` in nix/package-sets/tools.nix) and the
+              # git-hook check: 2.54.0, where the pinned nixpkgs has 2.53.0.
+              # It has a name of its own because overriding `git` would rebuild
+              # every package that depends on it. (`git-recent` is a different
+              # package in nixpkgs.)
+              git-from-nixpkgs-agents = agentsPkgs.git;
 
               # MiniMax Code (`mcode`, specs/3rd-Party-Agents/MiniMax-Code.md),
               # built from llm-agents.nix's expression (flake.nix

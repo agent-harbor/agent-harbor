@@ -444,7 +444,7 @@ both of which require the calling binary to hold the **Accessibility** grant
 OS does not report an error — it returns empty trees and silently discards
 input — so `ah desktop` checks the grant up front and fails with an actionable
 message. `ah health fix-accessibility` raises the system prompt (☐ proposed,
-[HLTH-AREQ2](../CLI/repo.md#hlth-areq2-the-macos-grants-can-be-requested-from-ah-health);
+[HLTH-REQ2](../CLI/repo.md#hlth-req2-the-macos-grants-can-be-requested-from-ah-health);
 today it is `ah desktop doctor --request-permissions`, which becomes a deprecated
 alias). Screen Recording is a separate grant, raised by
 `ah health fix-screen-recording`.
@@ -452,7 +452,7 @@ alias). Screen Recording is a separate grant, raised by
 Today, when running from a terminal, the grant attaches to the terminal
 application, not to `ah`. ☐ Proposed: on macOS the daemon performs desktop
 input and capture, and the one grant is to Agent Harbor
-([DMI-AREQ1](#dmi-areq1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
+([DMI-REQ1](#dmi-req1-one-grant-to-agent-harbor-makes-ah-desktop-work-from-anywhere)).
 
 AX roles and actions are translated into the AT-SPI vocabulary used throughout
 this document (`AXButton` → `push button`, `AXPress` → `click`), so scripts and
@@ -467,16 +467,16 @@ terminal application's grant does **not** reach `ah`, because TCC attributes the
 access to the tmux server, which is reparented to `launchd`. Granting iTerm or
 the tmux binary is therefore not the remedy. The remedy is that the `ah` process
 never performs desktop input at all:
-[Daemon-mediated desktop input](#daemon-mediated-desktop-input-dmi-areq1-statusapproved).
+[Daemon-mediated desktop input](#daemon-mediated-desktop-input-dmi-req1-statusapproved).
 
-### Daemon-mediated desktop input (DMI-AREQ1) `[status:approved]`
+### Daemon-mediated desktop input (DMI-REQ1) `[status:approved]`
 
 Stated by the operator on 2026-11-02 and confirmed on 2026-11-12, together with
 decision D6 below (the daemon is always started through launchd, so the user
 never meets a daemon that cannot serve desktop requests). Implementation:
 GuiAssert GA7 (`milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org`).
 
-#### DMI-AREQ1: One grant to Agent Harbor makes `ah desktop` work from anywhere
+#### DMI-REQ1: One grant to Agent Harbor makes `ah desktop` work from anywhere
 
 On macOS the desktop input and accessibility verbs (`click`, `type`,
 `key`, `scroll`, `drag`, `action`, `focus`, `tree`, `find`, `element`, `windows`)
@@ -507,7 +507,7 @@ is unstable or impossible; the long-lived daemon has one stable identity.
 
 #### Design
 
-Serves: DMI-AREQ1.
+Serves: DMI-REQ1.
 
 **Architecture.** The `ah desktop` verbs listed above become a thin client on
 macOS: parse arguments, ensure the daemon is running (the usual auto-start),
@@ -631,7 +631,7 @@ signed app bundle is installed, the bundle's daemon binary is the one that
 runs, not the Nix-pinned `ah`. The fleet's pinned build reaches a fleet Mac as
 that bundle: its deploy installs the CI-signed full end-user app and activates
 it
-([Packaging.md § PKG-AREQ8](../Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved),
+([Packaging.md § PKG-REQ8](../Packaging.md#pkg-req8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved),
 operator decision of 2026-11-21, planned as BPP-M4). This settles the
 conflict with the live-upgrade route described for fleet Macs (a daemon
 started by `ah`, handed over to an overlapping successor), whose description
@@ -679,10 +679,10 @@ a Nix store path or an ad-hoc signature changes with each build and drops the
 grant, so such builds are development-only and `ah health` says so (grants given
 to them do not carry over). The fleet's pinned app is no longer one of them
 once it is signed: by the operator's decision of 2026-11-21
-([Packaging.md PKG-AREQ7](../Packaging.md#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)),
+([Packaging.md PKG-REQ7](../Packaging.md#pkg-req7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)),
 CI signs and notarizes it with the Developer ID after its Nix build (in the
 dispatched workflow of the operator's decision of 2026-11-22,
-[PKG-AREQ9](../Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)), and
+[PKG-REQ9](../Packaging.md#pkg-req9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)), and
 fleet Macs install that signed copy at `/Applications/Agent Harbor.app`, so
 it has the stable identity above and its grants survive a pin bump. ☐ Not
 implemented: until then the fleet's app is ad-hoc signed and stays
@@ -1182,9 +1182,9 @@ These fields are written by the host when the desktop session is provisioned and
 
 #### Electron Node.js Runtime
 
-Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
+Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-REQ11](../Packaging.md#pkg-req11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
 
-- **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)). Until `ah-node` ships on macOS (AHE-M3) they run on `node` on `PATH`, as on Linux and Windows (operator, 2026-12-16; PKG-AREQ11 as amended), and with none they fail with a message that names the fix.
+- **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)). Until `ah-node` ships on macOS (AHE-M3) they run on `node` on `PATH`, as on Linux and Windows (operator, 2026-12-16; PKG-REQ11 as amended), and with none they fail with a message that names the fix.
 - **Linux and Windows:** they run on `node` on `PATH` until `ah-node` ships there (AHE-M4), then on `ah-node` as on macOS. Until then the Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency of computer use.
 
 The MCP server manages the Appium lifecycle:
@@ -1346,7 +1346,7 @@ Every milestone must be testable with fully automated integration tests. No mile
 
 Managed executor images and fixture apps are part of the test substrate and must be created, versioned, and selected by code.
 
-#### CU-AREQ1: The m3 desktop setup for `desktop_macos_current_user` is not done `[status:approved]`
+#### CU-REQ1: The m3 desktop setup for `desktop_macos_current_user` is not done `[status:approved]`
 
 <!-- cspell:ignore appkit automationmodetool automationmode -->
 

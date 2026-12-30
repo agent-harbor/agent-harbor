@@ -39,6 +39,8 @@ struct Script {
     levels: HashMap<(u32, u8), Scripted>,
     calls: Vec<(u32, DiagnosticLevel)>,
     budgets: Vec<(u32, DiagnosticLevel, Duration)>,
+    /// Flags raised when a level of a process runs.
+    raises: Vec<(u32, DiagnosticLevel, Arc<AtomicBool>)>,
 }
 
 fn lock(script: &Mutex<Script>) -> MutexGuard<'_, Script> {
@@ -184,6 +186,19 @@ impl MockBackend {
         self
     }
 
+    /// Raise `flag` when `level` of `pid` runs: something changes while the
+    /// ladder is between two progress samples.
+    #[must_use]
+    pub fn with_flag_raised_at(
+        self,
+        pid: u32,
+        level: DiagnosticLevel,
+        flag: Arc<AtomicBool>,
+    ) -> Self {
+        lock(&self.script).raises.push((pid, level, flag));
+        self
+    }
+
     /// Every level invocation so far, in order.
     pub fn calls(&self) -> Vec<(u32, DiagnosticLevel)> {
         lock(&self.script).calls.clone()
@@ -235,6 +250,11 @@ impl MockSession {
             let mut script = lock(&self.script);
             script.calls.push((pid, level));
             script.budgets.push((pid, level, budget.remaining_or_zero()));
+            for (at_pid, at_level, flag) in &script.raises {
+                if (*at_pid, *at_level) == (pid, level) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
             script.levels.get(&(pid, level.as_u8())).cloned()
         };
         let Some(scripted) = scripted else {

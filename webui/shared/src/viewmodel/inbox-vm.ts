@@ -37,6 +37,7 @@ import type {
 
 import { format, t } from '../l10n';
 import { sessionHandleDisplay } from '../lib/session-handle.js';
+import { inboxSearchMatcher } from './inbox-search.js';
 
 /** The session an inbox item belongs to, when a session raised it. */
 export type InboxSession = NonNullable<InboxItem['session']>;
@@ -350,6 +351,10 @@ export interface NavigatorPlace {
  */
 export class InboxNavigator {
   private order: InboxItem[] = [];
+  /** The active search's query, as typed (specs/Inbox-Prioritization.md § Searching the inbox). */
+  private query = '';
+  /** The active search's matcher; `null` while nothing is searched. */
+  private matcher: ((item: InboxItem) => boolean) | null = null;
   private offsetMs = 0;
   private currentSession: string | null = null;
   /** The last copy of each item seen, so an item that left still shows. */
@@ -401,6 +406,38 @@ export class InboxNavigator {
     return this.order.length;
   }
 
+  /**
+   * Search the inbox (WINBOX-REQ4): while the query has terms, Next, Prev and
+   * the position walk only the items that match it, in the server's order. An
+   * empty query clears the search. The item on screen and the visited history
+   * are kept either way.
+   */
+  setSearch(query: string): void {
+    this.query = query;
+    this.matcher = inboxSearchMatcher(query);
+  }
+
+  /** The search as it was set (`''` while nothing is searched). */
+  search(): string {
+    return this.matcher ? this.query : '';
+  }
+
+  /** Whether a search narrows the walk. */
+  searchActive(): boolean {
+    return this.matcher !== null;
+  }
+
+  /** Whether `item` matches the active search (every item does while none is active). */
+  matches(item: InboxItem): boolean {
+    return this.matcher ? this.matcher(item) : true;
+  }
+
+  /** The items Next walks: the matches of the active search in the server's order, else all. */
+  matching(): readonly InboxItem[] {
+    const matcher = this.matcher;
+    return matcher ? this.order.filter(item => matcher(item)) : this.order;
+  }
+
   /** The item on screen: fresh when it is still in the order. */
   current(): InboxItem | null {
     if (this.currentSession === null) return null;
@@ -416,26 +453,50 @@ export class InboxNavigator {
     return this.order.some(item => inboxItemKey(item) === this.currentSession);
   }
 
-  /** "2 of 5": the current item's place in the order, when it is in it. */
+  /**
+   * "2 of 5": the current item's place in the order, when it is in it; with a
+   * search active, its place among the matches ("2 of 3 matching"), and `null`
+   * when it does not match.
+   */
   position(): { index: number; total: number } | null {
-    const index = this.order.findIndex(item => inboxItemKey(item) === this.currentSession);
-    return index < 0 ? null : { index: index + 1, total: this.order.length };
+    const walk = this.matching();
+    const index = walk.findIndex(item => inboxItemKey(item) === this.currentSession);
+    return index < 0 ? null : { index: index + 1, total: walk.length };
   }
 
-  /** The item Next would open: the top of the order but the one on screen. */
+  /**
+   * The item Next would open: the top of the order but the one on screen;
+   * with a search active, the top of the matches (none while nothing matches).
+   */
   peekNext(): InboxItem | null {
-    return this.order.find(item => inboxItemKey(item) !== this.currentSession) ?? null;
+    return this.matching().find(item => inboxItemKey(item) !== this.currentSession) ?? null;
   }
 
-  /** The item Prev would open: the one visited last. */
+  /** The copy of a visited item: fresh when it is still listed. */
+  private copyOf(key: string): InboxItem | null {
+    return this.order.find(item => inboxItemKey(item) === key) ?? this.known.get(key) ?? null;
+  }
+
+  /**
+   * Where Prev goes in the visited history: the last visited item, or with a
+   * search active the last one that matches; `-1` for nowhere.
+   */
+  private prevIndex(): number {
+    for (let index = this.visited.length - 1; index >= 0; index -= 1) {
+      const item = this.copyOf(this.visited[index]!);
+      if (item ? this.matches(item) : !this.matcher) return index;
+    }
+    return -1;
+  }
+
+  /** The item Prev would open: the one visited last (the last that matches the search). */
   peekPrev(): InboxItem | null {
-    const back = this.visited[this.visited.length - 1];
-    if (back === undefined) return null;
-    return this.order.find(item => inboxItemKey(item) === back) ?? this.known.get(back) ?? null;
+    const index = this.prevIndex();
+    return index < 0 ? null : this.copyOf(this.visited[index]!);
   }
 
   canPrev(): boolean {
-    return this.visited.length > 0;
+    return this.prevIndex() >= 0;
   }
 
   /** Move to the top of the order (excluding the item on screen). */
@@ -447,11 +508,16 @@ export class InboxNavigator {
     return target;
   }
 
-  /** Walk back to the previously visited item. */
+  /**
+   * Walk back to the previously visited item; with a search active, to the
+   * last visited item that matches. The visited items it skips stay in the
+   * history, so clearing the search walks back through them too.
+   */
   prev(): InboxItem | null {
-    const back = this.visited.pop();
-    if (back === undefined) return null;
-    this.currentSession = back;
+    const index = this.prevIndex();
+    if (index < 0) return null;
+    const [back] = this.visited.splice(index, 1);
+    this.currentSession = back!;
     return this.current();
   }
 

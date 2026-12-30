@@ -473,8 +473,9 @@ OPTIONS
                                      `--execution server` and is never silently ignored.
   --task-executor <ENGINE>           NOT IMPLEMENTED on `ah task` — the binary answers
                                      `unexpected argument '--task-executor'`. `ah task`
-                                     implies the `agent-harbor` engine and exposes no flag
-                                     to change it; the flag exists on `ah agent start`.
+                                     picks (☐) the engine from the server it submits to
+                                     (see the notes below) and exposes no flag to change
+                                     it; the flag exists on `ah agent start`.
                                      The engine no longer changes what the Manager may
                                      answer (see `--auto-answer`).
   --auto-answer <CATEGORIES>         Only `safety-prompts` takes effect (approval:
@@ -503,9 +504,16 @@ OPTIONS
 Notes:
 
 - **Execution engine default (behavior change).** `ah task` now defaults `--task-executor` to
-  `agent-harbor` (the orchestrated long-horizon engine), not `native` as before. The same
+  `agent-harbor` (the orchestrated long-horizon engine; on a hosted server see the next note),
+  not `native` as before. The same
   default applies to `ah implement`, `ah plan`, and `ah research`. The direct agent launchers
   (`ah agent start`, `ah <agent>`) keep the `native` default unless `--task-executor` is given.
+- **The engine follows the deployment** (☐). Before it submits, `ah task` reads `mode` from
+  `GET /api/v1/platform/capabilities`. On a `hosted` server it sends `manager-harness`, which runs on
+  the organization's executor ([Hosted-Tenant-Isolation.md §Engines](../Hosted-Tenant-Isolation.md#engines));
+  on a `local` or `self_hosted` server it sends `agent-harbor`. When the mode can't be read or is
+  unknown, `ah task` refuses before it submits anything, and says why. `ah plan new` chooses the same
+  way unless `--task-executor` names an engine. _Design choice, 2026-12-21._
 - **What the Manager may answer is its mandate**, not a launch setting (_Approved 2026-12-27 by
   ZK (Manager mandate)._): the `[manager] auto-answer` set, read only from the trusted
   configuration layers (approval: pending). `--auto-answer` and `AH_AUTO_ANSWER` do not

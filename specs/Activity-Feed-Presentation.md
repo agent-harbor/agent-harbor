@@ -13,9 +13,9 @@
 > **Amended (operator, 2026-11-23).** The verbosity levels are the four
 > **GUI styles**, Executive, Compact, Detailed and Full, and Executive is
 > redefined around a manager-written summary of each turn that needs the
-> user: [Executive-Turn-Summary.md](Executive-Turn-Summary.md) (ETS-AREQ1 to
-> ETS-AREQ18). An entry's details and raw events move to the LLM view
-> (AFP-AREQ1); pipelines (AFP-AREQ7) and line numbers (AFP-AREQ8) are added.
+> user: [Executive-Turn-Summary.md](Executive-Turn-Summary.md) (ETS-REQ1 to
+> ETS-REQ18). An entry's details and raw events move to the LLM view
+> (AFP-REQ1); pipelines (AFP-REQ7) and line numbers (AFP-REQ8) are added.
 
 ## Why
 
@@ -30,7 +30,7 @@ everything we collapse, we also offer for expansion, so the user can really dig
 into the nitty gritty details if they wish. We also should offer a verbosity
 knob that controls the level of collapsing we do."
 
-## AFP-AREQ1: Nothing is lost: everything collapsed or hidden can be expanded
+## AFP-REQ1: Nothing is lost: everything collapsed or hidden can be expanded
 
 Every presentation rule below only changes how events are shown. Any event a
 rule hides, coalesces or shortens can be reached from the place it would have
@@ -38,10 +38,10 @@ appeared:
 
 - a coalesced group expands in place into its members;
 - a shortened output or thought expands to its full text;
-- a hidden event can be reached from the rows around it (AFP-AREQ2).
+- a hidden event can be reached from the rows around it (AFP-REQ2).
 
 Expansion is local: it changes one group, not the style. A fuller GUI style
-(AFP-AREQ4) shows the same details everywhere at once.
+(AFP-REQ4) shows the same details everywhere at once.
 
 - _Observed by:_ a test that, at every style, the set of events reachable by
   expanding everything in the feed, together with the events the LLM
@@ -57,7 +57,7 @@ two steps:
 
 - **rest**: the entry as the style shows it;
 - **open**: the full text, output or diff, a group's members, a pipeline's
-  stages (AFP-AREQ7).
+  stages (AFP-REQ7).
 
 The disclosure toggles between them (Enter or Space; Escape collapses).
 The facts and the raw events are reached through **Open in LLM**, in the
@@ -67,7 +67,7 @@ entry's context menu and as the last item of an open entry:
   came from: the request whose response made the tool call, or, for an
   event no exchange made, the last exchange started before it;
 - the exchange detail gains an **Events** tab (key `7`,
-  [LLM-Traffic-Visualizer.md → LTV-AREQ4](LLM-Traffic-Visualizer.md)) that
+  [LLM-Traffic-Visualizer.md → LTV-REQ4](LLM-Traffic-Visualizer.md)) that
   lists the session events between this exchange and the next of its
   thread, each with its facts (the prototype's FST-25 list: the tool and
   its input, the command, the working directory, the exit code, the times,
@@ -82,7 +82,7 @@ entry's context menu and as the last item of an open entry:
   Events tab showing the entry selected; a test over a recording without
   LLM capture that every event is listed in the Events tab.
 
-## AFP-AREQ2: Technical events are hidden from the timeline by default
+## AFP-REQ2: Technical events are hidden from the timeline by default
 
 These kinds of event are **technical**:
 
@@ -106,7 +106,7 @@ left out is reachable in two ways:
 The list of technical kinds is data, shared by both UIs, not a branch in each
 view.
 
-## AFP-AREQ3: Consecutive events of the same kind coalesce into one row
+## AFP-REQ3: Consecutive events of the same kind coalesce into one row
 
 Consecutive tool activity of the same kind, with no user or agent message
 between, is one row that names the count and the subjects:
@@ -135,7 +135,7 @@ between, is one row that names the count and the subjects:
 - **Edits.** Edits stay their own rows at Detailed and Full, because the
   diff is the point. At Compact they coalesce, with the summed line counts.
 
-## AFP-AREQ3b: The same fact is shown once
+## AFP-REQ3b: The same fact is shown once
 
 The operator: "There is also some redundant information (showing the same
 executed command twice, etc)". Real sessions report one action through
@@ -156,31 +156,31 @@ merged row:
 - keeps the richest form: the diff over the edit summary, the full output
   over a preview.
 
-The merged events stay reachable (AFP-AREQ1); at Full the row names its
+The merged events stay reachable (AFP-REQ1); at Full the row names its
 source event types and their count, and the events themselves are in the LLM view's Events tab. The merge rules are data, shared by both
-UIs, with a test per rule over the recordings (AFP-AREQ6).
+UIs, with a test per rule over the recordings (AFP-REQ6).
 
-## AFP-AREQ4: GUI styles: Executive, Compact, Detailed, Full
+## AFP-REQ4: GUI styles: Executive, Compact, Detailed, Full
 
 One knob sets how much is collapsed. It was a verbosity level from 0 to 3;
 since 2026-11-23 its four settings are the **GUI styles**, named, defined
 in
-[Executive-Turn-Summary.md → ETS-AREQ1 to ETS-AREQ3](Executive-Turn-Summary.md#ets-areq1-four-gui-styles).
+[Executive-Turn-Summary.md → ETS-REQ1 to ETS-REQ3](Executive-Turn-Summary.md#ets-req1-four-gui-styles).
 Its default is Compact (default; the operator may revise).
 
-| Style     | Shows                                                                                                                                                                                                                    |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Executive | for a turn that needs the user, the manager's executive summary as the turn's last message (ETS-AREQ9); for any other turn, its last message and its tool work as one line (`Worked 2m · read 6 files · ran 4 commands`) |
-| Compact   | messages; coalesced groups (AFP-AREQ3), a mixed run titled by its kinds (`Read 3 files, ran 5 commands`); outputs and thoughts shortened; technical events hidden (AFP-AREQ2)                                            |
-| Detailed  | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                                 |
-| Full      | technical events inline as quiet rows; full outputs                                                                                                                                                                      |
+| Style     | Shows                                                                                                                                                                                                                   |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Executive | for a turn that needs the user, the manager's executive summary as the turn's last message (ETS-REQ9); for any other turn, its last message and its tool work as one line (`Worked 2m · read 6 files · ran 4 commands`) |
+| Compact   | messages; coalesced groups (AFP-REQ3), a mixed run titled by its kinds (`Read 3 files, ran 5 commands`); outputs and thoughts shortened; technical events hidden (AFP-REQ2)                                             |
+| Detailed  | every tool call on its own row; longer outputs; thoughts in full; `· N hidden ·` markers                                                                                                                                |
+| Full      | technical events inline as quiet rows; full outputs                                                                                                                                                                     |
 
 - **Where the knob is.**
   - In the WebUI, the knob is the `[[E] GUI]` control: a tinted box with
     the style's initial nested in the view switch's **GUI** choice, in
     front of the label, which
     opens the GUI style menu
-    ([Executive-Turn-Summary.md → ETS-AREQ2](Executive-Turn-Summary.md#ets-areq2-the-e-gui-control)).
+    ([Executive-Turn-Summary.md → ETS-REQ2](Executive-Turn-Summary.md#ets-req2-the-e-gui-control)).
     It replaces the level glyph of the operator's 2026-11-21 amendment ("I
     think the verbosity picker can be shown as a popup menu that can be
     opened by clicking at appropriate control/symbol within the GUI
@@ -191,20 +191,20 @@ Its default is Compact (default; the operator may revise).
   - In the TUI, the knob is the `gui-style` picker of the Agent Activity
     view's status row, at the end of its left group, with
     `keys:pick-gui-style` and `keys:cycle-gui-style`
-    ([Executive-Turn-Summary.md → ETS-AREQ17](Executive-Turn-Summary.md#ets-areq17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
+    ([Executive-Turn-Summary.md → ETS-REQ17](Executive-Turn-Summary.md#ets-req17-a-gui-style-picker-in-the-agent-harbor-tuis-status-row)).
 - **Each style is configurable.** The table of this section is the default
   of each style; the user overrides it in their personal configuration
-  (ETS-AREQ15, ETS-AREQ16), and the rules of AFP-AREQ1 and AFP-AREQ3 that
+  (ETS-REQ15, ETS-REQ16), and the rules of AFP-REQ1 and AFP-REQ3 that
   keep everything reachable cannot be overridden.
 - **Scope of a change.** The style is the user's setting
-  (`ui.activity.style`; ETS-AREQ3). A
+  (`ui.activity.style`; ETS-REQ3). A
   change made with the knob applies to the current session view until it is
-  closed, unless the user saves it. The user's style rules (ETS-AREQ14) apply
+  closed, unless the user saves it. The user's style rules (ETS-REQ14) apply
   between that choice and the saved style.
 - **Keeping the reader's place.** Changing the style keeps the row at the top
-  of the viewport in place. Follow mode (TDP-AREQ25) is unaffected.
+  of the viewport in place. Follow mode (TDP-REQ25) is unaffected.
 
-## AFP-AREQ5: Patterns taken from the best agent TUIs
+## AFP-REQ5: Patterns taken from the best agent TUIs
 
 The operator names Claude Code and Grok's CLI as the best current
 presentations. The implementation studies both and adopts their patterns
@@ -246,29 +246,29 @@ docs, and the open-source Grok CLI's rendering code) found:
 - a header per call, with one `⎿` result line, and the state in the
   bullet's color;
 - clamps that end in `… +N lines` and name the expand key or click;
-- runs of reads and searches coalesced into one line (AFP-AREQ3);
-- a failure on its own red row (AFP-AREQ3);
+- runs of reads and searches coalesced into one line (AFP-REQ3);
+- a failure on its own red row (AFP-REQ3);
 - thinking as a one-line stub;
 - a sub-agent row that shows its latest step live and ends in a `Done (…)`
   summary;
 - one spinner line for the turn, with the elapsed time;
-- both a style knob (AFP-AREQ4) and a full view: the Full style, or the
+- both a style knob (AFP-REQ4) and a full view: the Full style, or the
   LLM view;
 - a reduced-motion mode.
 
-## AFP-AREQ6: Recorded sessions are the test data
+## AFP-REQ6: Recorded sessions are the test data
 
 The rules are tested against the recordings of real sessions that the
 Storybook stand-ins replay
-([WebUI-Testing-Architecture.md → WTA-AREQ13](WebUI-Testing-Architecture.md)):
+([WebUI-Testing-Architecture.md → WTA-REQ13](WebUI-Testing-Architecture.md)):
 
 - for each recording and each level, a snapshot of the rows;
-- a test of AFP-AREQ1's completeness.
+- a test of AFP-REQ1's completeness.
 
 A scenario that exercises one rule (a long run of reads, a failure inside a run
 of commands, a gap) is added under `tests/scenarios/webui-state/`.
 
-## AFP-AREQ7: A pipeline reads as a shell line; its stages and pipes expand
+## AFP-REQ7: A pipeline reads as a shell line; its stages and pipes expand
 
 ☐ Proposed (operator, 2026-11-23, verbatim): "pipeline commands should be
 first displayed in the way that the current feed displays them (as a single
@@ -291,7 +291,7 @@ they expand as a hex dump plus text column."
 - **A stage is a button.** Clicking a stage's command opens, under the line,
   that stage's details: its argv, working directory, status and exit code,
   start, end and duration, the bytes it wrote to stdout and stderr, and its
-  own output (stderr marked), clamped as outputs are (AFP-AREQ5, AFP-AREQ8).
+  own output (stderr marked), clamped as outputs are (AFP-REQ5, AFP-REQ8).
   Clicking it again closes them. Several stages can be open at once, in
   pipeline order.
 - **A byte counter is a button.** Clicking `|1.2K|` opens, under the line,
@@ -308,7 +308,7 @@ they expand as a hex dump plus text column."
   command and are not buttons, no byte counters are drawn, and one quiet
   line says `stage results not recorded`, as the prototype's FST-28 says.
   The per-stage records come from the `tool_result`'s `pipeline_stages`, which
-  the command tracer fills ([Command-Execution-Tracing.md CET-AREQ2 – CET-AREQ7](Command-Execution-Tracing.md#pipeline-byte-counts),
+  the command tracer fills ([Command-Execution-Tracing.md CET-REQ2 – CET-REQ7](Command-Execution-Tracing.md#pipeline-byte-counts),
   proposed 2026-11-24; nothing fills it yet, so every pipeline is drawn from
   its parsed stages today).
 - **Keyboard.** The stages and counters are in the tab order; Enter or
@@ -320,14 +320,14 @@ they expand as a hex dump plus text column."
   with a text column; a test over a recording with no pipeline records that
   no counter is drawn.
 
-## AFP-AREQ8: Line numbers, collapsed and expanded, so expanding moves nothing
+## AFP-REQ8: Line numbers, collapsed and expanded, so expanding moves nothing
 
 ☐ Proposed (operator, 2026-11-23, verbatim): "Care should be taken to
 ensure that expanding an event doesn't move its text around - right now it
 moves because line numbers are displayed when expanded and they are not
 displayed when not expanded. I suggest displaying them in both modes."
 
-- **Always numbered.** Outputs, file contents, pipe text (AFP-AREQ7) and
+- **Always numbered.** Outputs, file contents, pipe text (AFP-REQ7) and
   diffs show a line-number gutter whether they are clamped or open. A diff
   numbers by the file's lines, old and new.
 - **The gutter is sized for the whole text.** Its width is set from the
@@ -338,7 +338,7 @@ displayed when not expanded. I suggest displaying them in both modes."
   already shown stays where it was. A clamp that shows the head and the
   tail numbers the tail with its real numbers (`… lines 6–118 …` between),
   and opening fills the gap without moving the head. The feed keeps the
-  reader's place as AFP-AREQ4 does.
+  reader's place as AFP-REQ4 does.
 - **Copying excludes the gutter.** Selecting and copying text never copies
   the numbers.
 - _Observed by:_ a component test that opening a clamped 120-line output

@@ -16,7 +16,7 @@ sessions by syncing **soft credentials**, and — to the degree the developer au
 credential renewal using optional **hard credentials** or interactive escalation.
 
 This document is the root specification for the credential-automation suite and holds its
-authoritative requirements (`CRED-AREQ1`–`CRED-AREQ14`), routing to the detail specifications:
+requirements (`CRED-REQ1`–`CRED-REQ14`), routing to the detail specifications:
 
 - [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md): minting and capturing soft
   credentials, the registry ⇄ vault bridge, blind-relay synchronization, and the least-privilege
@@ -34,28 +34,28 @@ authoritative requirements (`CRED-AREQ1`–`CRED-AREQ14`), routing to the detail
 
 ## Implementation Status
 
-| Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------------------------------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Credential-kind taxonomy, per-executor lineage, profile-safe detector    | ✓      | [`kind.rs`](../crates/ah-credentials/src/kind.rs), [`lineage.rs`](../crates/ah-credentials/src/lineage.rs), [`profile_safe.rs`](../crates/ah-credentials/src/profile_safe.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Soft-credential minting (`claude`, `codex`, `gemini`) and vault bridge   | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs), [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Open-server blind relay and `push` / `pull` / `sync` CLI                 | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Portable `SessionBundle` capture, DBSC gate, and profile injection       | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); success path verified in Chromium, verify-failure discard e2e pending (M7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Vault-backed 2FA factor store (`Totp`, `SoftTokenCredential`)            | ✓      | [`two_factor.rs`](../crates/ah-credentials/src/two_factor.rs), `ah credentials 2fa`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Add-account consent UX and per-provider capability descriptors           | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), `GET /api/v1/login-capabilities/{provider}` (M16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| Post-login hard-credential enrollment drivers                            | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP capture, email-channel mint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Email magic-link correlation engine and least-privilege Gmail forwarding | ⚠     | Engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook bridge and Gmail filter automation planned (M23)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model                |
-| Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ⚠     | CRED-AREQ11 implemented: every secret prompt goes through [`ah-secret-prompt`](../crates/ah-secret-prompt/src/lib.rs) (VP1). CRED-AREQ12 implemented: `ah credentials passphrase change` ([`passphrase_change.rs`](../crates/ah-cli/src/credentials/passphrase_change.rs)), the staged change, journal and recovery in [`ah-vault`](../crates/ah-vault/src/passphrase_change.rs), the `.enc` re-encryption in [`ah-credentials`](../crates/ah-credentials/src/passphrase_change.rs) (VP2). CRED-AREQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device): planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (the proxy's passphrase is infra's, VP4) |
-| Muse Code credentials: `add` / `import muse`, sealing, launch projection | ⚠     | CRED-AREQ14: [`muse_login.rs`](../crates/ah-credentials/src/muse_login.rs), [`credentials/muse.rs`](../crates/ah-cli/src/credentials/muse.rs), projection in [`agent/start.rs`](../crates/ah-cli/src/agent/start.rs) (SAC-M15 of [`milestones/2026-12-04-Shared-Agent-Configuration.milestones.org`](../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org)). The Meta-account login keeps one holder until the mint-revocation measurement of [§ Muse Code](#muse-code-an-api-key-and-a-meta-account-login); the operator's own import is outstanding                                                                                                                                                                                                        |
+| Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Credential-kind taxonomy, per-executor lineage, profile-safe detector    | ✓      | [`kind.rs`](../crates/ah-credentials/src/kind.rs), [`lineage.rs`](../crates/ah-credentials/src/lineage.rs), [`profile_safe.rs`](../crates/ah-credentials/src/profile_safe.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Soft-credential minting (`claude`, `codex`, `gemini`) and vault bridge   | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs), [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Open-server blind relay and `push` / `pull` / `sync` CLI                 | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Portable `SessionBundle` capture, DBSC gate, and profile injection       | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); success path verified in Chromium, verify-failure discard e2e pending (M7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Vault-backed 2FA factor store (`Totp`, `SoftTokenCredential`)            | ✓      | [`two_factor.rs`](../crates/ah-credentials/src/two_factor.rs), `ah credentials 2fa`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Add-account consent UX and per-provider capability descriptors           | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), `GET /api/v1/login-capabilities/{provider}` (M16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Post-login hard-credential enrollment drivers                            | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP capture, email-channel mint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Email magic-link correlation engine and least-privilege Gmail forwarding | ⚠     | Engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook bridge and Gmail filter automation planned (M23)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model             |
+| Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ⚠     | CRED-REQ11 implemented: every secret prompt goes through [`ah-secret-prompt`](../crates/ah-secret-prompt/src/lib.rs) (VP1). CRED-REQ12 implemented: `ah credentials passphrase change` ([`passphrase_change.rs`](../crates/ah-cli/src/credentials/passphrase_change.rs)), the staged change, journal and recovery in [`ah-vault`](../crates/ah-vault/src/passphrase_change.rs), the `.enc` re-encryption in [`ah-credentials`](../crates/ah-credentials/src/passphrase_change.rs) (VP2). CRED-REQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device): planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (the proxy's passphrase is infra's, VP4) |
+| Muse Code credentials: `add` / `import muse`, sealing, launch projection | ⚠     | CRED-REQ14: [`muse_login.rs`](../crates/ah-credentials/src/muse_login.rs), [`credentials/muse.rs`](../crates/ah-cli/src/credentials/muse.rs), projection in [`agent/start.rs`](../crates/ah-cli/src/agent/start.rs) (SAC-M15 of [`milestones/2026-12-04-Shared-Agent-Configuration.milestones.org`](../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org)). The Meta-account login keeps one holder until the mint-revocation measurement of [§ Muse Code](#muse-code-an-api-key-and-a-meta-account-login); the operator's own import is outstanding                                                                                                                                                                                                      |
 
-## Authoritative Requirements
+## Requirements
 
 Stated and confirmed by the developer on 2026-10-15, except where a requirement gives its own
-date: CRED-AREQ11–CRED-AREQ13 record the operator's decisions of 2026-11-25, and CRED-AREQ14 the
+date: CRED-REQ11–CRED-REQ13 record the operator's decisions of 2026-11-25, and CRED-REQ14 the
 operator's decision of 2026-12-11, quoted in each.
 
-### CRED-AREQ1: Fleet-wide visibility of credentials, sessions, and factors
+### CRED-REQ1: Fleet-wide visibility of credentials, sessions, and factors
 
 The developer can inspect every agent credential, browser session, and enrolled 2FA factor in one
 place (WebUI and TUI), with per-executor health, expiry, last-refresh provenance, and actionable
@@ -64,7 +64,7 @@ Rationale: multi-executor fleets fail silently when token expiry or lineage inva
 per host. Observed: WebUI and TUI credentials views render per-executor status matrices and pass
 the never-render-secret invariant tests.
 
-### CRED-AREQ2: Warm sessions via synced soft credentials
+### CRED-REQ2: Warm sessions via synced soft credentials
 
 Soft credentials that are portable across machines — long-lived issued tokens
 (`CredentialKind::LongLivedIssuedToken`), static API keys (`CredentialKind::StaticKey`), and
@@ -76,7 +76,7 @@ add startup latency and trigger provider anti-bot and new-device step-up challen
 soft credential minted or captured on executor A and synced to executor B launches an
 authenticated session on B with zero login-flow round trips.
 
-### CRED-AREQ3: First-class soft-credential-only posture with manual refresh
+### CRED-REQ3: First-class soft-credential-only posture with manual refresh
 
 A developer who chooses never to entrust hard credentials (TOTP seeds, passkeys, email magic-link
 channels) to Agent Harbor (`LoginAutonomy::HumanAlways`, `enroll: []`) can still mint or capture
@@ -91,7 +91,7 @@ must remain a complete, ergonomic operating mode. Observed: an account connected
 expiry urgency, and completes manual re-authentication and re-sync without enrolling any 2FA
 factor.
 
-### CRED-AREQ4: Optional unattended renewal via enrolled hard credentials
+### CRED-REQ4: Optional unattended renewal via enrolled hard credentials
 
 When the developer explicitly grants unattended re-authentication for an account
 (`LoginAutonomy::StoredFactors` or `PlusSms`), Agent Harbor uses the enrolled hard credential
@@ -101,7 +101,7 @@ human intervention. Rationale: unattended overnight and scheduled runs require a
 when soft sessions or tokens expire. Observed: against the hermetic mock provider (and gated live
 providers), an expired credential with an enrolled factor recovers to healthy unattended.
 
-### CRED-AREQ5: Login-flow coverage and navigation-chrome escalation
+### CRED-REQ5: Login-flow coverage and navigation-chrome escalation
 
 When a login or renewal requires human interaction (by policy under `HumanAlways`, for
 device-bound sessions such as Google DBSC, or on an unhandled step-up challenge), Agent Harbor
@@ -112,7 +112,7 @@ selection, password-recovery navigation, and origin verification require native 
 browser navigation controls. Observed: `test_login_escalation_rejects_screencast_surface` and
 request-scoped RemoteView provisioning.
 
-### CRED-AREQ6: Multi-executor lineage and device-binding safety
+### CRED-REQ6: Multi-executor lineage and device-binding safety
 
 Agent Harbor never silently invalidates a credential by concurrently applying a single-executor
 rotating OAuth lineage (`CredentialKind::RotatingToken`) across multiple active executors, and
@@ -126,7 +126,7 @@ refresh, and DBSC cookies cannot authenticate on another device's TPM. Observed:
 `test_device_bound_session_flagged_non_migratable` and vault-bridge single-holder gating for rotating
 credentials.
 
-### CRED-AREQ7: Provable correctness across hermetic CI, cached-soft/hard live CI, and interactive `ah ask` verification
+### CRED-REQ7: Provable correctness across hermetic CI, cached-soft/hard live CI, and interactive `ah ask` verification
 
 Every automated login, factor enrollment, session migration, and sync flow is verified across three
 layers: (1) deterministic hermetic mock-provider tests (`ah-cred-test-server`) persisted as default
@@ -144,7 +144,7 @@ operator's fleet. Observed: hermetic test suites pass offline; gated live suite 
 `soft_secret_refs` from `hard_secret_refs` and self-skips without secrets; interactive `ah ask`
 acceptance validates both local and synced remote credentials.
 
-### CRED-AREQ8: Scope boundaries (non-goals)
+### CRED-REQ8: Scope boundaries (non-goals)
 
 Non-goal: this subsystem does not redefine core vault cryptography, device enrollment, or team key
 wrapping ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)), the
@@ -154,7 +154,7 @@ Rationale: keeps third-party provider credential lifecycle orthogonal to platfor
 and sandbox confinement. Observed: module and spec boundaries delegate those concerns to their
 owning specifications.
 
-### CRED-AREQ9: Multi-profile personal browser import and batch account automation
+### CRED-REQ9: Multi-profile personal browser import and batch account automation
 
 Agent Harbor discovers all personal browser profiles on the developer's workstation (resolving human
 profile names, signed-in emails, active LLM provider sessions, and co-located web-mail sessions),
@@ -171,7 +171,7 @@ sessions; batch import creates distinct accounts and vault-sealed `SessionBundle
 token-mint and email-forwarding playbooks complete against hermetic multi-profile and web-mail
 fixtures.
 
-### CRED-AREQ10: Test/automation isolation from the real on-device credential store
+### CRED-REQ10: Test/automation isolation from the real on-device credential store
 
 A process identifiable as a test run or automated harness — not an interactive human invocation —
 MUST be refused, loudly and before any file is written, if resolving the credential-storage
@@ -261,7 +261,7 @@ flow and creating `$HOME/.config/agent-harbor/credentials/temp/`, exactly the in
 narrow override is set to its exact sentinel value, but remains refused when the override variable is
 set to some other, accidentally-plausible value.
 
-### CRED-AREQ11: A secret typed at a prompt never appears on the terminal
+### CRED-REQ11: A secret typed at a prompt never appears on the terminal
 
 Stated by the operator on 2026-11-25, after the vault passphrase they typed at `ah credentials
 mint` was shown in clear: "when agent harbor or the script that you called asked me for the vault
@@ -282,7 +282,7 @@ after the prompt, also after Ctrl-C; the same command with the secret piped on s
 Detail: [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device),
 [CLI/credentials.md § Secret prompts](CLI/credentials.md#secret-prompts).
 
-### CRED-AREQ12: The operator can change the vault passphrase of a device
+### CRED-REQ12: The operator can change the vault passphrase of a device
 
 Stated by the operator on 2026-11-25: "Is there a command for changing the vault credentials? I'd
 like to change them to something I remember." No command did; the operator chose to have one
@@ -311,7 +311,7 @@ wrapped items byte for byte as they were and the old passphrase working. Detail:
 [§ Changing the passphrase](#changing-the-passphrase),
 [CLI/credentials.md § ah credentials passphrase change](CLI/credentials.md#ah-credentials-passphrase-change).
 
-### CRED-AREQ13: A store run by a service account seals without a prompt
+### CRED-REQ13: A store run by a service account seals without a prompt
 
 Stated by the operator on 2026-11-25, about the remote LLM proxy's credential store: "If they
 are used automatically when consuming the accounts, I think they should be also used when storing
@@ -334,7 +334,7 @@ passphrase, the vault stays locked and `mint --from-stdin` reports that nothing 
 [§ Stores run by a service account](#stores-run-by-a-service-account),
 [Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device).
 
-### CRED-AREQ14: A Muse login imported once starts Muse on every host
+### CRED-REQ14: A Muse login imported once starts Muse on every host
 
 Stated by the operator on 2026-12-11, when asked whether a Muse Code run could use their Muse
 login: "Aren't my muse credentials already imported in the agent harbor vault? Someone should
@@ -371,7 +371,7 @@ met with an API key.
 
 ## The Soft and Hard Credential Model
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ4, CRED-REQ6, CRED-REQ9.
 
 Agent Harbor separates credentials into **two functional tiers** with distinct roles in session
 startup, fleet synchronization, and security posture:
@@ -400,18 +400,18 @@ startup, fleet synchronization, and security posture:
 
 ## Credential Kinds and Multi-Executor Sync Strategy
 
-Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
+Serves: CRED-REQ2, CRED-REQ3, CRED-REQ6.
 
 Whether a credential is synced across executors by default, synced on explicit handoff, or refused
 depends on its `CredentialKind` and portability:
 
-| Credential / Factor Kind                             | Tier | Examples                                                                                                                                           | Multi-executor & sync strategy                                                                                                                                                                                                                          |
-| ---------------------------------------------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI), Muse's Meta API key                     | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                                           |
-| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                                                          | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)).             |
-| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                                                                | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                                           |
-| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`, Muse's Meta-account login (single holder until measured, CRED-AREQ14) | **Per-executor lineage; handover to the LLM proxy host only (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection) and never sealed for every device, whether minted, added or imported (Remote-LLM-Proxy Q59). |
-| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                                                         | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                                        |
+| Credential / Factor Kind                             | Tier | Examples                                                                                                                                          | Multi-executor & sync strategy                                                                                                                                                                                                                          |
+| ---------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI), Muse's Meta API key                    | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                                           |
+| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                                                         | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)).             |
+| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                                                               | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                                           |
+| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`, Muse's Meta-account login (single holder until measured, CRED-REQ14) | **Per-executor lineage; handover to the LLM proxy host only (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection) and never sealed for every device, whether minted, added or imported (Remote-LLM-Proxy Q59). |
+| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                                                        | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                                        |
 
 **Subscription-backed long-lived issued tokens (`LongLivedIssuedToken`) are the preferred soft
 credential wherever a provider offers one.** For a Claude subscription account
@@ -450,7 +450,7 @@ rotates the refresh token is a documented property of the provider, recorded in 
   (`grok login`), goose, Cline and every other provider — rotating** (documented, or not ruled
   out) ([Credential-Automation-Discovery.md](Credential-Automation-Discovery.md) D1). A provider
   absent from the table is treated as rotating.
-- **Meta (Muse Code's Meta-account login) — single holder until measured** (CRED-AREQ14).
+- **Meta (Muse Code's Meta-account login) — single holder until measured** (CRED-REQ14).
   Muse never presents the refresh token, so no refresh lineage diverges, but each holder mints a
   key of its own from the shared access token, and whether a mint revokes the other holders' keys
   is not measured. A Meta API key has no refresh token and is a static key. See
@@ -475,12 +475,12 @@ interactive login or `grok login`):**
   Every other copy is retired, `push` never uploads a held login (its vault object becomes a
   secret-free tombstone), and the Agent Harbor server records the holder in the proxy's
   registration. For a held login the proxy host is the one executor of the lineage, so this
-  satisfies CRED-AREQ6 across the fleet rather than per executor
+  satisfies CRED-REQ6 across the fleet rather than per executor
   ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
 
 ### Muse Code: an API key and a Meta-account login
 
-Serves: CRED-AREQ14, CRED-AREQ6.
+Serves: CRED-REQ14, CRED-REQ6.
 
 Measured against Muse Code 1.4.15 on 2026-12-11, in session-private homes with dummy values and
 no network (`unshare -rn`), with local stand-ins for Meta's endpoints
@@ -543,10 +543,10 @@ the command that signs in once more into a file of its own and imports it
 
 ## Per-Executor Lineage and the Profile Model
 
-Serves: CRED-AREQ6.
+Serves: CRED-REQ6.
 
 > ☐ **Proposed** (2026-10-26,
-> [Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2):
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-REQ2):
 > each per-executor lineage becomes a **credential** recorded in the vault
 > under its account, with its holder, so every device lists the account once
 > with all its lineages. A device that needs a lineage of an account mints
@@ -581,7 +581,7 @@ lineage and never consumes another active executor's rotating token.
 
 ## Unattended Authentication: Factors and the Autonomy Dial
 
-Serves: CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ3, CRED-REQ4.
 
 "How durable / how unattended" is a **policy the developer (or org) sets**, per account or
 fleet-wide — a trade of convenience for granted trust:
@@ -634,7 +634,7 @@ and is the strongest escalation-eliminating path:
 
 ## Refresh Urgency (Per-Executor, Reactive-First)
 
-Serves: CRED-AREQ1, CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ1, CRED-REQ3, CRED-REQ4.
 
 Routine access-token refresh within an active OAuth session is the _agent's own job_; Agent Harbor
 does not preempt it. `RefreshUrgency` means **"this executor's credential needs an AH-driven or
@@ -654,7 +654,7 @@ status matrix** rather than a single global status.
 
 ## Hot-Swap, the Serving/Lineage Split, and Warm Alternates
 
-Serves: CRED-AREQ2, CRED-AREQ6.
+Serves: CRED-REQ2, CRED-REQ6.
 
 When an account hits its session or weekly budget, `llm-api-proxy` **hot-swaps** to an alternate
 account mid-session. The swap mechanism is per-agent, selected by
@@ -697,10 +697,10 @@ demand or routes instead.
 
 ## Login-Browser Engine & Anti-Detection
 
-Serves: CRED-AREQ2, CRED-AREQ4, CRED-AREQ5.
+Serves: CRED-REQ2, CRED-REQ4, CRED-REQ5.
 
 **Policy** (decided 2026-11-16 by Zahary Karadjov; [Browser-Command.md
-BRW-AREQ3](Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved),
+BRW-REQ3](Browser-Automation/Browser-Command.md#brw-req3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved),
 amended 2026-11-18): every browser Agent Harbor drives toward a provider, the login browser
 included, is indistinguishable from a regular end-user browser, so a provider has no basis on
 which to block it. It presents the browser engine it really runs, consistently, and removes every
@@ -736,7 +736,7 @@ providers block embedded frameworks; see [Browser-Automation/README.md](Browser-
 
 ### Per-Provider Login Adapters (M2)
 
-Serves: CRED-AREQ2, CRED-AREQ4.
+Serves: CRED-REQ2, CRED-REQ4.
 
 The login driver is one pipeline, `navigate -> login -> challenge hook -> capture`, run against a
 `LoginTransport` (a real browser through the Playwright harness, or the in-process HTTP transport
@@ -808,7 +808,7 @@ until it is done. A real vendor that refuses the posture is a defect of the same
 
 ### Product Path: `ah credentials login` (M2)
 
-Serves: CRED-AREQ2, CRED-AREQ4, CRED-AREQ5.
+Serves: CRED-REQ2, CRED-REQ4, CRED-REQ5.
 
 `ah credentials login --provider <codex|grok|gemini|copilot|cursor>` is the user-reachable path to
 the adapters above. It runs the provider's adapter in a real Chromium that the `ah` binary starts
@@ -943,7 +943,7 @@ is the survey result the milestone's NEEDS-LIVE notes ask for.
 
 ## Escalation Surfaces
 
-Serves: CRED-AREQ5.
+Serves: CRED-REQ5.
 
 When automation cannot proceed (or the account uses `LoginAutonomy::HumanAlways`), Agent Harbor
 surfaces the live login to the developer
@@ -964,7 +964,7 @@ for its lifetime ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)
 
 ## Browser-Session-Backed Credentials and Multi-Profile Import
 
-Serves: CRED-AREQ2, CRED-AREQ6, CRED-AREQ9.
+Serves: CRED-REQ2, CRED-REQ6, CRED-REQ9.
 
 Where a soft credential is a browser session, persistence and cross-executor warm startup use the
 `SessionBundle` mechanism in [Browser-Session-Migration.md](Browser-Session-Migration.md), sealed
@@ -991,7 +991,7 @@ For operators who manage multiple LLM accounts across multiple personal browser 
 
 ## Weekly-Limit Resets and Capacity Planning
 
-Serves: CRED-AREQ1.
+Serves: CRED-REQ1.
 
 Codex/ChatGPT grant expiring **usage-limit reset** tokens. Deciding when to spend them and how that
 feeds into routing is specified in
@@ -1000,7 +1000,7 @@ reusing this subsystem's provider automation (`reset.rs`), usage-telemetry loop,
 
 ## Credentials & Sessions Page (WebUI + TUI)
 
-Serves: CRED-AREQ1, CRED-AREQ3, CRED-AREQ4.
+Serves: CRED-REQ1, CRED-REQ3, CRED-REQ4.
 
 The WebUI (`CredentialsManager.tsx`) and `ah-tui` (`credentials_view.rs`) expose three views over
 secret-free view models:
@@ -1018,7 +1018,7 @@ secret-free view models:
 
 ## REST API (Local Vault-Holding Daemon)
 
-Serves: CRED-AREQ1, CRED-AREQ4.
+Serves: CRED-REQ1, CRED-REQ4.
 
 Because the vault is zero-knowledge, per-account health, expiry, and urgency are computed
 client-side by the local `ah-rest-server` holding the unlocked vault (while remote relay servers
@@ -1034,7 +1034,7 @@ expose only the blind ciphertext endpoints `/api/v1/vault/objects*`):
 
 ## The Vault Passphrase on a Device
 
-Serves: CRED-AREQ11, CRED-AREQ12, CRED-AREQ13.
+Serves: CRED-REQ11, CRED-REQ12, CRED-REQ13.
 
 Each device of a vault protects its copy of the vault key (the UMK) with a passphrase of its own:
 `vault/umk.json` holds the UMK wrapped under the Root Unlock Key that Argon2id derives from the
@@ -1109,7 +1109,7 @@ again:
 
 - **`prepared`**: roll back. For each item whose `.passphrase-old` file exists, rename it back
   over the item; remove every `.passphrase-new` file; remove the journal. The store opens with the
-  old passphrase only, as CRED-AREQ12 requires.
+  old passphrase only, as CRED-REQ12 requires.
 - **`committed`**: finish. Remove the remaining `.passphrase-old` and `.passphrase-new` files and
   the journal. The store opens with the new passphrase only; no wrapping under the old passphrase
   is left on the store.
@@ -1152,13 +1152,13 @@ is the operator's passphrase for the store at the default location, and `AH_HOME
 store, which is a device of its own with its own passphrase (Self-Hosted-Fleet.md §3.6.1: a joining
 device protects the vault "with a passphrase of this device's own"). Reading the file there would
 offer one store's passphrase to another, and would let a test that isolates itself with `AH_HOME`
-(the isolation CRED-AREQ10 relies on) unlock with a passphrase file from the real home directory.
+(the isolation CRED-REQ10 relies on) unlock with a passphrase file from the real home directory.
 A store named by `AH_HOME` gets its passphrase from `AH_VAULT_PASSPHRASE_FILE`, the systemd
 credential or the prompt.
 
 ## Testing Strategy
 
-Serves: CRED-AREQ7.
+Serves: CRED-REQ7.
 
 - **Tier 1 — Hermetic mock provider (persisted CI hard gate on every PR/commit).**
   `ah-cred-test-server` serves scriptable per-provider-class login pages (username/password, TOTP,

@@ -142,6 +142,15 @@ linked by the shim, the ACP client, and the proxy. It owns three things:
      running its declared tool command and landing the marker on the remote FS. We
      don't over-engineer the matcher in isolation: if the declared command matches
      end-to-end for every real agent, it's correct.
+   - **Shielded values (☐ planned).** Entries hold the shielded command. Before
+     matching, the routing service has the proxy shield the rendered exec with the
+     session's placeholder map, so a command that the agent runs with a rehydrated value matches
+     its entry, and no plaintext secret enters the allowlist, its logs or its
+     persistence. The map stays with the proxy side and is never handed to the shim.
+     When a value in the exec can't be mapped to exactly one placeholder, or the
+     proxy or its map is gone (a restart), while an entry with a placeholder waits,
+     the match is refused with a named error, and the command doesn't fall back to
+     running locally. _Design choice, 2026-12-23._
 
 Both writers and the reader link the same module, so the write format and the
 match logic can never drift.
@@ -152,7 +161,8 @@ Consume-on-match makes a plain shared file racy (the reader would have to rewrit
 it). Instead the **authoritative allowlist lives in the command-exec / session
 service** the shim already talks to. The shim, at each exec decision, issues a
 `match_and_consume(rendered_signature) -> Route | Local` RPC; the service
-atomically matches, removes the entry on a hit, and answers. Writers (ACP client,
+atomically matches, removes the entry on a hit, and answers (☐ planned: a third
+answer, `Refuse`, see [Corner cases](#corner-cases)). Writers (ACP client,
 proxy) call `insert(entry)` on the same service.
 
 - Atomic match+remove eliminates any file race and gives consume-on-match for
@@ -201,7 +211,9 @@ simply call the idempotent `insert`. Whether a native launch runs in allowlist
 mode follows from its capture and nothing else: a launch the proxy observes gets
 the proxy-populated allowlist, and one it does not observe has no allowlist socket,
 which the shim treats as route-everything. There is no per-agent capability flag
-to configure. A non-match is not a per-agent property — see corner cases.
+to configure. A non-match is not a per-agent property — see corner cases, where
+the planned refusal of a missed shell command is the one behaviour that is
+switched on per agent.
 
 ## Corner cases
 
@@ -216,6 +228,17 @@ to configure. A non-match is not a per-agent property — see corner cases.
   bug through their remote-FS / no-local-leak assertions, after the fact; a miss
   never mis-routes an unrelated exec to the remote. No per-agent "unmatchable"
   concept exists.
+- **A shell that matches nothing while a tool command is waiting** (☐ planned).
+  The service answers `Refuse` instead of `Local` when all of these hold: the
+  exec starts a shell command, its working directory is inside the session's
+  workspace, the session's tools belong on another machine, and an entry that
+  the proxy observed for this session is still waiting. The exec then fails with an
+  error that shows the shell command and the waiting entry, both redacted. Every
+  other non-match runs local as described above, so a `git` or `ripgrep` that is
+  started directly is unaffected. _Design choice, 2026-12-28._
+  The refusal is switched on for an agent only after entries expire as described
+  below and after its real-agent integration cells, configured hooks and status-line
+  commands included, show that no other shell runs while a tool command waits.
 - **Top-level vs transitive.** One tool command may fork a process tree
   (`npm test` → node → workers). Only the top-level exec matching the entry is the
   routing decision; children run on the remote already. Mirrors AHR-Event-Fusion's
