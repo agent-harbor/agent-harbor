@@ -11,8 +11,8 @@
 //! - `sudo`: a script that notes its arguments, runs nothing and succeeds, as with a
 //!   ticket that is still valid. `ah` takes it from `AH_SUDO_REAL_SUDO`, before any
 //!   other place, so no case reaches the host's `sudo`.
-//! - `claude`: a script that notes the commands its broker allows. The broker is armed
-//!   before the agent starts and gives them to it.
+//! - `claude`: a script that notes the commands its broker allows, and whether it may be
+//!   asked for others. The broker is armed before the agent starts and gives them to it.
 //! - The program that the broker's shim names, which no case runs.
 //! - For a daemon, the `ah` it launches sessions with: a script that notes the sudo
 //!   settings it is handed and then runs the real one. The adapter that a daemon needs
@@ -49,6 +49,8 @@ struct Launch {
     stderr: String,
     /// The commands that the agent's broker allows.
     allowed: String,
+    /// `1` when the agent may ask its broker for other commands.
+    asks: String,
     /// The arguments of each call of the stand-in for `sudo`.
     sudo: Vec<String>,
     /// The sudo settings that a daemon handed to each `ah` it ran.
@@ -159,7 +161,9 @@ impl Fixture {
                 format!(
                     "#!/bin/sh\n\
                      if [ \"$1\" = --version ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+                     echo \"${{AH_SUDO_ALLOW_DYNAMIC-{NONE}}}\" >'{}'\n\
                      echo \"${{AH_SUDO_ALLOWED_COMMANDS-{NONE}}}\" >'{}'\n",
+                    note("asks"),
                     note("allowed")
                 ),
             ),
@@ -234,7 +238,7 @@ impl Fixture {
         let stand_in = self.root.join("bin/sudo");
         let text = std::fs::read_to_string(&stand_in).expect("the stand-in for sudo");
         assert!(text.contains("sudo.calls"), "it is no stand-in");
-        for note in ["sudo.calls", "allowed", "handed"] {
+        for note in ["sudo.calls", "allowed", "asks", "handed"] {
             let _ = std::fs::remove_file(self.root.join(note));
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -288,6 +292,7 @@ impl Fixture {
         Launch {
             stderr,
             allowed: read("allowed").trim().to_string(),
+            asks: read("asks").trim().to_string(),
             sudo: lines("sudo.calls"),
             handed: lines("handed"),
         }
@@ -519,6 +524,57 @@ fn a_settled_launch_takes_no_sudo_from_a_file() {
     let launch = fixture.start(&[], &[], &[settled, ("AH_SUDO_CONFIG_JSON", given)]);
     launch.assert_allows("made-up-given");
     fixture.start(&[], &[], &[]).assert_allows("made-up-users");
+}
+
+/// The machine's `[sudo]`, which allows two commands and requests for others.
+const MACHINES: &str =
+    "[sudo]\nallow-dynamic = true\nallowed-commands = \"made-up-a, made-up-b\"\n";
+
+/// A session's launch, as a server starts it with `sudo` for its settings, on a machine whose
+/// `[sudo]` allows more: in the user's file, in the managed file, and pinned there.
+/// `check` gets each launch.
+fn on_a_machine_that_allows_more(test: &str, sudo: Option<&str>, check: impl Fn(&Launch)) {
+    let mut fixture = Fixture::new(test);
+    let managed = fixture.root.join("managed.toml");
+    let named = managed.display().to_string();
+    let pinned = format!("enforced = [\"sudo\"]\n{MACHINES}");
+    for (users, manageds) in [(MACHINES, ""), ("", MACHINES), ("", pinned.as_str())] {
+        fixture.user(users);
+        std::fs::write(&managed, manageds).expect("the managed file");
+        let mut variables = vec![("AH_MANAGED_CONFIG", named.as_str())];
+        // Control: the machine's settings count for a launch that no server decided on.
+        let own = fixture.start(&[], &[], &variables);
+        own.assert_allows("made-up-a, made-up-b");
+        assert_eq!(own.asks, "1");
+
+        variables.push(("AH_SUDO_SETTLED", "1"));
+        variables.extend(sudo.map(|sudo| ("AH_SUDO_CONFIG_JSON", sudo)));
+        check(&fixture.start(&[], &[], &variables));
+    }
+}
+
+/// Sudo that a session has explicitly off stays off on a machine that allows it. The server
+/// hands over no settings then (`a_launcher_gets_the_sudo_settings_of_its_session_and_no_others`).
+/// Falsified by taking the configuration's in their place.
+#[test]
+fn sudo_that_a_session_has_off_is_not_turned_on_by_the_machine() {
+    let test = "sudo_that_a_session_has_off_is_not_turned_on_by_the_machine";
+    on_a_machine_that_allows_more(test, None, |launch| {
+        launch.assert_allows(NONE);
+        assert_eq!(launch.asks, NONE);
+    });
+}
+
+/// A session's shorter list is not made longer by the machine's, and the session may ask for
+/// nothing else. Falsified by taking the configuration's list, or its `allow-dynamic`.
+#[test]
+fn a_sessions_shorter_list_is_not_made_longer_by_the_machine() {
+    let test = "a_sessions_shorter_list_is_not_made_longer_by_the_machine";
+    let shorter = r#"{"allowed-commands":"made-up-a"}"#;
+    on_a_machine_that_allows_more(test, Some(shorter), |launch| {
+        launch.assert_allows("made-up-a");
+        assert_eq!(launch.asks, "0");
+    });
 }
 
 #[test]

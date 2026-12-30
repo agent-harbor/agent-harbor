@@ -3840,6 +3840,11 @@ fn a_launcher_gets_the_sudo_settings_of_its_session_and_no_others() {
     for (sudo, expected) in [
         (None, None),
         (Some(serde_json::json!({ "run-as": "a" })), None),
+        // Explicitly off.
+        (
+            Some(serde_json::json!({ "allow-dynamic": false, "allowed-commands": "" })),
+            None,
+        ),
         (
             Some(serde_json::json!({ "allowed-commands": "made-up-command" })),
             Some("made-up-command"),
