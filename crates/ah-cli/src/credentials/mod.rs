@@ -37,6 +37,8 @@ pub mod projection;
 pub mod refresh;
 pub mod refresh_adapter;
 pub mod remote_refresh;
+#[cfg(target_os = "linux")]
+pub(crate) mod sandbox_hiding;
 pub mod scan;
 pub mod service_credentials;
 pub mod service_oauth;

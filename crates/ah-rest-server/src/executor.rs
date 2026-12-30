@@ -9993,6 +9993,11 @@ impl TaskExecutor {
             task_branch.map(str::to_string),
         );
         cmd.args(create.args());
+        // For a sandboxed session it refuses a workspace whose copy would show
+        // a place that the sandbox hides, before it makes the copy.
+        cmd.args(ah_core::branch_ops::sandbox_arg(
+            !session_requests_no_sandbox(session),
+        ));
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.

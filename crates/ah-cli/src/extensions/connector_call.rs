@@ -178,6 +178,25 @@ fn server_environment(
     Ok(env)
 }
 
+/// What the call's sandbox hides beside Agent Harbor's own state: every data
+/// source, the homes managed for agents, and the credential registry where the
+/// host's configuration puts it.
+#[cfg(target_os = "linux")]
+fn hidden_from_call(run_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut hidden = crate::agent::data_source_grant::directory_exposure(
+        &crate::data_access_cmd::configured_data_access_policy(),
+        &[],
+        &[],
+    )?
+    .hidden;
+    hidden.extend(crate::credentials::sandbox_hiding::hidden_login_paths(
+        run_dir,
+        &[],
+        &[],
+    )?);
+    Ok(hidden)
+}
+
 #[cfg(target_os = "linux")]
 async fn run_planned_call(
     plan: &ApprovedCallPlan,
@@ -240,12 +259,7 @@ async fn run_planned_call(
     let env = server_environment(plan, &home, &tmp, broker.as_ref().map(|b| b.access()))?;
 
     // SDS7: the call's sandbox is granted no data source.
-    let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
-        &crate::data_access_cmd::configured_data_access_policy(),
-        &[],
-        &[],
-    )?
-    .hidden;
+    let data_source_hidden = hidden_from_call(run_dir)?;
     let mode = if plan.sandbox.static_mode {
         ah_config_types::sandbox::SandboxMode::Static
     } else {
@@ -263,6 +277,8 @@ async fn run_planned_call(
         Some(run_dir),
         &[],
         &data_source_hidden,
+        // A connector call has no host view.
+        &[],
         &[],
         // No hidden paths of its own: a connector call's sandbox hides what
         // every posture hides and the ungranted data sources above.
@@ -275,6 +291,7 @@ async fn run_planned_call(
             &ah_config_types::sandbox_defaults::SandboxHostCapacity::detect(),
         ),
         mode,
+        None,
         None,
     )?
     .dying_with_launcher();
@@ -469,6 +486,27 @@ mod tests {
                 server_environment(&plan, Path::new("/h"), Path::new("/t"), None).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// The call's sandbox hides the homes managed for agents and the
+    /// registry. This is the list the call hands to its sandbox; that a
+    /// sandbox applies such a list is tested with real sandboxes in
+    /// `tests/sandbox_hidden_logins_linux.rs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_calls_sandbox_hides_the_logins() {
+        use crate::test_env::{EnvSnapshot, TestUserProfile};
+        let _env = EnvSnapshot::take();
+        let profile = TestUserProfile::enter_with_home();
+        let base = profile.path().canonicalize().expect("resolve the temporary folder");
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, base.join("home"));
+        std::env::remove_var(crate::agent::start::CREDENTIALS_STORAGE_OVERRIDE_ENV);
+        let hidden = hidden_from_call(&base.join("run")).expect("the places are known");
+        for name in ["agents", "host-home-credentials", "credentials"] {
+            let folder = base.join("ah-home").join(name);
+            assert!(hidden.contains(&folder), "{name} is missing: {hidden:?}");
         }
     }
 

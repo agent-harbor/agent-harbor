@@ -222,8 +222,10 @@ class Fixture:
             base = self.path / root
             genesis = sorted(p for p in base.iterdir() if p.name.endswith("_genesis.up.sql"))[0]
             old_versions[root] = (guard.version_of(genesis.name), guard.sql_checksum(genesis.read_text(encoding="utf-8")))
+            # Migration files only: production_geneses.toml lives in the SQLite
+            # root, and a flatten never removes it.
             for file in base.iterdir():
-                if file.is_file():
+                if file.is_file() and file.name.endswith(".sql"):
                     file.unlink()
         self.write_genesis(new_version, "CREATE TABLE a (id TEXT PRIMARY KEY, note TEXT, extra TEXT NOT NULL);\n")
         if register:
@@ -423,6 +425,86 @@ class RangeCheckTests(HookTestCase):
         self.repo.flatten(20261026000001, snapshots=False)
         self.repo.commit("flatten without snapshots")
         self.assertRefused(self.range_check(), "the lineage snapshot")
+
+    PRODUCTION_GENESES = "crates/ah-local-db/migrations/production_geneses.toml"
+
+    def write_production_genesis(self, version: int, root: str = POSTGRES_ROOT) -> None:
+        self.repo.write(self.PRODUCTION_GENESES, f'[[production]]\nroot = "{root}"\nversion = {version}\n')
+
+    def list_production_genesis_on_dev(self, version: int, root: str = POSTGRES_ROOT) -> None:
+        """`dev` lists `root`'s genesis `version` as one that runs in
+        production; the feature branch restarts from it."""
+        self.repo.git("checkout", "-q", "dev")
+        self.write_production_genesis(version, root)
+        self.repo.commit(f"{root} genesis runs in production")
+        self.repo.git("checkout", "-q", "-B", "feature", "dev")
+
+    # The five expected failures below wait for DBISO-M10, which makes the
+    # range check read production_geneses.toml (DBISO-REQ21;
+    # Database-Promotion-Gates.md § The flatten, "Never in production").
+    # That milestone removes the markers: a test that passes with its marker
+    # still on fails the suite. The two controls after them pass before and
+    # after it.
+
+    # DBISO-M10: a production deployment runs the PostgreSQL genesis.
+    @unittest.expectedFailure
+    def test_range_refuses_flatten_of_a_genesis_production_runs(self) -> None:
+        self.list_production_genesis_on_dev(GENESIS_VERSION)
+        self.repo.flatten(20261026000001)
+        self.repo.commit("registered flatten of a production genesis")
+        self.assertRefused(self.range_check(), self.PRODUCTION_GENESES, str(GENESIS_VERSION))
+
+    # DBISO-M10: once a production release ships, the SQLite root's genesis is
+    # listed as well, because a released build's daemon.sqlite and state.db
+    # are production databases.
+    @unittest.expectedFailure
+    def test_range_refuses_flatten_of_a_sqlite_genesis_a_production_release_shipped(self) -> None:
+        self.list_production_genesis_on_dev(GENESIS_VERSION, root=SQLITE_ROOT)
+        self.repo.flatten(20261026000001)
+        self.repo.commit("registered flatten of a released SQLite genesis")
+        self.assertRefused(self.range_check(), self.PRODUCTION_GENESES, str(GENESIS_VERSION))
+
+    # DBISO-M10: the list is read at the target's tip, so a commit cannot make
+    # room for its own flatten by dropping the entry.
+    @unittest.expectedFailure
+    def test_range_refuses_flatten_that_also_removes_the_production_entry(self) -> None:
+        self.list_production_genesis_on_dev(GENESIS_VERSION)
+        self.repo.remove(self.PRODUCTION_GENESES)
+        self.repo.flatten(20261026000001)
+        self.repo.commit("registered flatten that drops the production entry")
+        self.assertRefused(self.range_check(), "unregistered flatten", self.PRODUCTION_GENESES, str(GENESIS_VERSION))
+
+    # DBISO-M10: the list is read at the head too, so an entry that has not
+    # reached the target yet protects its genesis.
+    @unittest.expectedFailure
+    def test_range_refuses_flatten_of_a_genesis_listed_only_at_the_head(self) -> None:
+        self.write_production_genesis(GENESIS_VERSION)
+        self.repo.commit("a production deployment runs this genesis")
+        self.repo.flatten(20261026000001)
+        self.repo.commit("registered flatten of a genesis listed at the head")
+        self.assertRefused(self.range_check(), self.PRODUCTION_GENESES, str(GENESIS_VERSION))
+
+    # DBISO-M10: an entry is never removed, with or without a flatten.
+    @unittest.expectedFailure
+    def test_range_refuses_removed_production_entry(self) -> None:
+        self.list_production_genesis_on_dev(GENESIS_VERSION)
+        self.repo.remove(self.PRODUCTION_GENESES)
+        self.repo.commit("drop the production entry")
+        self.assertRefused(self.range_check(), self.PRODUCTION_GENESES, str(GENESIS_VERSION))
+
+    def test_range_accepts_new_production_entry(self) -> None:
+        # Control: listing a genesis without a flatten is an ordinary change.
+        self.write_production_genesis(GENESIS_VERSION)
+        self.repo.commit("a production deployment runs this genesis")
+        self.assertAccepted(self.range_check())
+
+    def test_range_accepts_flatten_of_a_genesis_no_production_runs(self) -> None:
+        # Control: the list names another genesis, so the flatten registers.
+        self.list_production_genesis_on_dev(20200101000001)
+        self.repo.flatten(20261026000001)
+        self.assertTrue((self.repo.path / self.PRODUCTION_GENESES).is_file())
+        self.repo.commit("registered flatten of a development genesis")
+        self.assertAccepted(self.range_check())
 
     def test_range_refuses_stable_pull_request_with_migration_not_on_dev(self) -> None:
         self.repo.git("checkout", "-q", "-b", "hotfix", "stable")

@@ -110,7 +110,14 @@ pub trait ChatCapabilities: Send + Sync {
     /// Human-readable service name
     fn display_name(&self) -> &'static str;
 
-    /// Check if a specific feature is supported
+    /// `true` promises that this adapter can perform `feature`: through an
+    /// operation of
+    /// `ChatInterface`, of `ChatHistoryProvider` or of the service's own
+    /// interface, or, for a feature the service applies to an ordinary prompt
+    /// (web search, code execution, extended thinking), through
+    /// `submit_prompt`. A feature that the service offers and the adapter
+    /// cannot drive is `false`.
+    /// _Design choice, 2026-12-21._
     fn supports(&self, feature: ChatFeature) -> bool;
 
     /// Get all supported features
@@ -1014,7 +1021,11 @@ async fn deep_research(
     if !service.supports(ChatFeature::DeepResearch) {
         // Fall back to regular prompt with search
         if service.supports(ChatFeature::WebSearch) {
-            service.set_web_search(page, true).await?;
+            // NotImplemented: the service searches on an ordinary prompt
+            match service.set_web_search(page, true).await {
+                Ok(()) | Err(ChatError::NotImplemented(_)) => {}
+                Err(e) => return Err(e),
+            }
             let response = service.submit_and_wait(page, query, &Default::default()).await?;
             return Ok(ResearchReport::from_response(response));
         }

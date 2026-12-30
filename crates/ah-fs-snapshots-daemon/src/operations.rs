@@ -34,7 +34,7 @@ fn zfs_mount_root() -> PathBuf {
         std::env::temp_dir().join(format!("ah-zfs-clones-daemon-tests-{}", std::process::id()))
     }
     #[cfg(not(test))]
-    PathBuf::from("/tmp/ah-zfs-clones")
+    PathBuf::from(ah_domain_types::ZFS_CLONE_MOUNT_ROOT)
 }
 
 fn open_directory_nofollow(path: &Path) -> Result<std::fs::File, String> {

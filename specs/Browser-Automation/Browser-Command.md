@@ -645,7 +645,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   without `--profile` is refused inside a session (discovery reads the
   daemon's profiles directory).
 - **The session's network, no wider than its sandbox's.** A session whose
-  sandbox has no network (`--allow-network false`, the default) drives no
+  sandbox has no network (`--allow-network false`) drives no
   browser: `POST /api/v1/browser-runs` and `POST /api/v1/browser-instances`
   are `403` (audited as `browser_network_refused`) and no helper starts, so
   a session without the network never gains the web through the daemon. The

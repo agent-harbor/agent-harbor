@@ -28,7 +28,7 @@
 
 - Keep **debugging enabled by default** for in-sandbox processes only; allow it to be disabled per session.
 
-- Keep **internet egress disabled by default**; no inbound unless explicitly configured.
+- Keep **internet egress enabled in the default `local` profile** ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off) and off in stricter profiles; no inbound unless explicitly configured.
 
 - Prefer a **no-elevation startup path** for the common case. Any privileged work must be pushed into a minimal helper/service that never runs the workload itself.
 
@@ -1657,9 +1657,9 @@ its host junction back — each proven to fail before this change.
 
 ### 7.1 Baseline networking policy
 
-- **Default:** no egress, no inbound.
+- **Default (`local` profile):** egress, no inbound ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has no egress).
 
-- The per-session AppContainer receives **no network capability** by default.
+- **Without the network:** no egress, no inbound. The per-session AppContainer receives **no network capability**.
 
 - WFP installs per-session rules keyed to the session AppContainer SID at least at:
   - `ALE_RESOURCE_ASSIGNMENT` (bind/resource allocation)
@@ -1842,7 +1842,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
 - **Defaults:**
   - Mode = **Secure-Dynamic**
   - Debugging = **enabled** (same-session only)
-  - Internet egress = **disabled**
+  - Internet egress = **enabled** in the `local` profile (☐ the code still has it disabled)
   - Containers/VMs = **enabled**
   - Localhost strategy = **fail with error**
   - AppContainer mode = **standard AppContainer**
@@ -1883,7 +1883,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
   - cross-session and host process manipulation fails even if direct `Nt*` APIs are used
 
 - Networking isolation verified:
-  - default no egress/no inbound
+  - without the network, no egress/no inbound
   - `--allow-network` enables outbound only under policy
   - localhost strategies behave as configured and avoid port collisions
 
@@ -1981,7 +1981,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
 
 - The rewrite library is the developer-illusion layer for localhost semantics.
 
-- Default behavior:
+- Behavior without the network:
   - no network capability in AppContainer
   - WFP denies outbound and inbound
 

@@ -3473,6 +3473,11 @@ Linux since 2026-11-30, Windows since 2026-12-01 and macOS since
   (`DaemonDatabaseKeying::LeftPlaintext`); the daemon does not load the key
   for it, and logs that the file is converted only by
   `ah server encrypt-database`.
+- ☐ **When encryption is required.** With `database-encryption = "required"` the
+  daemon refuses to start on a `daemon.sqlite` that is not encrypted, and names
+  the reason. It never converts the file by itself (SDS-REQ14). With or without
+  the setting, `ah server status`, `ah doctor` and a backup report whether the
+  file is encrypted. _Design choice, 2026-12-23._
 - **Converting only an unused file (decision 3b).** Since 2026-12-01 this
   is a property of the gated step, not of the daemon's start (SDS-REQ14);
   the start-time behaviour described here is retired. `encrypt_sqlite_in_place`

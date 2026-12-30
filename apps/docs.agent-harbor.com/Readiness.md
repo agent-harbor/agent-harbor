@@ -8,12 +8,12 @@
 
 ## Maturity Bucket Definitions
 
-| Bucket               | Test Coverage | Criteria                                                                   | Deployment Strategy    |
-| -------------------- | ------------- | -------------------------------------------------------------------------- | ---------------------- |
-| **Production Ready** | Very High     | 700KB+ tests OR 1000+ test annotations, live integration tests, unit + e2e | Ship to all users      |
-| **Beta Ready**       | High          | 500+ lines/annotations, comprehensive unit coverage                        | Ship with monitoring   |
-| **Alpha Quality**    | Medium        | Some tests present, inline tests or partial coverage                       | Ship to early adopters |
-| **Experimental**     | Low           | Minimal/no dedicated tests                                                 | Feature flag required  |
+| Bucket               | Test Coverage | Criteria                                                                   | Once critical properties are covered |
+| -------------------- | ------------- | -------------------------------------------------------------------------- | ------------------------------------ |
+| **Production Ready** | Very High     | 700KB+ tests OR 1000+ test annotations, live integration tests, unit + e2e | Ship to all users                    |
+| **Beta Ready**       | High          | 500+ lines/annotations, comprehensive unit coverage                        | Ship with monitoring                 |
+| **Alpha Quality**    | Medium        | Some tests present, inline tests or partial coverage                       | Ship to early adopters               |
+| **Experimental**     | Low           | Minimal/no dedicated tests                                                 | Feature flag required                |
 
 ---
 
@@ -122,7 +122,7 @@
 
 ### Immediate Actions
 
-1. **Default-on features**: Production Ready + Beta Ready buckets can ship without flags
+1. **Default-on features**: Production Ready and Beta Ready features are the candidates to check first. A bucket measures test volume, not quality: one of these ships without a flag only when named integration tests of its real execution path cover its critical properties
 2. **Default-off features**: Alpha + Experimental should be behind feature flags
 3. **ah-cli promotion**: Watch for Production Ready promotion - 493+ tests and growing
 

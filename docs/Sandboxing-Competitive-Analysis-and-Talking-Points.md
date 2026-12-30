@@ -16,7 +16,7 @@ Today, development teams face a severe dilemma:
 - **Option A (Unrestricted Local Execution)**: The agent has ambient access to the developer's workstation. A single prompt injection, hallucinated `rm -rf`, or rogue curl command can exfiltrate SSH keys, wipe local databases, or compromise company credentials. Developers are forced to manually review every single tool call—destroying flow state and negating the productivity gains of delegation.
 - **Option B (Generic Sandbox Tools like Bubblewrap, Firejail, or Docker)**: Generic sandbox tools were designed for single desktop apps (like Flatpak sandboxing a PDF viewer) or immutable cloud microservices. When applied to AI coding agents, they break essential developer workflows: package installations fail due to missing setuid/privilege escalation, snapshot rollbacks don't exist, and network isolation is a blunt instrument that breaks dependency fetches (`npm install`, `cargo fetch`).
 
-**The Agent Harbor Advantage**: Agent Harbor is the first execution environment engineered specifically for autonomous AI agents. Rather than treating sandboxing as a static barrier, Agent Harbor provides **Secure-Dynamic Autonomy**—combining microsecond copy-on-write filesystem snapshots (AgentHarborFS), interactive syscall permission gating (planned), cgroups v2 resource ceilings, in-namespace dynamic DNS egress filtering, and scoped elevation brokers. With `static` mode, writes stay in the workspace, and the network is off unless it is allowed.
+**The Agent Harbor Advantage**: Agent Harbor is the first execution environment engineered specifically for autonomous AI agents. Rather than treating sandboxing as a static barrier, Agent Harbor provides **Secure-Dynamic Autonomy**—combining microsecond copy-on-write filesystem snapshots (AgentHarborFS), interactive syscall permission gating (planned), cgroups v2 resource ceilings, in-namespace dynamic DNS egress filtering, and scoped elevation brokers. With `static` mode, writes stay in the workspace. Network access can be switched off or, on Linux, limited to named domains.
 
 ---
 
@@ -39,7 +39,7 @@ Here is why conventional tools fail modern agentic development:
 ### 3. Binary Network Isolation vs. Dynamic DNS & Brokered Egress
 
 - **The Generic Sandbox Limitation**: Bubblewrap's network isolation is binary: either `--unshare-net` (complete disconnection from the internet) or ambient host networking. If disconnected, basic package downloads (`pip install`, `npm install`, `cargo fetch`) fail immediately. In practice, operators leave networking wide open, allowing prompt injections to exfiltrate company source code or API keys.
-- **Agent Harbor Solution**: Agent Harbor deploys an **in-netns filtering DNS resolver** and dynamic nftables firewall sets (`toFQDN`). The sandbox strictly blocks link-local addresses, cloud metadata endpoints (`169.254.169.254`), and internal LAN subnets. Only authorized domain names resolve; as CDNs rotate IP addresses, the firewall dynamically tracks them. Runtime domain requests can be granted on-the-fly via the Egress Broker.
+- **Agent Harbor Solution**: Agent Harbor deploys an **in-netns filtering DNS resolver** and dynamic nftables firewall sets (`toFQDN`). On Linux, egress can be put behind an allowlist: only the listed names resolve, and connections go only to the addresses they resolve to. With the network off, only the services the session itself needs are reachable, such as its model endpoint. As CDNs rotate IP addresses, the firewall dynamically tracks them. Runtime domain requests can be granted on-the-fly via the Egress Broker.
 
 ### 4. Broken Developer Tooling: Nested Tooling Wired by Hand
 
@@ -55,18 +55,18 @@ Here is why conventional tools fail modern agentic development:
 
 ## 3. Head-to-Head Comparison Matrix
 
-| Capability / Requirement                          | Unsandboxed Host                                        | Generic Bubblewrap (`bwrap`)      | Standard Docker Container               | **Agent Harbor Sandbox**                                                    |
-| :------------------------------------------------ | :------------------------------------------------------ | :-------------------------------- | :-------------------------------------- | :-------------------------------------------------------------------------- |
-| **Primary Architecture**                          | Ambient Host Execution                                  | User Namespace CLI Wrapper        | OCI Container Engine                    | **In-House Native Kernel Architecture (`sandbox-core`)**                    |
-| **Workspace Startup Overhead**                    | 0 ms (raw host)                                         | 50–200 ms (static mounts)         | 2–10 seconds (daemon spawn)             | **< 10 ms (CoW Snapshot)**                                                  |
-| **Interactive Dynamic Permission Gating**         | ❌ None                                                 | ❌ Unsupported (Static cBPF only) | ❌ Unsupported                          | 🚧 Planned (`SECCOMP_RET_USER_NOTIF`)                                       |
-| **Time-Travel & Instant Rollback**                | ❌ Git reset only (loses uncommitted files & processes) | ❌ None                           | ⚠️ Slow (`docker commit` / rebuild)     | ✅ **Yes (CoW Snapshots + Session Recording Branching)**                    |
-| **Network Egress Control**                        | ❌ Full ambient network                                 | ❌ Binary (all or loopback only)  | ⚠️ Static IP/port rules via bridge      | ✅ **In-Netns DNS Filtering + Dynamic nftables (`toFQDN`) + Egress Broker** |
-| **Cloud Metadata Protection (`169.254.169.254`)** | ❌ Exposed to prompt injection                          | ❌ Exposed if network is on       | ⚠️ Requires custom iptables on host     | ✅ **Default Deny (Metadata & LAN unreachable)**                            |
-| **Cgroups v2 Resource Ceilings**                  | ❌ None                                                 | ❌ None (zero cgroup integration) | ✅ Available via Docker flags           | ✅ **Native cgroups v2 (pids, memory, cpu, swap throttling)**               |
-| **Rootless Nested Containers (`podman`)**         | ✅ Allowed                                              | ⚠️ Hand-wired (`/dev/fuse`, ...)  | ⚠️ Requires privileged Docker-in-Docker | ✅ **Supported (`--allow-containers`, `/dev/fuse`, subuid mapping)**        |
-| **Audited Scoped Privilege Escalation**           | ❌ Ambient `sudo` (high risk)                           | ❌ Broken (capabilities dropped)  | ❌ Container root != host root          | ✅ **Supported via Sudo Broker (on-the-fly human approval + audit log)**    |
-| **Cross-Platform Parity**                         | Local OS                                                | Linux only                        | Heavy on macOS/Win (VM overhead)        | ✅ **Unified CLI & Engine across Linux, macOS, and Windows**                |
+| Capability / Requirement                          | Unsandboxed Host                                        | Generic Bubblewrap (`bwrap`)      | Standard Docker Container               | **Agent Harbor Sandbox**                                                               |
+| :------------------------------------------------ | :------------------------------------------------------ | :-------------------------------- | :-------------------------------------- | :------------------------------------------------------------------------------------- |
+| **Primary Architecture**                          | Ambient Host Execution                                  | User Namespace CLI Wrapper        | OCI Container Engine                    | **In-House Native Kernel Architecture (`sandbox-core`)**                               |
+| **Workspace Startup Overhead**                    | 0 ms (raw host)                                         | 50–200 ms (static mounts)         | 2–10 seconds (daemon spawn)             | **< 10 ms (CoW Snapshot)**                                                             |
+| **Interactive Dynamic Permission Gating**         | ❌ None                                                 | ❌ Unsupported (Static cBPF only) | ❌ Unsupported                          | 🚧 Planned (`SECCOMP_RET_USER_NOTIF`)                                                  |
+| **Time-Travel & Instant Rollback**                | ❌ Git reset only (loses uncommitted files & processes) | ❌ None                           | ⚠️ Slow (`docker commit` / rebuild)     | ✅ **Yes (CoW Snapshots + Session Recording Branching)**                               |
+| **Network Egress Control**                        | ❌ Full ambient network                                 | ❌ Binary (all or loopback only)  | ⚠️ Static IP/port rules via bridge      | ✅ **In-Netns DNS Filtering + Dynamic nftables (`toFQDN`) + Egress Broker**            |
+| **Cloud Metadata Protection (`169.254.169.254`)** | ❌ Exposed to prompt injection                          | ❌ Exposed if network is on       | ⚠️ Requires custom iptables on host     | ✅ Blocked with the network off; on Linux, an allowlist limits egress to named domains |
+| **Cgroups v2 Resource Ceilings**                  | ❌ None                                                 | ❌ None (zero cgroup integration) | ✅ Available via Docker flags           | ✅ **Native cgroups v2 (pids, memory, cpu, swap throttling)**                          |
+| **Rootless Nested Containers (`podman`)**         | ✅ Allowed                                              | ⚠️ Hand-wired (`/dev/fuse`, ...)  | ⚠️ Requires privileged Docker-in-Docker | ✅ **Supported (`--allow-containers`, `/dev/fuse`, subuid mapping)**                   |
+| **Audited Scoped Privilege Escalation**           | ❌ Ambient `sudo` (high risk)                           | ❌ Broken (capabilities dropped)  | ❌ Container root != host root          | ✅ **Supported via Sudo Broker (on-the-fly human approval + audit log)**               |
+| **Cross-Platform Parity**                         | Local OS                                                | Linux only                        | Heavy on macOS/Win (VM overhead)        | ✅ **Unified CLI & Engine across Linux, macOS, and Windows**                           |
 
 ---
 
@@ -74,7 +74,7 @@ Here is why conventional tools fail modern agentic development:
 
 ### For the VP of Engineering / CTO (Security + Velocity Pitch)
 
-> _"Engineering teams want to unleash autonomous AI agents, but security teams are terrified of giving LLMs root access to developer laptops and corporate source code. Traditional sandboxes like Docker or Bubblewrap force developers to choose between crippled tools that can't build software or loose permissions that expose sensitive secrets. Agent Harbor solves this by providing copy-on-write workspaces in a sandbox that hides credential directories and keeps the network off by default. In static mode, agents work autonomously and cannot write outside their workspace."_
+> _"Engineering teams want to unleash autonomous AI agents, but security teams are terrified of giving LLMs root access to developer laptops and corporate source code. Traditional sandboxes like Docker or Bubblewrap force developers to choose between crippled tools that can't build software or loose permissions that expose sensitive secrets. Agent Harbor solves this by providing copy-on-write workspaces in a sandbox that hides credential directories and can switch the network off or limit it to approved domains. In static mode, agents work autonomously and cannot write outside their workspace."_
 
 ### For Developer Productivity / Platform Leads (Workflow Pitch)
 
@@ -82,7 +82,7 @@ Here is why conventional tools fail modern agentic development:
 
 ### For Enterprise Security & Compliance Officers (Threat Model Pitch)
 
-> _"Agent Harbor enforces defense-in-depth against prompt injection and malicious package dependencies. Our sandbox architecture strictly enforces cgroups v2 resource ceilings to eliminate DoS attacks, blocks cloud metadata endpoints (169.254.169.254) and local LAN exploration, isolates sensitive directories like `~/.ssh` and `~/.aws`, and routes all privileged commands through an audited human-in-the-loop Sudo Broker. Every process execution, network request, and filesystem change is logged and cryptographically auditable."_
+> _"Agent Harbor enforces defense-in-depth against prompt injection and malicious package dependencies. Our sandbox architecture uses cgroups v2 resource ceilings to limit what a runaway process can take from the host, can keep cloud metadata endpoints (169.254.169.254) and the local network out of reach by switching egress off or limiting it to approved destinations, isolates sensitive directories like `~/.ssh` and `~/.aws`, and routes all privileged commands through an audited human-in-the-loop Sudo Broker. Sessions can be recorded, so a reviewer can replay what the agent did in the terminal."_
 
 ---
 

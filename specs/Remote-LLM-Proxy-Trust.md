@@ -46,6 +46,10 @@ every launch in remote mode reads it from there:
   (`403` `llm_proxy_device_token_revoked`) and handled as a refused token
   below, so a revocation holds whether the launch presents the token to the
   proxy or tries to renew it first.
+- ☐ A renewal is not a revocation. Sessions that run on the renewed token keep
+  working and take over its successor. The old token is accepted no longer than
+  its own expiry. A revoked token ends as soon as the server's answer says so
+  (decision Q117 above). _Design choice, 2026-12-23._
 - A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
   expired early on the server), or whose renewal the server refuses, fails the
   launch with a diagnostic that names the token id and

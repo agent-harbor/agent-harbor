@@ -583,10 +583,11 @@ is restraint are in this file. Losing the `[sandbox]` profile, its `rw-paths`,
 **fails open while looking configured** — the
 session runs with whatever the remaining layers (or the defaults) permit, which
 is exactly the direction
-[Agent-Harbor-Sandboxing-Strategies.md §5) Networking](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
-rules out when it requires "**Egress off by default** (policy‑controlled) with
-simple **opt‑in** to enable": the _policy_ that controls it is this file, and a
-policy that was discarded is not a policy. Under a third-party grant the
+the restraint was written to prevent. The built-in `local` profile has the network
+open (☐ the code still has it off; [the operator's decision of 2026-12-04](Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on)),
+so a lost `allow-network = false` or a lost selection of a stricter profile gives
+the session the internet. The _policy_ that closes it is this file, and a policy
+that was discarded is not a policy. Under a third-party grant the
 [launch gate refuses](#security-critical-keys-and-the-monotonic-policy-floor)
 rather than warning, because the floor cannot certify a configuration it never
 saw. `ah config --explain-security` reports each layer's load outcome.
@@ -3685,7 +3686,7 @@ key named.
 
 ```toml
 [credentials]
-storage-path = "credentials"     # registry directory
+storage-path = "/srv/agent-harbor/credentials"  # registry directory; an absolute path
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
 selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
@@ -3709,7 +3710,8 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   is relative to the configuration directory
   ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
   Settings); the reader does not resolve it that way yet, so write an absolute
-  path until it does
+  path. The daemon and the Linux `local` sandbox need one: with a relative path
+  a sandboxed launch does not start
   (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
   `llm-api-proxy serve-remote --credentials-config FILE` reads
   `storage-path` and `default-accounts` from FILE
@@ -5923,7 +5925,7 @@ TOML keys (top-level section):
 [sandbox]
 mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
-allow-network = false    # Enable internet egress via slirp4netns (default: false)
+# allow-network = false  # Internet egress on or off (unset: the selected profile's network; built-in local: on, ☐ the code still has off)
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)

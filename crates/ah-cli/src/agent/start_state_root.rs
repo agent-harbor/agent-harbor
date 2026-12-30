@@ -3,8 +3,9 @@
 
 //! The root of Agent Harbor's own on-disk state, and the checks on the
 //! directories under it that a sandboxed launch binds back in: the agent's
-//! managed home and the session's agent-config directory. They live here to keep `start.rs` within the repository's
-//! file-size limit.
+//! managed home, the session's agent-config directory and the folders of the
+//! Extensions the launch runs. They live here to keep `start.rs` within the
+//! repository's file-size limit.
 
 use super::*;
 
@@ -174,4 +175,181 @@ pub(crate) fn own_session_dir_bindable(dir: &Path, root: Option<&Path>) -> Resul
         return Err("changed while it was checked".to_string());
     }
     Ok(())
+}
+
+/// Add to `read_only_paths` the folder of each Extension the launch runs
+/// (`ExtensionsTeardownGuard::extension_dirs`) that lies in the managed state
+/// root `root`, which the sandbox hides whole. A program that an Extension's
+/// MCP server or hook names by its path then starts in the sandbox; the store
+/// around the folder and the folders of other Extensions stay hidden. A folder
+/// elsewhere is not hidden with the root, and nothing is added for it.
+///
+/// The folder must pass [`own_session_dir_bindable`], so one that is itself a
+/// symbolic link is not bound, nor is what it leads to. With the links above
+/// it resolved it must lie where the root keeps Extensions
+/// ([`is_extension_place`]), so a store that is a link to another part of the
+/// root opens nothing there. It is added in its
+/// resolved form, the only one a read-only bind takes
+/// (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`); the way through a
+/// linked root still leads there.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_extension_dirs(
+    launch: Option<&crate::agent::extensions_launch::ExtensionsTeardownGuard>,
+    root: Option<&Path>,
+    read_only_paths: &mut Vec<PathBuf>,
+) {
+    let (Some(launch), Some(root)) = (launch, root) else {
+        return;
+    };
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for dir in launch.extension_dirs() {
+        let resolved = std::fs::canonicalize(dir);
+        let leads_into_root = resolved.as_ref().is_ok_and(|real| real.starts_with(&real_root));
+        if !dir.starts_with(root) && !leads_into_root {
+            continue;
+        }
+        let bindable = own_session_dir_bindable(dir, Some(root))
+            .and_then(|()| resolved.map_err(|e| format!("resolve: {e}")))
+            .and_then(|real| {
+                if real.strip_prefix(&real_root).is_ok_and(is_extension_place) {
+                    Ok(real)
+                } else {
+                    Err(format!("{} is no place for Extensions", real.display()))
+                }
+            });
+        match bindable {
+            Ok(real) => {
+                if !read_only_paths.contains(&real) {
+                    read_only_paths.push(real);
+                }
+            }
+            Err(reason) => tracing::warn!(
+                dir = %dir.display(),
+                reason,
+                "the folder of an Extension is not bound into the sandbox; it stays hidden from the agent"
+            ),
+        }
+    }
+}
+
+/// Whether `below`, a path relative to the managed state root, is the folder of
+/// one Extension: in the store or its older name (`ah_extensions::store`), or
+/// in the copies of the built-in ones (`ah_extensions::builtin`).
+#[cfg(target_os = "linux")]
+fn is_extension_place(below: &Path) -> bool {
+    let names: Vec<_> = below.components().map(|part| part.as_os_str().to_str()).collect();
+    matches!(
+        names.as_slice(),
+        [Some("extensions" | "extras"), Some(_)]
+            | [Some("cache"), Some("builtin-extensions"), Some(_), Some(_)]
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod extension_dirs_tests {
+    use super::bind_extension_dirs;
+    use crate::agent::extensions_launch::ExtensionsTeardownGuard;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch directory (resolved) and the state root `root` in it.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let base = scratch.path().canonicalize().expect("resolved scratch");
+        let root = base.join("root");
+        std::fs::create_dir(&root).expect("root");
+        (scratch, base, root)
+    }
+
+    fn folder(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(&path).expect("folder");
+        path
+    }
+
+    fn bound(dirs: &[&Path], root: &Path, mut given: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut launch = ExtensionsTeardownGuard::for_injected(Vec::new());
+        launch.run_from(dirs.iter().map(|dir| dir.to_path_buf()));
+        bind_extension_dirs(Some(&launch), Some(root), &mut given);
+        given
+    }
+
+    #[test]
+    fn the_folders_the_launch_runs_from_are_bound() {
+        let (_scratch, _base, root) = fixture();
+        let tool = folder(root.join("extensions/tool"));
+        folder(root.join("extensions/other"));
+        let built_in = folder(root.join("cache/builtin-extensions/0a1b/practice"));
+        assert_eq!(
+            bound(&[&tool, &built_in], &root, Vec::new()),
+            [tool, built_in],
+            "each folder of the launch must be bound, and nothing beside it"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_is_given_already_is_not_added_again() {
+        let (_scratch, _base, root) = fixture();
+        let tool = folder(root.join("extensions/tool"));
+        assert_eq!(
+            bound(&[&tool], &root, vec![tool.clone()]),
+            [tool],
+            "a folder must be in the list once"
+        );
+    }
+
+    #[test]
+    fn a_folder_outside_the_root_is_left_alone() {
+        let (_scratch, base, root) = fixture();
+        let tool = folder(base.join("config/extensions/tool"));
+        assert_eq!(bound(&[&tool], &root, Vec::new()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_link_in_the_store_is_not_followed() {
+        let (_scratch, base, root) = fixture();
+        folder(root.join("extensions"));
+        let link = root.join("extensions/linked");
+        for target in [
+            folder(root.join("extensions/other")),
+            folder(base.join("outside/linked")),
+        ] {
+            let _ = std::fs::remove_file(&link);
+            symlink(&target, &link).expect("link");
+            assert_eq!(
+                bound(&[&link], &root, Vec::new()),
+                Vec::<PathBuf>::new(),
+                "neither a link nor what it leads to may be bound"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_that_links_to_another_part_of_the_root_opens_nothing() {
+        let (_scratch, _base, root) = fixture();
+        folder(root.join("agents/codex"));
+        symlink(root.join("agents"), root.join("extensions")).expect("link");
+        assert_eq!(
+            bound(&[&root.join("extensions/codex")], &root, Vec::new()),
+            Vec::<PathBuf>::new(),
+            "only a place for Extensions may be bound"
+        );
+    }
+
+    #[test]
+    fn a_folder_reached_through_a_linked_root_is_bound_where_it_lies() {
+        let (_scratch, base, root) = fixture();
+        let tool = folder(root.join("extensions/tool"));
+        let linked = base.join("linked-root");
+        symlink(&root, &linked).expect("link");
+        assert_eq!(
+            bound(&[&linked.join("extensions/tool")], &linked, Vec::new()),
+            std::slice::from_ref(&tool),
+            "the folder must be bound in its resolved form"
+        );
+        assert_eq!(
+            bound(&[&linked.join("extensions/tool")], &root, Vec::new()),
+            [tool],
+            "a store that leads into the root must be recognized"
+        );
+    }
 }

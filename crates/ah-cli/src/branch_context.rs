@@ -1044,11 +1044,21 @@ pub fn fingerprint_presence(path: &Path, recorded: Option<&str>) -> ViewPresence
 /// across its private `/tmp`, so the launches inside that sandbox can still
 /// confirm where they are.
 pub fn provider_path_to_keep_visible() -> Option<PathBuf> {
+    own_copy_origin().map(|(exec_path, _)| exec_path)
+}
+
+/// The copy of the path-preserving branch view this process is inside, at
+/// its provider path, and the source path it is the copy of: for a sandbox
+/// started here to place the copy's tree exactly
+/// (`sandbox_core::Sandbox::with_own_copy_origin`).
+pub fn own_copy_origin() -> Option<(PathBuf, PathBuf)> {
     match inherited_branch_view()? {
         BranchView::BoundOverSourcePath {
             exec_path,
             source_path,
-        } if view_presence(&source_path, &exec_path) == ViewPresence::Inside => Some(exec_path),
+        } if view_presence(&source_path, &exec_path) == ViewPresence::Inside => {
+            Some((exec_path, source_path))
+        }
         _ => None,
     }
 }

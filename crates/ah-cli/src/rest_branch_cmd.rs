@@ -192,6 +192,12 @@ pub struct RestBranchCreateArgs {
     /// second one.
     #[arg(long = "branch-id", value_name = "ID", hide = true)]
     pub branch_id: Option<String>,
+    /// The branch is the workspace of a sandboxed session
+    /// (`ah_core::branch_ops::FOR_SANDBOX_OPTION`): refuse a workspace whose
+    /// copy would show a place that every sandbox hides, before a hook runs or
+    /// anything is copied. Local provisioning only; only Linux judges it.
+    #[arg(long = "for-sandbox", hide = true)]
+    pub for_sandbox: bool,
 
     // ---- Provider-agnostic local provisioning (M17; supersedes the removed
     // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
@@ -1423,6 +1429,14 @@ impl RestBranchCreateArgs {
 
         let source_dir = dunce::canonicalize(&source_dir)
             .with_context(|| format!("resolve branch source {}", source_dir.display()))?;
+
+        #[cfg(target_os = "linux")]
+        if self.for_sandbox && self.working_copy != Some(WorkingCopyMode::InPlace) {
+            let root = ah_core::repository_isolation::workspace_root(&source_dir);
+            crate::credentials::sandbox_hiding::launch_places::refuse_copy(
+                root.as_deref().unwrap_or(&source_dir),
+            )?;
+        }
 
         // Refused before any hook runs, any id is reserved or anything is
         // allocated (WA3b A6, until WA3d).
@@ -2668,6 +2682,8 @@ enum UnenterableBranch {
     Unrecorded { resources: Vec<ResourceIntent> },
     /// The recorded working copy is not there.
     Missing { path: PathBuf, hint: String },
+    /// The sandbox this process runs in hides the working copy.
+    Hidden { path: PathBuf },
     /// The working copy is isolated by interposing on the *processes* the
     /// provider knows about, so a path is not enough to enter it.
     Interposed { path: PathBuf },
@@ -2722,6 +2738,11 @@ impl UnenterableBranch {
                 message.push_str(&format!("\nremove it with `ah branch delete {arg}`"));
                 message
             }
+            UnenterableBranch::Hidden { path } => format!(
+                "this sandbox hides the working copy of branch '{named}' at {}; run the command \
+                 outside the sandbox",
+                path.display()
+            ),
             UnenterableBranch::Missing { path, hint } => format!(
                 "branch '{named}' working copy {} does not exist ({hint})",
                 path.display()
@@ -2910,6 +2931,13 @@ fn unenterable_reason(
     }
 
     let exec_path = PathBuf::from(&workspace.exec_path);
+    if hidden_by_sandbox(
+        &workspace.provider,
+        &exec_path,
+        ah_local_db::daemon_db_key::process_runs_in_agent_sandbox(),
+    ) {
+        return Some(UnenterableBranch::Hidden { path: exec_path });
+    }
     if !exec_path.is_dir() {
         return Some(UnenterableBranch::Missing {
             hint: missing_working_copy_hint(&workspace.provider),
@@ -2917,6 +2945,15 @@ fn unenterable_reason(
         });
     }
     None
+}
+
+/// Whether a sandbox hides the working copy at `path`: it covers other
+/// branches' Btrfs copies with an empty directory, which must not be entered as
+/// if it were the branch.
+fn hidden_by_sandbox(provider: &str, path: &Path, in_sandbox: bool) -> bool {
+    in_sandbox
+        && provider == "btrfs"
+        && std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
 }
 
 /// What most likely happened to a recorded working copy that is not there.
@@ -5598,6 +5635,13 @@ mod tests {
 
         // Each provider gets the hint that fits it.
         assert!(missing_working_copy_hint("git").contains("worktree"));
+        let copy = tempfile::tempdir().expect("copy");
+        assert!(hidden_by_sandbox("btrfs", copy.path(), true));
+        assert!(hidden_by_sandbox("btrfs", &copy.path().join("gone"), true));
+        assert!(!hidden_by_sandbox("btrfs", copy.path(), false));
+        assert!(!hidden_by_sandbox("zfs", copy.path(), true));
+        std::fs::write(copy.path().join("file"), b"").expect("file");
+        assert!(!hidden_by_sandbox("btrfs", copy.path(), true));
         assert!(missing_working_copy_hint("agentharborfs").contains("mount"));
     }
 

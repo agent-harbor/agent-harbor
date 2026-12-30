@@ -212,7 +212,7 @@ error, and no adapter is started.
 ## Sandboxing & the “Illusion”
 
 - Commands initiated by downstream agents **run inside Harbor’s sandbox**, mirroring `ah agent start` defaults:
-  - Process isolation, PID limits, network off by default, opt-in `allow-network`, optional container/VM/KVM allowances per config.
+  - Process isolation, PID limits, network on by default (☐ the code still has it off) and switched off with `allow-network = false`, optional container/VM/KVM allowances per config.
   - Filesystem illusion: paths inside the sandbox match the user’s repo path; build caches are mounted read-only unless explicitly allowed.
   - Interactive read allow-list (dynamic mode) is enforced when configured; approvals flow through ACP permission requests.
 - Sandbox configuration derives from Harbor policy (config/env/CLI flags) rather than from the downstream ACP agent.
