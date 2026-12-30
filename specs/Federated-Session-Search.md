@@ -397,6 +397,10 @@ pub enum SessionSearchHit {
         /// The pull requests the session is linked to.
         #[serde(default)]
         pull_requests: Vec<String>,
+        /// ☐ The session was too long to be indexed in full
+        /// (Fleet-Session-Archive.md §4).
+        #[serde(default)]
+        index_truncated: bool,
         /// `native` or `imported`, from the entry's `coding_source`
         /// (a hub's hits; absent from a hit that no hub served).
         source: Option<HitSource>,

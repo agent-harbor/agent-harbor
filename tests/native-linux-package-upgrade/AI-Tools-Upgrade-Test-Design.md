@@ -29,24 +29,27 @@ package) can still run either hook first.
 That split means package-manager configure order is not enough:
 
 - If core configures first, activation creates the managed version root without
-  AI tools; AI tools must later merge their files into that same managed root.
+  AI tools; their files must later be added to that version by a new staged
+  candidate.
 - If AI tools configure first, there is no staged `bin/ah`; the hook must stage
-  or merge files without failing, skip activation, and leave `/usr/bin/codex`
+  its files without failing, skip activation, and leave `/usr/bin/codex`
   fallback usable from the package-source payload. A later core configure for
-  the same version must merge `bin/ah` and activate the combined root.
+  the same version must add `bin/ah` the same way and activate the combined root.
 
 ## Required Activation Behavior
 
 The shared nFPM postinstall hook treats `/usr/lib/agent-harbor/pkg/<version>/`
 as package source and `/var/lib/agent-harbor/versions/<version>/` as the
-managed installed-version root. For split packages, the hook must merge
-previously missing files into an existing managed version instead of assuming a
-single package owns the whole tree. Existing files in an already managed version
-are left in place so reinstalls do not mutate payloads that live processes may
-still use.
+managed installed-version root. ☐ Not implemented: for split packages, the hook must build the
+complete version in a staging directory, from the files an existing managed
+version has and its own, instead of assuming a single package owns the whole
+tree. It verifies that candidate and moves it into place in one step
+([Packaging.md § Activation Procedure](../../specs/Packaging.md#activation-procedure)).
+It never copies files one by one into the managed version. What happens to a
+version in use is not decided.
 
 Activation runs only when the managed version contains executable `bin/ah`.
-Without `bin/ah`, postinstall exits successfully after staging/merging. This
+Without `bin/ah`, postinstall exits successfully after staging. This
 keeps `agent-harbor-ai-tools` installable standalone and preserves package-source
 fallback launchers for direct tool use.
 
