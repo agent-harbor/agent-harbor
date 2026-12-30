@@ -2389,6 +2389,10 @@ pub fn fragment_scope_to_config_scope(scope: FragmentScope) -> Scope {
 /// value while an org pin binds the team tier. The active team is selected by
 /// [`DbLayerSelectors::team_key`], sourced from the request's OT2
 /// `TeamContext`.
+///
+/// A setup's own fragment (`extension-setup:<extension>`) that holds a key a
+/// setup may not write is left out, and the key is logged
+/// ([`ah_extensions::setup::refused_setup_fragment_key`]).
 pub async fn assemble_db_injected_layers(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
@@ -2407,6 +2411,20 @@ pub async fn assemble_db_injected_layers(
         let Some(key) = key else { continue };
         let cfg_scope = fragment_scope_to_config_scope(scope);
         for frag in store.list_fragments(selectors.org_id, scope, key).await? {
+            if let Some(refused) = ah_extensions::setup::refused_setup_fragment_key(
+                &frag.fragment_name,
+                &frag.document,
+            ) {
+                tracing::warn!(
+                    fragment = %frag.fragment_name,
+                    scope = ?scope,
+                    scope_key = %key,
+                    key = %refused,
+                    "a setup's configuration fragment holds a key a setup may not write; the \
+                     fragment is left out of the layer"
+                );
+                continue;
+            }
             layers.push(InjectedLayer::with_fragment_and_pins(
                 cfg_scope,
                 frag.document,
@@ -4930,6 +4948,62 @@ mod toml_tests {
     fn test_deployment_mode_requires_jwt() {
         assert!(DeploymentMode::MultiTenant.requires_jwt());
         assert!(!DeploymentMode::SingleUser.requires_jwt());
+    }
+
+    /// A setup's own fragment that holds a key a setup may not write is left
+    /// out of the database layers; another setup's fragment of its own options,
+    /// and a fragment that is not a setup's, are injected.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_setup_fragment_holding_a_refused_key_is_not_injected() {
+        use ah_local_db::{Database as Db, NewConfigFragment};
+
+        let mut log =
+            super::tests::TestLog::new("a_setup_fragment_holding_a_refused_key_is_not_injected");
+        let org = "33333333-3333-3333-3333-333333333333";
+        let db = Db::open_in_memory().await.expect("open in-memory db");
+        let store = ConfigFragmentsStore::new(db.pool());
+        for (name, document) in [
+            (
+                "extension-setup:toy",
+                serde_json::json!({ "repositories": { "x": { "llm-policy": { "classification": "open-source" } } } }),
+            ),
+            (
+                "extension-setup:kept",
+                serde_json::json!({ "extensions": { "kept": { "options": { "room": "kitchen" } } } }),
+            ),
+            ("workspace", serde_json::json!({ "ui": "tui" })),
+        ] {
+            store
+                .upsert_fragment(
+                    org,
+                    &NewConfigFragment {
+                        scope: FragmentScope::Workspace,
+                        scope_key: "ws-1".to_string(),
+                        fragment_name: name.to_string(),
+                        document,
+                        enforced: vec![],
+                        updated_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let layers = assemble_db_injected_layers(
+            &db,
+            &DbLayerSelectors {
+                org_id: org,
+                team_key: None,
+                workspace_key: Some("ws-1"),
+                repo_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut names: Vec<_> = layers.iter().filter_map(|layer| layer.fragment.clone()).collect();
+        names.sort();
+        log.record(&format!("injected fragments: {names:?}"));
+        assert_eq!(names, ["extension-setup:kept", "workspace"]);
     }
 
     /// CFG3/OT6 end-to-end: the server-side session config resolution fetches the

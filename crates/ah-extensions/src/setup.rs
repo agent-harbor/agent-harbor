@@ -13,7 +13,10 @@
 //!   the Extension's state directory. Bindings and credential references are
 //!   not operations yet, so a plan naming one does not parse.
 //! - [`validate_plan`] checks a whole plan against what a setup session may
-//!   change, and names the first operation it may not make.
+//!   change, and names the first operation it may not make. The configuration
+//!   keys a setup writes are the options its Extension's manifest declares.
+//! - [`refused_setup_fragment_key`] applies the same rule to a setup's
+//!   configuration fragment as it is merged into a layer.
 //! - [`plan_hash`] is the hash the plan's approval request is bound to.
 //!
 //! This module is pure: it neither reads nor writes configuration. The hub
@@ -21,6 +24,8 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::schema::{ExtensionManifest, OptionType};
 
 /// The manifest's `[setup]` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,40 +139,132 @@ pub const MAX_OPERATIONS: usize = 256;
 /// The largest state file a plan may write, in bytes.
 pub const MAX_STATE_FILE_BYTES: usize = 1 << 20;
 
-/// Top-level configuration sections a setup may never write
-/// (`specs/Extensions.md`, "What a setup session may change" and the
-/// conditions): the capability policy, grants, presets and the organization
-/// cap (`org`, `capability_policy`); other Extensions' configuration and
-/// enablement (`extensions`, `extras`); credentials, network and sandbox
-/// posture, which would widen the install grant; inbound and voice authority
-/// policies; and execution profiles, which a plan creates only through its own
-/// operation so they are named `ext:<extension>/<id>`.
-pub const FORBIDDEN_SECTIONS: &[&str] = &[
-    "org",
-    "capability_policy",
-    "extensions",
-    "extras",
-    "execution-profiles",
-    "credential_storage",
-    "credentials",
-    "key_scopes",
-    "network",
-    "llm_policy",
-    "llm_proxy",
-    "account_policy",
-    "policy_floor",
-    "sandbox",
-    "sandbox_defaults",
-    "sandbox_profiles",
-    "secret_shielding",
-    "session_trust",
-    "spend",
-    "sudo",
-    "inbound_email",
-    "inbound-agent-policies",
-    "inbound_agent_policies",
-    "voice",
-];
+/// The name of every setup's own configuration fragment:
+/// `extension-setup:<extension>` (`specs/Extensions.md` § "Where the
+/// operations write").
+pub const SETUP_FRAGMENT_PREFIX: &str = "extension-setup:";
+
+/// The setup fragment's name for `extension`.
+pub fn setup_fragment_name(extension: &str) -> String {
+    format!("{SETUP_FRAGMENT_PREFIX}{extension}")
+}
+
+/// The section of the Extensions' configuration (`extensions.<name>.*`,
+/// `specs/Extensions.md` § "Reserved names").
+const EXTENSIONS: &str = "extensions";
+
+/// The table of an Extension's own options under `extensions.<name>`.
+const OPTIONS: &str = "options";
+
+/// The table an Extension's options are stored in,
+/// `extensions.<extension>.options` (`specs/Extensions.md` § "Options &
+/// Schema-Driven Dialogs").
+pub fn options_table(extension: &str) -> [&str; 3] {
+    [EXTENSIONS, extension, OPTIONS]
+}
+
+/// Whether a `config_key` operation of a setup of `extension`, whose installed
+/// manifest is `manifest`, may write `value` at the dotted `key`; `Err` says
+/// why not (`specs/Extensions.md` § "The setup plan and its operations").
+///
+/// An allow-list, not a list of what is refused: a setup writes one option the
+/// manifest declares, `extensions.<extension>.options.<key>` spelled exactly
+/// so, with a value that option's type accepts, as `ah extensions options
+/// --set` stores it (a string). Every other key is refused, and so is one a
+/// later release adds, until this says otherwise: the Extension's enablement,
+/// grants and update policy, other Extensions' keys, the LLM policies,
+/// credentials and every security-critical key. A `secret-ref` option, which
+/// chooses the vault credential the Extension's pieces receive, and a `json`
+/// option, which the hub reads from a trusted scope, are not a setup's to
+/// write either.
+fn writable_option(
+    extension: &str,
+    manifest: &ExtensionManifest,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let path: Vec<&str> = key.split('.').collect();
+    let table = options_table(extension);
+    let option = match path.split_last() {
+        Some((option, prefix)) if prefix == table => *option,
+        _ => {
+            return Err(format!(
+                "a setup may not write `{key}`: a setup writes only an option its manifest \
+                 declares, `{}.<option>`",
+                table.join(".")
+            ));
+        }
+    };
+    let Some(declared) = manifest.option(option) else {
+        return Err(format!(
+            "a setup may not write `{key}`: `{extension}` declares no option `{option}`"
+        ));
+    };
+    if matches!(
+        declared.option_type,
+        OptionType::SecretRef | OptionType::Json
+    ) {
+        return Err(format!(
+            "a setup may not write `{key}`: `{option}` is a `{}` option",
+            declared.option_type.token()
+        ));
+    }
+    let serde_json::Value::String(text) = value else {
+        return Err(format!(
+            "a setup may not write `{key}`: an option's value is a string"
+        ));
+    };
+    manifest
+        .validate_option_value(option, text)
+        .map_err(|error| format!("a setup may not write `{key}`: {error}"))
+}
+
+/// The first key a setup may not have written that the configuration
+/// fragment `name` holds, if `name` is a setup's own fragment
+/// ([`SETUP_FRAGMENT_PREFIX`]), as a dotted key.
+///
+/// Whatever approved plans wrote there is held to the tables a setup may
+/// change: the Extension's own options (`extensions.<extension>.options`,
+/// which [`validate_plan`] checks against the manifest when each plan is
+/// submitted and applied) and its own execution profiles
+/// (`execution-profiles."ext:<extension>/<id>"`, which an `execution_profile`
+/// operation writes). Any other key is named, and a layer leaves out a
+/// fragment this names.
+pub fn refused_setup_fragment_key(name: &str, document: &serde_json::Value) -> Option<String> {
+    let extension = name.strip_prefix(SETUP_FRAGMENT_PREFIX)?;
+    let serde_json::Value::Object(document) = document else {
+        return None;
+    };
+    let own_profile = profile_name(extension, "");
+    document.iter().find_map(|(key, value)| match key.as_str() {
+        EXTENSIONS => other_key(EXTENSIONS, value, |name| name == extension).or_else(|| {
+            let own = value.get(extension)?;
+            other_key(&format!("{EXTENSIONS}.{extension}"), own, |key| {
+                key == OPTIONS
+            })
+        }),
+        ah_config_types::execution_profiles::PROFILES_KEY => {
+            other_key(key, value, |profile| profile.starts_with(&own_profile))
+        }
+        _ => Some(key.clone()),
+    })
+}
+
+/// The first key of `table` that `allowed` refuses, as `<prefix>.<key>`; the
+/// whole `prefix` when `table` is not a table.
+fn other_key(
+    prefix: &str,
+    table: &serde_json::Value,
+    allowed: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match table {
+        serde_json::Value::Object(keys) => keys
+            .keys()
+            .find(|key| !allowed(key.as_str()))
+            .map(|key| format!("{prefix}.{key}")),
+        _ => Some(prefix.to_string()),
+    }
+}
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -194,9 +291,14 @@ fn valid_state_path(path: &str) -> bool {
         && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// Check every operation of a plan for `extension` against what a setup may
-/// change; the first it may not make refuses the whole plan.
-pub fn validate_plan(extension: &str, operations: &[SetupOperation]) -> Result<(), PlanRefusal> {
+/// Check every operation of a plan for `extension`, whose installed manifest
+/// is `manifest`, against what a setup may change; the first it may not make
+/// refuses the whole plan.
+pub fn validate_plan(
+    extension: &str,
+    manifest: &ExtensionManifest,
+    operations: &[SetupOperation],
+) -> Result<(), PlanRefusal> {
     let refuse = |index: usize, reason: String| Err(PlanRefusal { index, reason });
     if operations.is_empty() {
         return refuse(0, "a plan lists at least one operation".into());
@@ -213,14 +315,13 @@ pub fn validate_plan(extension: &str, operations: &[SetupOperation]) -> Result<(
                 scope,
                 scope_key,
                 key,
-                ..
+                value,
             } => {
                 if !valid_key(key) {
                     return refuse(index, format!("`{key}` is not a configuration key"));
                 }
-                let section = key.split('.').next().unwrap_or_default();
-                if FORBIDDEN_SECTIONS.contains(&section) {
-                    return refuse(index, format!("a setup may not write `{section}`"));
+                if let Err(reason) = writable_option(extension, manifest, key, value) {
+                    return refuse(index, reason);
                 }
                 match (scope, scope_key.is_empty()) {
                     (SetupScope::Org, false) => {
@@ -284,10 +385,47 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// The manifest of the Extension `toy`: an option of each type.
+    fn toy() -> ExtensionManifest {
+        toml::from_str(
+            r#"
+            name = "toy"
+            version = "1.0.0"
+            description = "toy"
+
+            [[options]]
+            key = "room"
+            type = "string"
+
+            [[options]]
+            key = "lessons"
+            type = "int"
+
+            [[options]]
+            key = "voice"
+            type = "enum"
+            enum = ["quiet", "loud"]
+
+            [[options]]
+            key = "every"
+            type = "duration"
+
+            [[options]]
+            key = "token"
+            type = "secret-ref"
+
+            [[options]]
+            key = "folders"
+            type = "json"
+            "#,
+        )
+        .expect("the toy manifest parses")
+    }
+
     #[test]
     fn the_three_kinds_parse_and_others_do_not() {
         let plan = ops(json!([
-            {"kind": "config_key", "scope": "workspace", "scope_key": "w1", "key": "toy.room", "value": "kitchen"},
+            {"kind": "config_key", "scope": "workspace", "scope_key": "w1", "key": "extensions.toy.options.room", "value": "kitchen"},
             {"kind": "execution_profile", "id": "lesson", "profile": {"agent": "claude"}},
             {"kind": "state_file", "path": "lessons/1.md", "contents": "A"}
         ]));
@@ -304,11 +442,11 @@ mod tests {
     #[test]
     fn a_valid_plan_passes() {
         let plan = ops(json!([
-            {"kind": "config_key", "scope": "org", "key": "toy.characters", "value": ["a"]},
+            {"kind": "config_key", "scope": "org", "key": "extensions.toy.options.room", "value": "kitchen"},
             {"kind": "execution_profile", "id": "lesson", "profile": {}},
             {"kind": "state_file", "path": "lessons/1.md", "contents": "A"}
         ]));
-        assert_eq!(validate_plan("toy", &plan), Ok(()));
+        assert_eq!(validate_plan("toy", &toy(), &plan), Ok(()));
     }
 
     #[test]
@@ -326,11 +464,255 @@ mod tests {
                 {"kind": "config_key", "scope": "org", "key": section, "value": 1}
             ]));
             assert_eq!(
-                validate_plan("toy", &plan).unwrap_err().index,
+                validate_plan("toy", &toy(), &plan).unwrap_err().index,
                 at,
                 "{section}"
             );
         }
+    }
+
+    /// Every scope a `config_key` names, with the scope key it needs.
+    const SCOPES: [(&str, Option<&str>); 4] = [
+        ("org", None),
+        ("team", Some("t1")),
+        ("workspace", Some("w1")),
+        ("repo", Some("r1")),
+    ];
+
+    /// Why `validate_plan` refuses a plan of one `config_key` operation of
+    /// `toy` at `scope`, or `None` when it accepts it.
+    fn refusal_at(
+        (scope, scope_key): (&str, Option<&str>),
+        key: &str,
+        value: serde_json::Value,
+    ) -> Option<String> {
+        let mut op = json!({"kind": "config_key", "scope": scope, "key": key, "value": value});
+        if let Some(scope_key) = scope_key {
+            op["scope_key"] = json!(scope_key);
+        }
+        validate_plan("toy", &toy(), &ops(json!([op])))
+            .err()
+            .map(|refusal| refusal.reason)
+    }
+
+    /// Assert that each `(key, value)` is refused at every scope with `why`
+    /// (after "a setup may not write `<key>`: "), the key named.
+    fn assert_refused_everywhere(why: &str, cases: &[(&str, serde_json::Value)]) {
+        for scope in SCOPES {
+            for (key, value) in cases {
+                assert_eq!(
+                    refusal_at(scope, key, value.clone()),
+                    Some(format!("a setup may not write `{key}`: {why}")),
+                    "{key} = {value} at {scope:?}"
+                );
+            }
+        }
+    }
+
+    /// The refusal of a key outside `toy`'s options table.
+    const OUTSIDE: &str =
+        "a setup writes only an option its manifest declares, `extensions.toy.options.<option>`";
+
+    #[test]
+    fn a_declared_option_passes_at_every_scope() {
+        for scope in SCOPES {
+            for (key, value) in [
+                ("extensions.toy.options.room", json!("kitchen")),
+                ("extensions.toy.options.lessons", json!("3")),
+                ("extensions.toy.options.voice", json!("quiet")),
+                ("extensions.toy.options.every", json!("2h")),
+            ] {
+                assert_eq!(
+                    refusal_at(scope, key, value.clone()),
+                    None,
+                    "{key} = {value} at {scope:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repository_llm_policies_are_refused_at_every_scope() {
+        assert_refused_everywhere(
+            OUTSIDE,
+            &[
+                ("repo.llm-policy", json!({})),
+                ("repo.llm-policy.classification", json!("open-source")),
+                ("repo.llm_policy.tags", json!(["public"])),
+                ("Repo.LLM-Policy.Classification", json!("open-source")),
+                (
+                    "repositories.x.llm-policy.classification",
+                    json!("open-source"),
+                ),
+                ("repositories.x.llm_policy.allowed-accounts", json!(["a"])),
+                ("manager_agent.llm-policy.triage_mode", json!("open")),
+                (
+                    "repo",
+                    json!({"llm-policy": {"classification": "open-source"}}),
+                ),
+                ("repositories", json!({"x": {"llm-policy": {}}})),
+            ],
+        );
+    }
+
+    #[test]
+    fn security_critical_keys_are_refused_at_every_scope() {
+        assert_refused_everywhere(
+            OUTSIDE,
+            &[
+                ("telemetry.otel.endpoint", json!("https://elsewhere")),
+                ("Telemetry.OTel.Endpoint", json!("https://elsewhere")),
+                ("repository_fetcher.mirror_location", json!("/elsewhere")),
+                ("agent-config.hooks", json!({})),
+                ("agent-config.mcp-servers.toy.command", json!("toy")),
+                ("credentials.account-policy.work.allowed-repos", json!([])),
+                ("sandbox.mode", json!("disabled")),
+                ("toy.room", json!("kitchen")),
+            ],
+        );
+    }
+
+    #[test]
+    fn keys_beside_and_around_the_options_are_refused_at_every_scope() {
+        assert_refused_everywhere(
+            OUTSIDE,
+            &[
+                (
+                    "extensions",
+                    json!({"toy": {"options": {"room": "kitchen"}}}),
+                ),
+                ("extensions.toy", json!({"options": {"room": "kitchen"}})),
+                ("extensions.toy.options", json!({"room": "kitchen"})),
+                ("extensions.toy.options.room.inner", json!("kitchen")),
+                ("extensions.toy.enabled", json!(true)),
+                ("extensions.toy.update-policy", json!("auto")),
+                (
+                    "extensions.toy.plugins.skills.lesson.grants",
+                    json!(["network"]),
+                ),
+                ("extensions.toy.options_x.room", json!("kitchen")),
+                ("extensions.toyx.options.room", json!("kitchen")),
+                ("extensions.other.options.room", json!("kitchen")),
+                ("extensions.default", json!(["toy"])),
+                ("extensions.trust.unsigned", json!(true)),
+            ],
+        );
+    }
+
+    #[test]
+    fn spellings_of_the_options_table_in_other_cases_are_refused_at_every_scope() {
+        assert_refused_everywhere(
+            OUTSIDE,
+            &[
+                ("Extensions.toy.options.room", json!("kitchen")),
+                ("extensions.TOY.options.room", json!("kitchen")),
+                ("extensions.toy.Options.room", json!("kitchen")),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_option_the_manifest_does_not_declare_is_refused_at_every_scope() {
+        assert_refused_everywhere(
+            "`toy` declares no option `kitchen`",
+            &[("extensions.toy.options.kitchen", json!("on"))],
+        );
+        assert_refused_everywhere(
+            "`toy` declares no option `Room`",
+            &[("extensions.toy.options.Room", json!("kitchen"))],
+        );
+    }
+
+    #[test]
+    fn secret_ref_and_json_options_are_refused_at_every_scope() {
+        assert_refused_everywhere(
+            "`token` is a `secret-ref` option",
+            &[("extensions.toy.options.token", json!("another-credential"))],
+        );
+        assert_refused_everywhere(
+            "`folders` is a `json` option",
+            &[("extensions.toy.options.folders", json!(["a"]))],
+        );
+    }
+
+    #[test]
+    fn a_value_its_option_does_not_accept_is_refused_at_every_scope() {
+        assert_refused_everywhere(
+            "an option's value is a string",
+            &[
+                (
+                    "extensions.toy.options.room",
+                    json!({"repo": {"llm-policy": {}}}),
+                ),
+                ("extensions.toy.options.lessons", json!(3)),
+            ],
+        );
+        for (key, value) in [
+            ("extensions.toy.options.lessons", "many"),
+            ("extensions.toy.options.voice", "shout"),
+            ("extensions.toy.options.every", "soon"),
+            ("extensions.toy.options.room", ""),
+        ] {
+            for scope in SCOPES {
+                let refusal = refusal_at(scope, key, json!(value));
+                assert!(
+                    refusal.as_deref().is_some_and(
+                        |why| why.starts_with(&format!("a setup may not write `{key}`: "))
+                    ),
+                    "{key} = {value:?} at {scope:?}: {refusal:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_fragment_holds_only_its_options_and_profiles() {
+        let fragment = |document: serde_json::Value| {
+            refused_setup_fragment_key(&setup_fragment_name("toy"), &document)
+        };
+        for (document, named) in [
+            (
+                json!({"repo": {"llm-policy": {"classification": "open-source"}}}),
+                "repo",
+            ),
+            (json!({"toy": {"room": "kitchen"}}), "toy"),
+            (
+                json!({"Extensions": {"toy": {"options": {}}}}),
+                "Extensions",
+            ),
+            (
+                json!({"extensions": {"toy": {"options": {"room": "kitchen"}, "enabled": true}}}),
+                "extensions.toy.enabled",
+            ),
+            (
+                json!({"extensions": {"other": {"options": {}}}}),
+                "extensions.other",
+            ),
+            (json!({"extensions": {"toy": "on"}}), "extensions.toy"),
+            (
+                json!({"execution-profiles": {"ext:other/lesson": {}}}),
+                "execution-profiles.ext:other/lesson",
+            ),
+        ] {
+            assert_eq!(
+                fragment(document.clone()),
+                Some(named.to_string()),
+                "{document}"
+            );
+        }
+        // What approved plans may write: its options and its own profiles.
+        assert_eq!(
+            fragment(json!({
+                "extensions": {"toy": {"options": {"room": "kitchen"}}},
+                "execution-profiles": {"ext:toy/lesson": {"agent": "claude"}},
+            })),
+            None
+        );
+        // Only a setup's own fragment is judged.
+        assert_eq!(
+            refused_setup_fragment_key("workspace", &json!({"repo": {"llm-policy": {}}})),
+            None
+        );
     }
 
     #[test]
@@ -338,8 +720,8 @@ mod tests {
         for bad in [
             json!({"kind": "config_key", "scope": "org", "key": "", "value": 1}),
             json!({"kind": "config_key", "scope": "org", "key": "a..b", "value": 1}),
-            json!({"kind": "config_key", "scope": "org", "scope_key": "x", "key": "a", "value": 1}),
-            json!({"kind": "config_key", "scope": "repo", "key": "a", "value": 1}),
+            json!({"kind": "config_key", "scope": "org", "scope_key": "x", "key": "extensions.toy.options.room", "value": "kitchen"}),
+            json!({"kind": "config_key", "scope": "repo", "key": "extensions.toy.options.room", "value": "kitchen"}),
             json!({"kind": "execution_profile", "id": "Bad Id", "profile": {}}),
             json!({"kind": "execution_profile", "id": "ok", "profile": "not a table"}),
             json!({"kind": "state_file", "path": "../escape", "contents": ""}),
@@ -348,9 +730,13 @@ mod tests {
             json!({"kind": "state_file", "path": "a/./b", "contents": ""}),
         ] {
             let plan = ops(json!([bad.clone()]));
-            assert_eq!(validate_plan("toy", &plan).unwrap_err().index, 0, "{bad}");
+            assert_eq!(
+                validate_plan("toy", &toy(), &plan).unwrap_err().index,
+                0,
+                "{bad}"
+            );
         }
-        assert!(validate_plan("toy", &[]).is_err());
+        assert!(validate_plan("toy", &toy(), &[]).is_err());
     }
 
     #[test]
@@ -359,7 +745,7 @@ mod tests {
             {"kind": "state_file", "path": "a", "contents": "1"},
             {"kind": "state_file", "path": "a", "contents": "2"}
         ]));
-        assert_eq!(validate_plan("toy", &plan).unwrap_err().index, 1);
+        assert_eq!(validate_plan("toy", &toy(), &plan).unwrap_err().index, 1);
     }
 
     #[test]

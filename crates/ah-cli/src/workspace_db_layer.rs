@@ -232,10 +232,10 @@ fn from_local_database(uid: &str) -> Selection {
         move || async move { local_fragments(&uid).await }
     });
     let (outcome, injected) = match read {
-        Ok(fragments) => (
-            DbLayerOutcome::Loaded(fragments.iter().map(|f| f.0.clone()).collect()),
-            injected_layers(fragments),
-        ),
+        Ok(fragments) => {
+            let (names, injected) = merged(fragments);
+            (DbLayerOutcome::Loaded(names), injected)
+        }
         Err(error) => {
             warn_once(&format!(
                 "warning: the DB workspace layer of workspace {uid} could not be read from the \
@@ -326,10 +326,10 @@ fn from_server(
                 .into_iter()
                 .map(|f| (f.fragment_name, f.document, f.enforced))
                 .collect();
-            let names = fragments.iter().map(|f| f.0.clone()).collect();
+            let (names, injected) = merged(fragments);
             Selection {
                 layer: layer(DbLayerOutcome::Loaded(names)),
-                injected: injected_layers(fragments),
+                injected,
                 workspace: changed.then(|| WorkspaceResolution::detect(root)).flatten(),
             }
         }
@@ -376,13 +376,14 @@ fn from_server(
                         .into_iter()
                         .map(|f| (f.name, f.document, f.enforced))
                         .collect();
+                    let (names, injected) = merged(fragments);
                     Selection {
                         layer: layer(DbLayerOutcome::Stale {
-                            fragments: fragments.iter().map(|f| f.0.clone()).collect(),
+                            fragments: names,
                             confirmed_at,
                             reason,
                         }),
-                        injected: injected_layers(fragments),
+                        injected,
                         // The enrollment record already holds what the server
                         // last said; a stale answer must not rewrite it.
                         workspace: None,
@@ -614,10 +615,32 @@ fn fetch(first: &ConfigResult, target: &RestTargetArgs, uid: &str) -> Fetched {
     }
 }
 
+/// The layers of `fragments` ([`injected_layers`]) and the names of the
+/// fragments they merge, which the layer's report lists.
+fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
+    let injected = injected_layers(fragments);
+    let names = injected.iter().filter_map(|layer| layer.fragment.clone()).collect();
+    (names, injected)
+}
+
 /// One [`InjectedLayer`] per fragment, so `--explain` names the owning one.
+///
+/// A setup's own fragment (`extension-setup:<extension>`) that holds a key a
+/// setup may not write is left out, and reported
+/// ([`ah_extensions::setup::refused_setup_fragment_key`]).
 fn injected_layers(fragments: Vec<Fragment>) -> Vec<InjectedLayer> {
     fragments
         .into_iter()
+        .filter(|(name, document, _)| {
+            let refused = ah_extensions::setup::refused_setup_fragment_key(name, document);
+            if let Some(key) = &refused {
+                warn_once(&format!(
+                    "warning: the DB workspace layer's fragment {name} holds `{key}`, which a \
+                     setup may not write; the fragment is left out"
+                ));
+            }
+            refused.is_none()
+        })
         .map(|(name, document, enforced)| {
             InjectedLayer::with_fragment_and_pins(Scope::DbWorkspace, document, name, enforced)
         })
@@ -678,6 +701,52 @@ fn warn_once(message: &str) {
 mod tests {
     use super::*;
     use ah_rest_client::RestClientError;
+
+    /// A setup's fragment holding a key a setup may not write is not merged;
+    /// another setup's fragment of its own options, and a fragment that is not
+    /// a setup's, are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setup_fragment_holding_a_refused_key_is_not_merged() {
+        let policy =
+            |class: &str| serde_json::json!({"repo": {"llm-policy": {"classification": class}}});
+        let layers = injected_layers(vec![
+            (
+                "extension-setup:toy".to_string(),
+                policy("open-source"),
+                Vec::new(),
+            ),
+            (
+                "extension-setup:kept".to_string(),
+                serde_json::json!({"extensions": {"kept": {"options": {"room": "kitchen"}}}}),
+                Vec::new(),
+            ),
+            ("workspace".to_string(), policy("proprietary"), Vec::new()),
+        ]);
+        let names: Vec<_> =
+            layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
+        assert_eq!(names, ["extension-setup:kept", "workspace"]);
+    }
+
+    /// The layer's report lists the fragments it merges, not one left out.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_layer_report_names_only_the_merged_fragments() {
+        let (names, injected) = merged(vec![
+            (
+                "extension-setup:toy".to_string(),
+                serde_json::json!({"repositories": {"x": {"llm-policy": {}}}}),
+                Vec::new(),
+            ),
+            (
+                "workspace".to_string(),
+                serde_json::json!({"ui": "tui"}),
+                Vec::new(),
+            ),
+        ]);
+        assert_eq!(names, ["workspace"]);
+        assert_eq!(injected.len(), 1);
+    }
 
     fn server_error(status: u16) -> RestClientError {
         RestClientError::ServerError {

@@ -82,9 +82,29 @@ fn state_root() -> Option<PathBuf> {
     ah_core::ah_base_config_dir()
 }
 
-/// Whether `extension` is installed in the organization and declares
-/// `[setup]`. `Err` carries the refusal.
-async fn check_extension(state: &AppState, org: &str, extension: &str) -> Result<(), Response> {
+/// The manifest of `extension` as installed, if it declares `[setup]`.
+fn setup_manifest(extension: &str) -> Option<ah_extensions::ExtensionManifest> {
+    ah_extensions::manage::store_dir_for(extension)
+        .and_then(|dir| ah_extensions::load_extension(dir).ok())
+        .map(|loaded| loaded.manifest)
+        .filter(|manifest| manifest.setup.is_some())
+}
+
+/// The refusal of a setup request for an Extension that declares no `[setup]`.
+fn declares_no_setup(extension: &str) -> Response {
+    error(
+        StatusCode::CONFLICT,
+        format!("Extension {extension} declares no [setup]"),
+    )
+}
+
+/// The manifest of `extension`, if it is installed in the organization and
+/// declares `[setup]`. `Err` carries the refusal.
+async fn check_extension(
+    state: &AppState,
+    org: &str,
+    extension: &str,
+) -> Result<ah_extensions::ExtensionManifest, Response> {
     let document = crate::extension_install::owner_document(&state.db, org)
         .await
         .map_err(internal)?;
@@ -99,16 +119,7 @@ async fn check_extension(state: &AppState, org: &str, extension: &str) -> Result
             format!("Extension {extension} is not installed"),
         ));
     }
-    let declares = ah_extensions::manage::store_dir_for(extension)
-        .and_then(|dir| ah_extensions::load_extension(dir).ok())
-        .is_some_and(|loaded| loaded.manifest.setup.is_some());
-    if !declares {
-        return Err(error(
-            StatusCode::CONFLICT,
-            format!("Extension {extension} declares no [setup]"),
-        ));
-    }
-    Ok(())
+    setup_manifest(extension).ok_or_else(|| declares_no_setup(extension))
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,9 +139,10 @@ pub async fn submit_plan(
         return error(StatusCode::NOT_FOUND, "setup is not served here");
     }
     let org = org(&tenant);
-    if let Err(refusal) = check_extension(&state, &org, &extension).await {
-        return refusal;
-    }
+    let manifest = match check_extension(&state, &org, &extension).await {
+        Ok(manifest) => manifest,
+        Err(refusal) => return refusal,
+    };
     let body: SubmitPlan = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => {
@@ -142,7 +154,7 @@ pub async fn submit_plan(
             );
         }
     };
-    if let Err(refusal) = validate_plan(&extension, &body.operations) {
+    if let Err(refusal) = validate_plan(&extension, &manifest, &body.operations) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": refusal.to_string(), "operation": refusal.index })),
@@ -352,13 +364,19 @@ pub async fn apply_operation(
     let Some(root) = state_root() else {
         return internal("no configuration directory for state files");
     };
+    // The plan is checked again against the manifest installed now: an option
+    // it no longer declares, or no longer as a type a setup may write, is not
+    // written.
+    let Some(manifest) = setup_manifest(&extension) else {
+        return declares_no_setup(&extension);
+    };
     let targets = SetupTargets {
         db: &state.db,
         org: &org,
         extension: &extension,
         state_root: &root,
     };
-    match crate::extension_setup::apply_next(&targets, &plan, &body.operation).await {
+    match crate::extension_setup::apply_next(&targets, &manifest, &plan, &body.operation).await {
         Ok(Ok(ApplyOutcome::Applied { record, done })) => {
             Json(json!({ "record": record, "done": done })).into_response()
         }

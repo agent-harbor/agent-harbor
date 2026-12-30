@@ -101,7 +101,9 @@ fn write_source(root: &Path) {
         root.join("extra.toml"),
         format!(
             "name = \"{EXT}\"\nversion = \"1.0.0\"\ndescription = \"setup fixture\"\n\n\
-             [[skills]]\npath = \"skills/{EXT}.md\"\n\n[setup]\nprompt = \"setup/setup.md\"\n"
+             [[skills]]\npath = \"skills/{EXT}.md\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n\n\
+             [setup]\nprompt = \"setup/setup.md\"\n"
         ),
     )
     .unwrap();
@@ -343,7 +345,7 @@ async fn extension_setup_plan_roundtrip() {
     std::fs::create_dir_all(state_dir.join("notes")).unwrap();
     std::fs::write(state_dir.join("notes/b.md"), "before-B").unwrap();
     let ops = json!([
-        {"kind": "config_key", "scope": "org", "key": "toy.room", "value": "kitchen"},
+        {"kind": "config_key", "scope": "org", "key": "extensions.setup-fixture.options.room", "value": "kitchen"},
         {"kind": "state_file", "path": "notes/a.md", "contents": "A"},
         {"kind": "state_file", "path": "notes/b.md", "contents": "B"}
     ]);
@@ -377,8 +379,7 @@ async fn extension_setup_plan_roundtrip() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let outside =
-        json!({"kind": "config_key", "scope": "org", "key": "toy.room", "value": "attic"});
+    let outside = json!({"kind": "config_key", "scope": "org", "key": "extensions.setup-fixture.options.room", "value": "attic"});
     let (status, _) = call(
         &client,
         client.post(&apply).json(&json!({"operation": outside})),
@@ -386,7 +387,10 @@ async fn extension_setup_plan_roundtrip() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(!state_dir.join("notes/a.md").exists());
-    assert_eq!(org_layer(&state).await.pointer("/toy/room"), None);
+    assert_eq!(
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
+        None
+    );
 
     // In order: each applies with its before-value.
     let mut done = false;
@@ -408,7 +412,7 @@ async fn extension_setup_plan_roundtrip() {
         "a complete plan applies nothing more"
     );
     assert_eq!(
-        org_layer(&state).await.pointer("/toy/room"),
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
         Some(&json!("kitchen"))
     );
     let (_, setup) = call(
@@ -431,7 +435,10 @@ async fn extension_setup_plan_roundtrip() {
     assert_eq!(status, StatusCode::OK, "{removed}");
     assert_eq!(
         removed["setupReverted"],
-        json!(["state file notes/b.md", "config org: toy.room"]),
+        json!([
+            "state file notes/b.md",
+            "config org: extensions.setup-fixture.options.room"
+        ]),
         "{removed}"
     );
     assert_eq!(
@@ -440,7 +447,7 @@ async fn extension_setup_plan_roundtrip() {
     );
     assert_eq!(removed["setupLeft"][0]["found"], json!("\"user-A\""));
     assert_eq!(
-        org_layer(&state).await.pointer("/toy/room"),
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
         None,
         "the config key is gone"
     );

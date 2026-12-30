@@ -24,7 +24,9 @@
 
 use std::path::{Path, PathBuf};
 
-use ah_extensions::setup::{SetupOperation, SetupScope, profile_name};
+use ah_extensions::setup::{
+    SetupOperation, SetupScope, profile_name, setup_fragment_name, validate_plan,
+};
 use ah_local_db::{
     ConfigFragmentsStore, Database, ExtensionSetupStore, FragmentScope, NewConfigFragment,
     SetupPlanRow, SetupPlanState, SetupRecordRow,
@@ -34,7 +36,7 @@ use serde_json::Value;
 
 /// The setup's own configuration fragment for an Extension.
 pub fn fragment_name(extension: &str) -> String {
-    format!("extension-setup:{extension}")
+    setup_fragment_name(extension)
 }
 
 /// The directory an Extension's state files live in, under `root` (the
@@ -358,6 +360,7 @@ pub fn operations_of(plan: &SetupPlanRow) -> Result<Vec<SetupOperation>, SetupEr
 /// Apply `operation` if it is the approved plan's next unapplied one.
 pub async fn apply_next(
     targets: &SetupTargets<'_>,
+    manifest: &ah_extensions::ExtensionManifest,
     plan: &SetupPlanRow,
     operation: &SetupOperation,
 ) -> Result<Result<ApplyOutcome, ApplyRefusal>, SetupError> {
@@ -369,6 +372,16 @@ pub async fn apply_next(
         }));
     }
     let operations = operations_of(plan)?;
+    // The plan is held to what a setup may change when it is applied, as when
+    // it was submitted. A plan that breaks it writes nothing more: the failure
+    // rule stops it and reverts what it applied.
+    if let Err(refusal) = validate_plan(targets.extension, manifest, &operations) {
+        let revert = revert_plan(targets, plan, SetupPlanState::Failed).await?;
+        return Ok(Ok(ApplyOutcome::Failed {
+            error: refusal.to_string(),
+            revert,
+        }));
+    }
     let store = ExtensionSetupStore::for_database(targets.db);
     let records = store.records(targets.org, &plan.plan_id).await?;
     let next = records.len();
@@ -388,6 +401,19 @@ pub async fn apply_next(
     // is a file, a permission, a full disk), so the failure rule applies.
     let attempt = async {
         let before = targets.effective(&target).await?;
+        // Fragments in a layer own disjoint keys: a key the scope's layer holds
+        // and the setup's own fragment does not is another fragment's (the
+        // user's options, for one), and the operation fails rather than write
+        // beside it.
+        if matches!(target, Target::Fragment { .. })
+            && before.is_some()
+            && targets.own(&target).await?.is_none()
+        {
+            return Err(SetupError::Write {
+                target: label.clone(),
+                message: "another fragment at this scope holds this key".into(),
+            });
+        }
         targets.write_own(&target, Some(after.clone()), &label).await?;
         Ok::<_, SetupError>(before)
     };
@@ -560,6 +586,190 @@ mod tests {
         assert_eq!(read_file(&file).unwrap(), None);
         write_file(&file, None).unwrap();
         assert!(write_file(&file, Some(&json!(1))).is_err(), "only text");
+    }
+
+    /// The manifest of the Extension `toy`, declaring the string option
+    /// `option`.
+    fn toy_declaring(option: &str) -> ah_extensions::ExtensionManifest {
+        toml::from_str(&format!(
+            "name = \"toy\"\nversion = \"1.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"{option}\"\ntype = \"string\"\n"
+        ))
+        .expect("the toy manifest parses")
+    }
+
+    /// A plan `id` of `toy` in `org-1` of the one operation `op`, stored and
+    /// approved.
+    async fn approved_plan(
+        store: &ExtensionSetupStore<'_>,
+        id: &str,
+        op: SetupOperation,
+    ) -> SetupPlanRow {
+        let row = SetupPlanRow {
+            plan_id: id.into(),
+            org_id: "org-1".into(),
+            extension: "toy".into(),
+            operations: serde_json::to_string(&[op]).unwrap(),
+            plan_hash: "h".repeat(64),
+            approval_request_id: None,
+            state: SetupPlanState::Pending,
+            requested_by: "extension-setup:toy".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        store.create_plan(&row).await.unwrap();
+        assert!(
+            store
+                .transition(
+                    "org-1",
+                    id,
+                    SetupPlanState::Pending,
+                    SetupPlanState::Approved
+                )
+                .await
+                .unwrap()
+        );
+        store.plan("org-1", id).await.unwrap().expect("stored")
+    }
+
+    /// An approved plan that lists a key a setup may not write fails when it is
+    /// applied: it writes nothing and ends `failed`. The same plan with an
+    /// option the manifest declares applies.
+    #[tokio::test]
+    async fn an_approved_plan_holding_a_refused_key_is_not_applied() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let store = ExtensionSetupStore::for_database(&db);
+        let manifest = toy_declaring("classification");
+        let key_op = |key: &str| SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: "ws-1".into(),
+            key: key.into(),
+            value: json!("open-source"),
+        };
+
+        let refused = key_op("repositories.x.llm-policy.classification");
+        let plan = approved_plan(&store, "setup-refused", refused.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &refused).await.unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "operation 0: a setup may not write \
+                    `repositories.x.llm-policy.classification`: a setup writes only an option \
+                    its manifest declares, `extensions.toy.options.<option>`"
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-refused").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        let (layer, _) = targets
+            .fragments()
+            .assemble_layer_document("org-1", FragmentScope::Workspace, "ws-1")
+            .await
+            .unwrap();
+        assert_eq!(layer.get("repositories"), None, "nothing written: {layer}");
+        assert!(store.records("org-1", "setup-refused").await.unwrap().is_empty());
+
+        // Control: an option the manifest declares is applied, through the same
+        // path.
+        let ordinary = key_op("extensions.toy.options.classification");
+        let plan = approved_plan(&store, "setup-ordinary", ordinary.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &ordinary).await.unwrap();
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
+            "{outcome:?}"
+        );
+    }
+
+    /// An option another fragment at the scope already holds (the user's own
+    /// `extensions` fragment) is not written beside it: the operation fails
+    /// under the failure rule, the plan ends `failed`, and the user's value
+    /// stands. The same option elsewhere is applied.
+    #[tokio::test]
+    async fn an_option_another_fragment_holds_fails_the_plan() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let manifest = toy_declaring("room");
+        let users = serde_json::json!({"extensions": {"toy": {"options": {"room": "attic"}}}});
+        targets
+            .fragments()
+            .upsert_fragment(
+                "org-1",
+                &NewConfigFragment {
+                    scope: FragmentScope::Workspace,
+                    scope_key: "ws-1".into(),
+                    fragment_name: "extensions".into(),
+                    document: users.clone(),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        let store = ExtensionSetupStore::for_database(&db);
+        let room_in = |scope_key: &str| SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: scope_key.into(),
+            key: "extensions.toy.options.room".into(),
+            value: json!("kitchen"),
+        };
+
+        let held = room_in("ws-1");
+        let plan = approved_plan(&store, "setup-held", held.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &held).await.unwrap();
+        assert!(
+            matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                if error == "writing config workspace ws-1: extensions.toy.options.room: \
+                    another fragment at this scope holds this key"
+                    && revert.left.is_empty()),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.plan("org-1", "setup-held").await.unwrap().expect("stored").state,
+            SetupPlanState::Failed
+        );
+        let (layer, _) = targets
+            .fragments()
+            .assemble_layer_document("org-1", FragmentScope::Workspace, "ws-1")
+            .await
+            .unwrap();
+        assert_eq!(layer, users, "the user's value stands, nothing beside it");
+        assert!(
+            targets
+                .fragments()
+                .get_fragment(
+                    "org-1",
+                    FragmentScope::Workspace,
+                    "ws-1",
+                    "extension-setup:toy"
+                )
+                .await
+                .unwrap()
+                .is_none_or(|fragment| get_path(&fragment.document, &p(&["extensions"])).is_none()),
+            "the setup's fragment holds no option"
+        );
+
+        // Control: the same option in a workspace where no fragment holds it.
+        let free = room_in("ws-2");
+        let plan = approved_plan(&store, "setup-free", free.clone()).await;
+        let outcome = apply_next(&targets, &manifest, &plan, &free).await.unwrap();
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
+            "{outcome:?}"
+        );
     }
 
     #[test]
