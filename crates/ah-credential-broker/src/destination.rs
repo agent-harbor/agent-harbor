@@ -794,6 +794,15 @@ pub enum ConnectorPolicyError {
         /// Which rule it broke.
         reason: String,
     },
+    /// A named authenticating header ([`ConnectorAuthHeader::named`]) that is
+    /// not an HTTP field name, or one that frames, routes or relays the
+    /// request rather than authenticating it.
+    InvalidAuthHeader {
+        /// The name as given (truncated).
+        header: String,
+        /// Which rule it broke.
+        reason: &'static str,
+    },
 }
 
 impl ConnectorPolicyError {
@@ -804,6 +813,7 @@ impl ConnectorPolicyError {
             Self::NoHosts => "connector_policy_no_hosts",
             Self::TooManyHosts { .. } => "connector_policy_too_many_hosts",
             Self::InvalidHost { .. } => "connector_policy_invalid_host",
+            Self::InvalidAuthHeader { .. } => "connector_policy_invalid_auth_header",
         }
     }
 }
@@ -825,6 +835,12 @@ impl fmt::Display for ConnectorPolicyError {
             Self::InvalidHost { host, reason } => {
                 write!(f, "{id}: {host:?} is not an allowed egress host: {reason}")
             }
+            Self::InvalidAuthHeader { header, reason } => {
+                write!(
+                    f,
+                    "{id}: {header:?} cannot carry a connector credential: {reason}"
+                )
+            }
         }
     }
 }
@@ -842,8 +858,118 @@ pub fn validate_allowed_host(host: &str) -> Result<(), String> {
     ah_domain_types::egress_host::validate_egress_host(host)
 }
 
-/// Where one connector's credential may be sent, and where its token endpoint
-/// lives.
+/// The one header a connector credential authenticates with: the only place
+/// the relay substitutes its placeholder (`specs/Department-SaaS-Connectors.md`
+/// § Destination lock, rule 3).
+///
+/// Binding the credential to one header is what keeps the secret out of
+/// headers an API may reflect back to the client: a placeholder in any other
+/// header is refused before the secret is read. Every built-in connector sends
+/// its credential as `Authorization: Bearer <placeholder>`
+/// (`ah-mcp-connector`'s `bearer_auth`), so [`Self::Bearer`] is the default a
+/// policy is built with; [`Self::Named`] is for a credential whose API takes
+/// the key alone in a header of its own (`X-Api-Key: <key>`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ConnectorAuthHeader {
+    /// `Authorization: Bearer <placeholder>` (RFC 6750 §2.1,
+    /// <https://www.rfc-editor.org/rfc/rfc6750#section-2.1>). The scheme is
+    /// compared without regard to case (RFC 9110 §11.1).
+    #[default]
+    Bearer,
+    /// The named header (lowercase), whose whole value is the placeholder.
+    /// Built only by [`Self::named`].
+    Named(String),
+}
+
+impl ConnectorAuthHeader {
+    /// The longest header name accepted for [`Self::Named`].
+    pub const MAX_NAME_LEN: usize = 64;
+
+    /// A named authenticating header.
+    ///
+    /// The name must be an HTTP field name (an RFC 9110 §5.6.2 token, at most
+    /// [`Self::MAX_NAME_LEN`] bytes), and not one whose job is to frame, route
+    /// or relay the request (`Host`, `Content-Length`, the hop-by-hop headers,
+    /// `Proxy-Authorization`, `Cookie`) or one the broker owns (`ah-`): a
+    /// secret substituted there would reach something other than the API's
+    /// authentication.
+    pub fn named(name: &str) -> Result<Self, ConnectorPolicyError> {
+        let refuse = |reason| ConnectorPolicyError::InvalidAuthHeader {
+            header: truncated(name),
+            reason,
+        };
+        let is_tchar =
+            |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+        if name.is_empty() || name.len() > Self::MAX_NAME_LEN {
+            return Err(refuse("a header name is 1 to 64 bytes"));
+        }
+        if !name.bytes().all(is_tchar) {
+            return Err(refuse("not an HTTP field name"));
+        }
+        let lowered = name.to_ascii_lowercase();
+        if matches!(
+            lowered.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "cookie"
+        ) || lowered.starts_with("ah-")
+        {
+            return Err(refuse("the header frames, routes or relays the request"));
+        }
+        Ok(Self::Named(lowered))
+    }
+
+    /// The header's name, lowercase.
+    pub fn header_name(&self) -> &str {
+        match self {
+            Self::Bearer => "authorization",
+            Self::Named(name) => name,
+        }
+    }
+
+    /// The scheme the value starts with, if the header has one.
+    pub const fn scheme(&self) -> Option<&'static str> {
+        match self {
+            Self::Bearer => Some("Bearer"),
+            Self::Named(_) => None,
+        }
+    }
+
+    /// Whether `value` is this header's form around the placeholder at
+    /// `placeholder`: optional surrounding whitespace, the scheme (any case)
+    /// and at least one space when the header has one, and nothing else.
+    pub fn is_form_of(&self, value: &str, placeholder: std::ops::Range<usize>) -> bool {
+        let ows = [' ', '\t'];
+        let (Some(before), Some(after)) =
+            (value.get(..placeholder.start), value.get(placeholder.end..))
+        else {
+            return false;
+        };
+        if !after.trim_matches(ows).is_empty() {
+            return false;
+        }
+        let before = before.trim_start_matches(ows);
+        match self.scheme() {
+            None => before.is_empty(),
+            Some(scheme) => {
+                before.get(..scheme.len()).is_some_and(|word| word.eq_ignore_ascii_case(scheme))
+                    && before.len() > scheme.len()
+                    && before[scheme.len()..].bytes().all(|byte| byte == b' ')
+            }
+        }
+    }
+}
+
+/// Where one connector's credential may be sent, where its token endpoint
+/// lives, and the one header it is carried in.
 ///
 /// Built only by [`Self::new`], which re-validates every host, so a policy that
 /// exists is a policy that obeys the manifest's host rule.
@@ -852,6 +978,7 @@ pub struct ConnectorEgressPolicy {
     service: String,
     hosts: Vec<String>,
     token_hosts: Vec<String>,
+    auth_header: ConnectorAuthHeader,
 }
 
 impl ConnectorEgressPolicy {
@@ -900,7 +1027,21 @@ impl ConnectorEgressPolicy {
             service: service.to_string(),
             hosts: dedup(hosts),
             token_hosts: dedup(token_hosts),
+            auth_header: ConnectorAuthHeader::default(),
         })
+    }
+
+    /// The policy with its credential bound to `auth_header` instead of the
+    /// default `Authorization: Bearer`.
+    #[must_use]
+    pub fn with_auth_header(mut self, auth_header: ConnectorAuthHeader) -> Self {
+        self.auth_header = auth_header;
+        self
+    }
+
+    /// The one header the credential is substituted into (rule 3).
+    pub fn auth_header(&self) -> &ConnectorAuthHeader {
+        &self.auth_header
     }
 
     /// The service name.
@@ -925,6 +1066,7 @@ impl ConnectorEgressPolicy {
     pub fn intersect_hosts(&self, other: &[String]) -> Result<Self, ConnectorPolicyError> {
         let hosts: Vec<String> = self.hosts.iter().filter(|h| other.contains(h)).cloned().collect();
         Self::new(&self.service, &hosts, &self.token_hosts)
+            .map(|policy| policy.with_auth_header(self.auth_header.clone()))
     }
 }
 

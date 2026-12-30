@@ -319,10 +319,14 @@ pub fn brokered_request_from_relay(
 //
 //   1. find every placeholder (anywhere a sandbox could put one);
 //   2. refuse a placeholder in a position that is not a header value;
-//   3. refuse a placeholder naming no binding;
+//   3. refuse a placeholder naming no binding, or one in any header but the
+//      one its binding authenticates with, or that header in another form or
+//      sent twice (an API may reflect any header it receives back
+//      to the client, so the secret goes into the authenticating header only);
 //   4. validate the destination for **every** binding named;
 //   5. only then refresh (a network call that carries the refresh token) and
-//      read the secret.
+//      read the secret, adding each secret read to the request's
+//      [`EchoGuard`], which the broker runs over the upstream's answer.
 //
 // Steps 1-4 touch no secret; the lend and refresh counters are asserted zero on
 // every refusal, so a relay that read the credential and then refused would not
@@ -337,9 +341,11 @@ use std::ops::Range;
 use zeroize::Zeroizing;
 
 use crate::destination::{
-    ConnectorDestination, ConnectorEgressPolicy, ConnectorRefusal, MAX_HEADERS, ObservedEgress,
-    is_valid_ref_component, url_authority, validate_connector_destination,
+    ConnectorAuthHeader, ConnectorDestination, ConnectorEgressPolicy, ConnectorRefusal,
+    MAX_HEADERS, ObservedEgress, is_valid_ref_component, url_authority,
+    validate_connector_destination,
 };
+use crate::echo::EchoGuard;
 use crate::vault::REDACTED;
 
 /// The prefix of a broker placeholder. The only text the sandbox ever holds in
@@ -488,6 +494,28 @@ pub enum SubstitutionRefusal {
         /// `target`, `header_name` or `body`.
         location: &'static str,
     },
+    /// A placeholder in a header value other than the one header its
+    /// credential authenticates with. Substituting there would put
+    /// the secret in a header the API may echo back to the client.
+    PlaceholderOutsideAuthHeader {
+        /// The header the placeholder was in, lowercase (truncated).
+        header: String,
+        /// `<svc>:<cred>`.
+        reference: String,
+        /// The header its credential authenticates with.
+        expected: String,
+    },
+    /// The authenticating header carries the placeholder in another form than
+    /// its binding's (no scheme, another scheme, text beside it, two
+    /// placeholders), or the header is sent more than once.
+    AuthHeaderMalformed {
+        /// The authenticating header.
+        header: String,
+        /// `<svc>:<cred>`.
+        reference: String,
+        /// `not_in_its_form` or `repeated`.
+        reason: &'static str,
+    },
     /// A well-formed placeholder with no binding. Not forwarded: it names a
     /// credential this session was never given.
     UnknownPlaceholder {
@@ -528,6 +556,8 @@ impl SubstitutionRefusal {
             Self::TooManyPlaceholders => "broker_ref_too_many_placeholders",
             Self::TooManyHeaders { .. } => "broker_ref_too_many_headers",
             Self::PlaceholderOutsideHeaderValues { .. } => "broker_ref_outside_header_values",
+            Self::PlaceholderOutsideAuthHeader { .. } => "broker_ref_outside_auth_header",
+            Self::AuthHeaderMalformed { .. } => "broker_ref_auth_header_malformed",
             Self::UnknownPlaceholder { .. } => "broker_ref_unknown_placeholder",
             Self::Destination { .. } => "broker_ref_destination_refused",
             Self::TokenExpiredNoRefresh { .. } => "broker_ref_token_expired_no_refresh",
@@ -560,6 +590,27 @@ impl std::fmt::Display for SubstitutionRefusal {
                 write!(
                     f,
                     "{id}: a placeholder in the request {location} is never substituted"
+                )
+            }
+            Self::PlaceholderOutsideAuthHeader {
+                header,
+                reference,
+                expected,
+            } => {
+                write!(
+                    f,
+                    "{id}: {reference} is substituted only in the {expected} header, not in \
+                     {header}"
+                )
+            }
+            Self::AuthHeaderMalformed {
+                header,
+                reference,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{id}: the {header} header carrying {reference} is refused ({reason})"
                 )
             }
             Self::UnknownPlaceholder { reference } => {
@@ -878,6 +929,7 @@ pub struct SubstitutedRequest {
     headers: Vec<(String, Zeroizing<String>, bool)>,
     refreshed: Vec<BrokerRef>,
     persist_failures: Vec<BrokerRef>,
+    echo_guard: EchoGuard,
 }
 
 impl SubstitutedRequest {
@@ -912,6 +964,20 @@ impl SubstitutedRequest {
     pub fn persist_failures(&self) -> &[BrokerRef] {
         &self.persist_failures
     }
+
+    /// The response check for this request's answer (§ Destination lock rule
+    /// 6): every secret substituted into it, in every form [`EchoGuard`]
+    /// searches. Empty when nothing was substituted.
+    pub fn echo_guard(&self) -> &EchoGuard {
+        &self.echo_guard
+    }
+
+    /// Take the response check out, so the caller can drop the request's
+    /// headers (and the secret in them) as soon as they are on the wire and
+    /// keep only the check until the answer arrives. Leaves an empty guard.
+    pub fn take_echo_guard(&mut self) -> EchoGuard {
+        std::mem::take(&mut self.echo_guard)
+    }
 }
 
 impl std::fmt::Debug for SubstitutedRequest {
@@ -925,8 +991,55 @@ impl std::fmt::Debug for SubstitutedRequest {
             .field("destination", &self.destination)
             .field("headers", &headers)
             .field("refreshed", &self.refreshed)
+            .field("echo_guard", &self.echo_guard)
             .finish()
     }
+}
+
+/// Step 3's header binding for one placeholder (§ Destination lock
+/// rule 3): every header carrying `reference` must be its credential's
+/// authenticating header, in that header's form with exactly one placeholder,
+/// and the authenticating header must appear once. Reads no secret.
+fn check_auth_header(
+    reference: &BrokerRef,
+    auth: &ConnectorAuthHeader,
+    headers: &[(String, String)],
+    per_header: &[Vec<(Range<usize>, BrokerRef)>],
+) -> Result<(), SubstitutionRefusal> {
+    let expected = auth.header_name();
+    for ((name, value), refs) in headers.iter().zip(per_header) {
+        if !refs.iter().any(|(_, found)| found == reference) {
+            continue;
+        }
+        if !name.eq_ignore_ascii_case(expected) {
+            return Err(SubstitutionRefusal::PlaceholderOutsideAuthHeader {
+                header: name.chars().take(64).collect::<String>().to_ascii_lowercase(),
+                reference: reference.to_string(),
+                expected: expected.to_string(),
+            });
+        }
+        let well_formed = match refs.as_slice() {
+            [(range, _)] => auth.is_form_of(value, range.clone()),
+            _ => false,
+        };
+        if !well_formed {
+            return Err(SubstitutionRefusal::AuthHeaderMalformed {
+                header: expected.to_string(),
+                reference: reference.to_string(),
+                reason: "not_in_its_form",
+            });
+        }
+    }
+    // Twice is refused even when only one copy carries the placeholder: which
+    // copy an upstream reads is its choice, not the broker's.
+    if headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(expected)).count() > 1 {
+        return Err(SubstitutionRefusal::AuthHeaderMalformed {
+            header: expected.to_string(),
+            reference: reference.to_string(),
+            reason: "repeated",
+        });
+    }
+    Ok(())
 }
 
 /// The broker's SaaS connector credential store and substitution engine.
@@ -1097,11 +1210,28 @@ impl ConnectorRelay {
                     .collect(),
                 refreshed: Vec::new(),
                 persist_failures: Vec::new(),
+                echo_guard: EchoGuard::new(),
             });
         }
 
-        // 3-4. Every placeholder names a binding, and the destination is
-        // releasable for every one of them. No secret has been touched.
+        // 3. Every placeholder names a binding, and sits only in that
+        // binding's authenticating header, in its form.
+        for reference in &distinct {
+            let binding = self.bindings.get(reference).ok_or_else(|| {
+                SubstitutionRefusal::UnknownPlaceholder {
+                    reference: reference.to_string(),
+                }
+            })?;
+            check_auth_header(
+                reference,
+                binding.policy.auth_header(),
+                request.headers,
+                &per_header,
+            )?;
+        }
+
+        // 4. The destination is releasable for every binding named. No secret
+        // has been touched.
         let mut destination: Option<ConnectorDestination> = None;
         for reference in &distinct {
             let binding = self.bindings.get(reference).ok_or_else(|| {
@@ -1130,6 +1260,7 @@ impl ConnectorRelay {
             }
         }
         let mut headers = Vec::with_capacity(request.headers.len());
+        let mut echo_guard = EchoGuard::new();
         for ((name, value), refs) in request.headers.iter().zip(&per_header) {
             if refs.is_empty() {
                 headers.push((
@@ -1150,6 +1281,7 @@ impl ConnectorRelay {
                     });
                 }
                 out.push_str(secret);
+                echo_guard.add_secret(secret.as_bytes());
                 cursor = range.end;
             }
             out.push_str(&value[cursor..]);
@@ -1160,6 +1292,7 @@ impl ConnectorRelay {
             headers,
             refreshed,
             persist_failures,
+            echo_guard,
         })
     }
 
@@ -2185,29 +2318,149 @@ mod connector_tests {
             );
         }
         assert_eq!(relay.lend_count(), 0);
-        // Header-value substitution works anywhere in the value, several per header.
-        let headers = vec![(
-            "X-Pair".to_string(),
-            format!("a={placeholder};b={placeholder}"),
-        )];
-        let served = relay
-            .substitute(
+        // Only the authenticating header is substituted; `X-Pair` is refused
+        // unread.
+        let substitute = |relay: &mut ConnectorRelay, headers: &[(String, String)]| {
+            relay.substitute(
                 &EgressRequest {
                     observed: &observed,
                     target: "/q",
-                    headers: &headers,
+                    headers,
                     body: b"",
                 },
                 &issuer,
                 NOW,
             )
-            .unwrap();
+        };
+        let pair = vec![(
+            "X-Pair".to_string(),
+            format!("a={placeholder};b={placeholder}"),
+        )];
+        assert_eq!(
+            substitute(&mut relay, &pair).unwrap_err(),
+            SubstitutionRefusal::PlaceholderOutsideAuthHeader {
+                header: "x-pair".into(),
+                reference: "quickbooks:qbo-oauth".into(),
+                expected: "authorization".into(),
+            }
+        );
+        assert_eq!(relay.lend_count(), 0);
+        // The authenticating header is substituted, and the request's response
+        // check holds the secret it was given.
+        let mut served = substitute(&mut relay, &good).unwrap();
         let wire: Vec<_> = served.headers().collect();
         assert_eq!(
             wire,
-            vec![("x-pair", format!("a={ACCESS_OLD};b={ACCESS_OLD}").as_str())]
+            vec![
+                ("accept", "application/json"),
+                ("authorization", format!("Bearer {ACCESS_OLD}").as_str())
+            ]
         );
-        assert_eq!(relay.lend_count(), 2);
+        assert_eq!(relay.lend_count(), 1);
+        let guard = served.take_echo_guard();
+        assert!(guard.check_body(format!("echo: Bearer {ACCESS_OLD}").as_bytes()).is_err());
+        guard.check_body(b"{\"ok\":true}").expect("an answer without it passes");
+        assert!(
+            served.echo_guard().is_empty(),
+            "taking the guard leaves an empty one"
+        );
+        // A request without a placeholder has an empty response check.
+        let plain = vec![("Accept".to_string(), "application/json".to_string())];
+        assert!(substitute(&mut relay, &plain).unwrap().echo_guard().is_empty());
+    }
+
+    /// A placeholder is substituted only into the one header its
+    /// credential authenticates with (`Authorization: Bearer <placeholder>`
+    /// for a binding that declares nothing else). In any other header, where
+    /// an upstream may reflect it, it is refused before the secret is read:
+    /// the lend counter stays zero, so the secret never reaches the upstream.
+    /// The authenticating header in another form, or sent twice, is refused
+    /// too. The control changes one variable: the placeholder in the
+    /// authenticating header alone is substituted.
+    #[test]
+    fn a_placeholder_outside_the_credentials_auth_header_is_refused_before_the_secret_is_read() {
+        let (mut relay, placeholder) =
+            qbo_relay(tokens(ACCESS_OLD, Some(REFRESH_OLD), Some(NOW + 9999)));
+        let issuer = RecordingIssuer::default();
+        let bearer = format!("Bearer {placeholder}");
+        /// What a case shows, its headers and the refusal's id.
+        type Case<'a> = (&'a str, Vec<(String, String)>, &'a str);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "a reflected header beside the authenticating one",
+                vec![
+                    ("Authorization".to_string(), bearer.clone()),
+                    ("X-Pair".to_string(), format!("a={placeholder};b=1")),
+                ],
+                "broker_ref_outside_auth_header",
+            ),
+            (
+                "a vendor-style key header alone",
+                vec![("X-Api-Key".to_string(), placeholder.clone())],
+                "broker_ref_outside_auth_header",
+            ),
+            (
+                "the authenticating header without its scheme",
+                vec![("Authorization".to_string(), placeholder.clone())],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "another scheme",
+                vec![("Authorization".to_string(), format!("Token {placeholder}"))],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "text after the placeholder",
+                vec![("Authorization".to_string(), format!("{bearer} x"))],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "the placeholder twice in one value",
+                vec![(
+                    "Authorization".to_string(),
+                    format!("Bearer {placeholder} {placeholder}"),
+                )],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                "the authenticating header sent twice",
+                vec![
+                    ("Authorization".to_string(), bearer.clone()),
+                    ("authorization".to_string(), bearer.clone()),
+                ],
+                "broker_ref_auth_header_malformed",
+            ),
+        ];
+        for (what, headers, id) in &cases {
+            let refused = call(&mut relay, &issuer, QBO, headers, NOW)
+                .err()
+                .unwrap_or_else(|| panic!("{what}: must be refused"));
+            assert_eq!(refused.id(), *id, "{what}");
+            assert!(!refused.to_string().contains(ACCESS_OLD), "{what}");
+            assert_eq!(relay.lend_count(), 0, "{what}: the secret was read");
+        }
+        assert!(issuer.calls.borrow().is_empty());
+
+        // The control: the authenticating header alone, the scheme in any case
+        // and the other header without a placeholder, is substituted there only.
+        let headers = vec![
+            (
+                "authorization".to_string(),
+                format!("bearer  {placeholder}"),
+            ),
+            ("X-Pair".to_string(), "a=1".to_string()),
+        ];
+        let served = call(&mut relay, &issuer, QBO, &headers, NOW).expect("served");
+        let wire: Vec<(&str, &str)> = served.headers().collect();
+        assert_eq!(
+            wire,
+            vec![
+                ("authorization", format!("bearer  {ACCESS_OLD}").as_str()),
+                ("x-pair", "a=1"),
+            ]
+        );
+        assert_eq!(served.injected_header_names(), vec!["authorization"]);
+        assert_eq!(relay.lend_count(), 1);
     }
 
     #[test]
@@ -2216,8 +2469,15 @@ mod connector_tests {
         relay
             .register_static("qbo-key", quickbooks_policy(), "QBO-SECRET".into())
             .unwrap();
-        let hubspot =
-            ConnectorEgressPolicy::new("hubspot", &hosts(&["api.hubapi.com"]), &[]).unwrap();
+        // HubSpot's key is bound to a header of its own, so one request can
+        // carry both placeholders, each in its own binding's header.
+        let hubspot = ConnectorEgressPolicy::new(
+            "hubspot",
+            &hosts(&["api.hubapi.com", "quickbooks.api.intuit.com"]),
+            &[],
+        )
+        .unwrap()
+        .with_auth_header(ConnectorAuthHeader::named("X-Hub-Key").unwrap());
         relay.register_static("hub-key", hubspot, "HUB-SECRET".into()).unwrap();
         relay
             .register_static(
@@ -2227,8 +2487,17 @@ mod connector_tests {
             )
             .unwrap();
         let issuer = RecordingIssuer::default();
-        let send = |relay: &mut ConnectorRelay, host: &str, ph: &str| {
-            let headers = vec![("Authorization".to_string(), ph.to_string())];
+        // `ph` goes into its binding's header: X-Hub-Key for HubSpot's, the
+        // bearer Authorization for every other.
+        let header_for = |ph: &str| {
+            if ph.contains(":hubspot:") {
+                ("X-Hub-Key".to_string(), ph.to_string())
+            } else {
+                ("Authorization".to_string(), format!("Bearer {ph}"))
+            }
+        };
+        let send_all = |relay: &mut ConnectorRelay, host: &str, phs: &[&str]| {
+            let headers: Vec<(String, String)> = phs.iter().map(|ph| header_for(ph)).collect();
             let observed = ObservedEgress::to(host);
             relay.substitute(
                 &EgressRequest {
@@ -2241,6 +2510,7 @@ mod connector_tests {
                 NOW,
             )
         };
+        let send = |relay: &mut ConnectorRelay, host: &str, ph: &str| send_all(relay, host, &[ph]);
         // Unknown binding.
         assert_eq!(
             send(&mut relay, QBO, "ah_broker_ref:quickbooks:nope").unwrap_err(),
@@ -2248,9 +2518,16 @@ mod connector_tests {
                 reference: "quickbooks:nope".into()
             }
         );
-        // The hubspot placeholder to quickbooks' host, and vice versa.
+        // The hubspot placeholder to an unrelated host, and quickbooks' to
+        // hubspot's.
         assert_eq!(
-            send(&mut relay, QBO, "ah_broker_ref:hubspot:hub-key").unwrap_err().id(),
+            send(
+                &mut relay,
+                "api.example.com",
+                "ah_broker_ref:hubspot:hub-key"
+            )
+            .unwrap_err()
+            .id(),
             "broker_ref_destination_refused"
         );
         assert_eq!(
@@ -2263,10 +2540,15 @@ mod connector_tests {
             .id(),
             "broker_ref_destination_refused"
         );
-        // Two placeholders for two connectors in one request: BOTH must be releasable.
-        let two = "ah_broker_ref:quickbooks:qbo-key ah_broker_ref:hubspot:hub-key";
+        // Two placeholders for two connectors in one request, each in its own
+        // header: BOTH must be releasable. HubSpot's host does not release
+        // quickbooks' key.
+        let two = [
+            "ah_broker_ref:quickbooks:qbo-key",
+            "ah_broker_ref:hubspot:hub-key",
+        ];
         assert_eq!(
-            send(&mut relay, QBO, two).unwrap_err().id(),
+            send_all(&mut relay, "api.hubapi.com", &two).unwrap_err().id(),
             "broker_ref_destination_refused"
         );
         assert_eq!(relay.lend_count(), 0);
@@ -2281,8 +2563,111 @@ mod connector_tests {
             .id(),
             "broker_ref_secret_not_header_safe"
         );
-        // The control: the matching host is served.
-        assert!(send(&mut relay, QBO, "Bearer ah_broker_ref:quickbooks:qbo-key").is_ok());
+        // The control: the matching host is served, and a host both bindings
+        // allow gets both, each in its own header.
+        assert!(send(&mut relay, QBO, "ah_broker_ref:quickbooks:qbo-key").is_ok());
+        let both = send_all(&mut relay, QBO, &two).expect("both releasable");
+        assert_eq!(
+            both.headers().collect::<Vec<_>>(),
+            vec![
+                ("authorization", "Bearer QBO-SECRET"),
+                ("x-hub-key", "HUB-SECRET")
+            ]
+        );
+        for secret in ["QBO-SECRET", "HUB-SECRET"] {
+            assert!(
+                both.echo_guard().check_body(secret.as_bytes()).is_err(),
+                "{secret}"
+            );
+        }
+    }
+
+    /// A binding to a named header takes the placeholder as that
+    /// header's whole value, and only there; the bearer `Authorization` is not
+    /// its header. The name is validated when the binding is made.
+    #[test]
+    fn a_named_auth_header_binding_is_honoured_and_each_binding_keeps_its_own_header() {
+        let issuer = RecordingIssuer::default();
+        let mut relay = ConnectorRelay::new();
+        let policy = ConnectorEgressPolicy::new("acme", &hosts(&["api.acme.test"]), &[])
+            .unwrap()
+            .with_auth_header(ConnectorAuthHeader::named("X-Api-Key").unwrap());
+        let reference = relay.register_static("acme-key", policy, "ACME-SECRET".into()).unwrap();
+        let ph = reference.placeholder();
+        let observed = ObservedEgress::to("api.acme.test");
+        let mut send = |headers: Vec<(String, String)>| {
+            relay.substitute(
+                &EgressRequest {
+                    observed: &observed,
+                    target: "/",
+                    headers: &headers,
+                    body: b"",
+                },
+                &issuer,
+                NOW,
+            )
+        };
+        let served = send(vec![("x-api-key".into(), format!(" {ph} "))]).expect("served");
+        assert_eq!(
+            served.headers().collect::<Vec<_>>(),
+            vec![("x-api-key", " ACME-SECRET ")]
+        );
+        assert_eq!(served.injected_header_names(), vec!["x-api-key"]);
+        for (headers, id) in [
+            (
+                vec![("Authorization".to_string(), format!("Bearer {ph}"))],
+                "broker_ref_outside_auth_header",
+            ),
+            (
+                vec![("X-Api-Key".to_string(), format!("Bearer {ph}"))],
+                "broker_ref_auth_header_malformed",
+            ),
+            (
+                vec![
+                    ("X-Api-Key".to_string(), ph.clone()),
+                    ("x-api-key".to_string(), "other".to_string()),
+                ],
+                "broker_ref_auth_header_malformed",
+            ),
+        ] {
+            assert_eq!(send(headers.clone()).unwrap_err().id(), id, "{headers:?}");
+        }
+        assert_eq!(relay.lend_count(), 1);
+
+        assert_eq!(
+            ConnectorAuthHeader::named("X-Api-Key").unwrap(),
+            ConnectorAuthHeader::Named("x-api-key".into())
+        );
+        assert_eq!(ConnectorAuthHeader::default(), ConnectorAuthHeader::Bearer);
+        assert_eq!(ConnectorAuthHeader::Bearer.header_name(), "authorization");
+        let too_long = "x".repeat(ConnectorAuthHeader::MAX_NAME_LEN + 1);
+        for bad in [
+            "",
+            "bad name",
+            "x:y",
+            "Host",
+            "content-length",
+            "Transfer-Encoding",
+            "Proxy-Authorization",
+            "Cookie",
+            "ah-broker-target-host",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                ConnectorAuthHeader::named(bad).unwrap_err().id(),
+                "connector_policy_invalid_auth_header",
+                "{bad:?}"
+            );
+        }
+        // The binding survives the manifest-host intersection.
+        let policy =
+            ConnectorEgressPolicy::new("acme", &hosts(&["a.acme.test", "b.acme.test"]), &[])
+                .unwrap()
+                .with_auth_header(ConnectorAuthHeader::named("X-Api-Key").unwrap());
+        assert_eq!(
+            policy.intersect_hosts(&hosts(&["b.acme.test"])).unwrap().auth_header(),
+            policy.auth_header()
+        );
     }
 
     #[test]
@@ -2344,6 +2729,16 @@ mod connector_tests {
             SubstitutionRefusal::TooManyPlaceholders,
             SubstitutionRefusal::TooManyHeaders { count: 0 },
             SubstitutionRefusal::PlaceholderOutsideHeaderValues { location: "body" },
+            SubstitutionRefusal::PlaceholderOutsideAuthHeader {
+                header: String::new(),
+                reference: String::new(),
+                expected: String::new(),
+            },
+            SubstitutionRefusal::AuthHeaderMalformed {
+                header: String::new(),
+                reference: String::new(),
+                reason: "repeated",
+            },
             SubstitutionRefusal::UnknownPlaceholder {
                 reference: String::new(),
             },
