@@ -2794,8 +2794,10 @@ jobs:
     # Windows x64 builds too, so a failed one leaves the repositories unchanged
     # (tests/release_publish_order_contract.py). release-fleet-names-gate
     # already waits for every build, and verify-linux-packages runs meanwhile.
+    # `!cancelled()` and not `always()`: always() also holds in a cancelled run,
+    # which would then still move the repositories.
     if: >-
-      ${{ always() && !inputs.dry_run
+      ${{ !cancelled() && !inputs.dry_run
       && (inputs.republish_tag != ''
       || (startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
@@ -3042,7 +3044,7 @@ jobs:
     # a job failed and left nothing to scan, so every job the publish job
     # requires is required here as well, like in build-and-upload-repos.
     if: >-
-      ${{ always() && !inputs.dry_run
+      ${{ !cancelled() && !inputs.dry_run
       && needs.build-and-upload-repos.result == 'success'
       && (inputs.republish_tag != ''
       || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
@@ -3220,7 +3222,7 @@ jobs:
     name: Deploy the install script
     needs: [generate-install-script, build-and-upload-repos, release-fleet-names-gate]
     if: >-
-      ${{ always() && !inputs.dry_run && inputs.republish_tag == ''
+      ${{ !cancelled() && !inputs.dry_run && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.generate-install-script.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
@@ -3305,10 +3307,10 @@ jobs:
     # must not create or change a release. (The needs checks below would skip it
     # anyway, because every build job is skipped; this makes it explicit.)
     #
-    # Use always() so this job evaluates its explicit success checks regardless of
-    # individual job conclusions. Linux x64 and arm64 (the aarch64 portable
-    # tarball and the arm64 Electron packages), macOS (incl. its Homebrew
-    # staging) and Windows x64 are required.
+    # Use !cancelled() so this job evaluates its explicit success checks regardless
+    # of individual job conclusions, but not after the run was cancelled. Linux
+    # x64 and arm64 (the aarch64 portable tarball and the arm64 Electron
+    # packages), macOS (incl. its Homebrew staging) and Windows x64 are required.
     #
     # The Linux arm64 builds were best-effort from 0.6.1 until release dry run
     # 44977765846 (2026-11-22) passed both: every Linux arm64 job had died in
@@ -3319,9 +3321,9 @@ jobs:
     # Rust standard library
     # (issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org).
     if: >-
-      always()
+      inputs.republish_tag == ''
+      && !cancelled()
       && !inputs.dry_run
-      && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
       && (needs.build-portable-linux-aarch64.result == 'success' || (vars.RELEASE_SKIP_LINUX_ARM64 == 'true' && needs.build-portable-linux-aarch64.result == 'skipped'))

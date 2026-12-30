@@ -1175,7 +1175,8 @@ leave out Linux arm64, and macOS has no install test.
 `release.yml` starts to publish only after every required platform has been built and
 verified. Publishing means the GitHub releases with the direct downloads, the Linux
 package repositories, the Homebrew tap and the install script. If a job named below as
-required fails, is cancelled or is skipped, none of them changes.
+required fails, is cancelled or is skipped, none of them changes. A run that was
+cancelled starts no further publishing job, even if every required job had succeeded.
 
 | Platform               | In a release                                                       | Built and verified by                                                                                                                                                                                                                 |
 | ---------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1210,7 +1211,7 @@ Limits:
 _Why:_ a user should get the same version from every channel, and never a package whose
 installation check failed. _Observed by:_ `tests/release_publish_order_contract.py`,
 which evaluates the conditions in `release.yml` for every required job that failed, was
-cancelled or was skipped.
+cancelled or was skipped, and for a cancelled run.
 
 ### Release gate and daily check
 
