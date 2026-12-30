@@ -937,7 +937,7 @@ async fn run() -> Result<()> {
     }
 
     // Construct the AhLib loader once, before the match moves cli.command.
-    let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+    let ah_lib = cli.ah_lib_with_trusted_config(&config_result, &mut std::io::stderr());
     // The interface language of every TUI surface this process shows (the
     // dashboard, the recorder's palette, an attach), resolved once from the
     // final configuration before anything renders (specs/Localization.md §

@@ -69,14 +69,13 @@ but they must not override the operator-selected policy or instruct reviewers
 to push from reviewer workspaces. Landing and pushing are coordinator-owned
 post-completion steps.
 
-For example, a repository can add:
-
-```toml
-[ah-lib]
-overlay-path = ".ah/ah-lib-overlay"
-```
-
-and provide `.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md`.
+For example, a repository can provide
+`.ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md`, and the
+person working in it names that overlay with
+`--ah-lib-overlay .ah/ah-lib-overlay`, or with `[ah-lib] overlay-path` in their
+user configuration. A repository's own configuration does not choose the
+overlay: set there, the value is not used
+([Configuration](../specs/Configuration.md#ah-lib-section)).
 Full prompt templates can also be replaced in the overlay, such as
 `review-agents/Shared-Review-Harness.md` or
 `review-agents/Security-Reviewer.md`.

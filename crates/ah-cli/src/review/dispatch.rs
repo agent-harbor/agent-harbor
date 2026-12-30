@@ -52,19 +52,19 @@
 //! - **A project loop runs only with the operator's say-so**
 //!   ([`project_review_loop`]). `loops/review-fan-out.mjs` in the overlay named
 //!   on the command line (`--ah-lib-overlay`) is the operator's own; one in the
-//!   repository's `.ah/ah-lib-overlay`, or in an overlay a configuration file
-//!   named (the repository's `.agents/config.toml` included), runs only when
+//!   repository's `.ah/ah-lib-overlay`, or in an overlay a trusted
+//!   configuration file named (a repository's own files never name one), runs only when
 //!   [`TRUST_PROJECT_LOOP_ENV`] is set and is refused otherwise — never skipped
 //!   in silence, which would run the review under a policy nobody chose. The
 //!   loop it resolves to is handed to the router as `--project-loop`; the
 //!   router looks nowhere else.
-//! - **The shipped loop is never looked up in the reviewed tree**
-//!   (`ExecArgs::without_repository_scripts`). The engine's other workflows
-//!   prefer `<repo>/ah-lib/dist/…` to this build's own, so a checkout of Agent
-//!   Harbor runs its freshly compiled loops; for `ah review` that preference
-//!   would run whatever the reviewed branch put at that path. Its scripts come
-//!   from `--ah-lib`, the packaged ah-lib, or the checkout this binary was built
-//!   from.
+//! - **The shipped loop is never looked up in the reviewed tree.**
+//!   No workflow's scripts come from the tree it runs in: they come from
+//!   `--ah-lib`, the packaged ah-lib, or the checkout this binary was built
+//!   from (`specs/Graph-Workflows.md` § "Which scripts run"). `ah review`
+//!   also refuses a relative script path on its command line
+//!   (`ExecArgs::without_repository_scripts`), which would name a file of the
+//!   reviewed branch.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -464,6 +464,186 @@ impl Cli {
 
         ah_lib_loader::AhLib::new(base_path, overlay_path)
     }
+
+    /// [`Self::ah_lib_with_config`] for a loaded configuration: an
+    /// `ah-lib.overlay-path` set by an untrusted layer (the repository's own
+    /// files) is not used, and `screen` says so once. The overlay replaces the
+    /// prompts and playbooks ah's loops give their agents, so a checkout does
+    /// not choose it (`specs/Configuration.md` § "`[ah-lib]` Section").
+    /// `--ah-lib-overlay` is the person's own naming and always counts.
+    pub fn ah_lib_with_trusted_config(
+        &self,
+        loaded: &crate::config::ConfigResult,
+        screen: &mut dyn std::io::Write,
+    ) -> ah_lib_loader::AhLib {
+        let mut config = loaded.config.ah_lib_config.clone();
+        if self.ah_lib_overlay.is_none() {
+            if let Some(config) = config.as_mut() {
+                let (used, notice) = trusted_overlay(config, &loaded.provenance);
+                config.overlay_path = used;
+                if let Some(line) = notice {
+                    // The screen is the person's terminal; a failed write
+                    // loses only the notice, never the decision.
+                    let _ = writeln!(screen, "{line}");
+                }
+            }
+        }
+        self.ah_lib_with_config(config.as_ref())
+    }
+}
+
+/// The `ah-lib.overlay-path` the trusted layers give, and the notice for a
+/// value an untrusted layer set that is not used. When an untrusted layer's
+/// value won the merge, the highest trusted layer that set the key gives the
+/// value instead, or none does. A value whose layer nothing records counts as
+/// an untrusted layer's.
+fn trusted_overlay(
+    config: &crate::config::AhLibConfig,
+    provenance: &config_core::provenance::Provenance,
+) -> (Option<String>, Option<String>) {
+    use ah_config_types::policy_floor::ConfigScopeTier;
+
+    const KEY: &str = "ah-lib.overlay-path";
+    let Some(value) = config.overlay_path.as_deref() else {
+        return (None, None);
+    };
+    let trusted =
+        |scope: config_core::Scope| provenance.trust_tier(scope) != ConfigScopeTier::Untrusted;
+    let winner = provenance.winner.get(KEY).copied();
+    if winner.is_some_and(trusted) {
+        return (Some(value.to_string()), None);
+    }
+    let fallback = provenance.changes.get(KEY).and_then(|history| {
+        history.iter().rev().find_map(|(scope, set)| {
+            set.as_str().filter(|_| trusted(*scope)).map(|path| (*scope, path.to_string()))
+        })
+    });
+    let instead = match &fallback {
+        Some((scope, path)) => format!(
+            "Using {path:?} from the {} configuration.",
+            scope.policy_tag()
+        ),
+        None => "Name it with --ah-lib-overlay, or set it in your user configuration.".to_string(),
+    };
+    let notice = match winner {
+        Some(scope) => format!(
+            "ah: not using ah-lib.overlay-path = {value:?} from the {} configuration: a \
+             repository's file does not choose the prompts and playbooks ah uses. {instead}",
+            scope.policy_tag()
+        ),
+        None => format!(
+            "ah: not using ah-lib.overlay-path = {value:?}: nothing records which \
+             configuration set it, and only a trusted one chooses the prompts and playbooks ah \
+             uses. {instead}"
+        ),
+    };
+    (fallback.map(|(_, path)| path), Some(notice))
+}
+
+#[cfg(test)]
+mod overlay_origin_tests {
+    use ah_config_types::policy_floor::ConfigScopeTier;
+    use config_core::Scope;
+    use config_core::provenance::Provenance;
+    use serde_json::json;
+
+    use super::trusted_overlay;
+
+    const KEY: &str = "ah-lib.overlay-path";
+
+    fn overlay(path: &str) -> crate::config::AhLibConfig {
+        serde_json::from_value(json!({ "overlay-path": path })).expect("an [ah-lib] table")
+    }
+
+    /// The layers that set the key, lowest first; the last one won.
+    fn set_by(layers: &[(Scope, &str)]) -> Provenance {
+        let mut provenance = Provenance::default();
+        for (scope, path) in layers {
+            provenance.winner.insert(KEY.to_string(), *scope);
+            provenance
+                .changes
+                .entry(KEY.to_string())
+                .or_default()
+                .push((*scope, json!(path)));
+        }
+        provenance
+    }
+
+    /// Only a trusted layer's overlay is used. A value whose layer nothing
+    /// records is not, like a repository's; when a repository's value won,
+    /// the person's own value is used instead. The workspace file counts at
+    /// its enrolled revision only.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_trusted_layers_overlay_is_used() {
+        let (used, notice) = trusted_overlay(&overlay("/srv/overlay"), &Provenance::default());
+        assert_eq!(used, None, "an overlay of unknown origin is used");
+        assert!(
+            notice.as_deref().is_some_and(|line| line.contains("nothing records which")),
+            "{notice:?}"
+        );
+
+        for scope in [Scope::User, Scope::Env, Scope::CliConfig, Scope::System] {
+            assert_eq!(
+                trusted_overlay(&overlay("/srv/mine"), &set_by(&[(scope, "/srv/mine")])),
+                (Some("/srv/mine".to_string()), None),
+                "{scope:?}'s overlay is not used"
+            );
+        }
+
+        for scope in [Scope::Repo, Scope::RepoUser, Scope::WorkspaceFile] {
+            let (used, notice) =
+                trusted_overlay(&overlay("/srv/theirs"), &set_by(&[(scope, "/srv/theirs")]));
+            assert_eq!(used, None, "{scope:?}'s overlay is used");
+            let tag = scope.policy_tag();
+            assert!(
+                notice
+                    .as_deref()
+                    .is_some_and(|line| line.contains(&format!("from the {tag} configuration"))),
+                "{scope:?}: {notice:?}"
+            );
+        }
+
+        let mut enrolled = set_by(&[(Scope::WorkspaceFile, "/srv/enrolled")]);
+        enrolled.layer_tiers.insert(Scope::WorkspaceFile, ConfigScopeTier::Configured);
+        assert_eq!(
+            trusted_overlay(&overlay("/srv/enrolled"), &enrolled),
+            (Some("/srv/enrolled".to_string()), None),
+            "the enrolled workspace file's overlay is not used"
+        );
+
+        let (used, notice) = trusted_overlay(
+            &overlay("/srv/theirs"),
+            &set_by(&[(Scope::User, "/srv/mine"), (Scope::Repo, "/srv/theirs")]),
+        );
+        assert_eq!(
+            used.as_deref(),
+            Some("/srv/mine"),
+            "the person's overlay is lost under a repository's"
+        );
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|line| line.contains("from the user configuration")),
+            "{notice:?}"
+        );
+
+        let (used, _) = trusted_overlay(
+            &overlay("/srv/same"),
+            &set_by(&[(Scope::User, "/srv/same"), (Scope::Repo, "/srv/same")]),
+        );
+        assert_eq!(
+            used.as_deref(),
+            Some("/srv/same"),
+            "the same value from both is lost"
+        );
+
+        let none = crate::config::AhLibConfig {
+            overlay_path: None,
+            ..overlay("/srv/overlay")
+        };
+        assert_eq!(trusted_overlay(&none, &Provenance::default()), (None, None));
+    }
 }
 
 // Lint allowance: the variants are clap subcommand wrappers; the size

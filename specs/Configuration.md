@@ -3997,6 +3997,16 @@ Overrides for the built-in Agent Harbor library assets
 correspond to the `ah-lib://` file-reference scheme's overlay chain (see
 [File references and virtual files](#file-references-and-virtual-files)).
 
+An untrusted layer — a repository's own layers (`repo`, `repo-user`), or the
+workspace file at a revision other than the enrolled one — does not set
+`ah-lib.overlay-path`. The overlay replaces the prompts and playbooks ah's loops
+give their agents, so a checkout does not choose it. Set by such a layer, the
+value is not used, and every command says so once, naming the value and the
+layer; the value of the highest trusted layer that set the key is used instead,
+if one did. A value whose layer the resolution does not record is treated the
+same way. The person names a checkout's overlay with `--ah-lib-overlay <dir>`, or sets
+it in their user configuration.
+
 ### `[prompts]` Section
 
 Governs how system instructions, operational boundaries, and role personas are delivered to underlying third-party agents (`claude-code`, `aider`, `codex`, `gemini`, etc.).

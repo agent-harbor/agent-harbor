@@ -122,6 +122,9 @@ pub struct AhLib {
     base_path: Option<PathBuf>,
     /// Overlay on top of the base/embedded ah-lib (`--ah-lib-overlay`).
     overlay_path: Option<PathBuf>,
+    /// Whether the base was given to this loader (`--ah-lib`, `ah-lib.path`)
+    /// rather than found as the packaged copy.
+    base_given: bool,
 }
 
 impl AhLib {
@@ -130,6 +133,7 @@ impl AhLib {
         Self {
             base_path: None,
             overlay_path: None,
+            base_given: false,
         }
     }
 
@@ -157,6 +161,7 @@ impl AhLib {
     /// announcement on every invocation.
     pub fn new_quiet(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
         Self {
+            base_given: base_path.is_some(),
             base_path: base_path.or_else(packaged_ah_lib_from_environment),
             overlay_path,
         }
@@ -170,6 +175,12 @@ impl AhLib {
     /// directory.
     pub fn base_path(&self) -> Option<&Path> {
         self.base_path.as_deref()
+    }
+
+    /// Whether [`Self::base_path`] was given (`--ah-lib`, `ah-lib.path`)
+    /// rather than found as the copy packaged with this ah.
+    pub fn base_was_given(&self) -> bool {
+        self.base_given
     }
 
     /// The configured overlay directory (`--ah-lib-overlay`), if any.
@@ -192,7 +203,13 @@ impl AhLib {
             return self.clone();
         }
 
-        Self::new(self.base_path.clone(), Some(overlay_path.to_path_buf()))
+        let lib = Self {
+            base_path: self.base_path.clone(),
+            overlay_path: Some(overlay_path.to_path_buf()),
+            base_given: self.base_given,
+        };
+        tracing::info!(path = %overlay_path.display(), "Using ah-lib overlay path");
+        lib
     }
 
     /// Load a review agent prompt by name.
