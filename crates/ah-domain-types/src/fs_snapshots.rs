@@ -8,6 +8,25 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The name prefixes of the subvolumes the Btrfs provider makes beside a
+/// workspace; a unique id follows. A sandbox hides them by these names.
+pub const BTRFS_WORKSPACE_PREFIX: &str = "ah_workspace_";
+/// See [`BTRFS_WORKSPACE_PREFIX`]: a branch made from a snapshot.
+pub const BTRFS_BRANCH_PREFIX: &str = "ah_branch_";
+/// See [`BTRFS_WORKSPACE_PREFIX`]: a read-only snapshot of a session.
+pub const BTRFS_SESSION_SNAPSHOT_PREFIX: &str = "ah_session_snapshot_";
+
+/// Whether `name` is one the Btrfs provider gives the subvolumes it makes.
+pub fn is_btrfs_provider_copy(name: &str) -> bool {
+    [
+        BTRFS_WORKSPACE_PREFIX,
+        BTRFS_BRANCH_PREFIX,
+        BTRFS_SESSION_SNAPSHOT_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| name.strip_prefix(prefix).is_some_and(|id| !id.is_empty()))
+}
+
 /// Provider kinds for filesystem snapshot operations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]

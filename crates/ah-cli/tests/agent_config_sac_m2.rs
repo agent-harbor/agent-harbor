@@ -32,6 +32,9 @@ use tempfile::TempDir;
 mod failure_log;
 use failure_log::FailureLog;
 
+#[path = "common/own_home.rs"]
+mod own_home;
+
 const SUITE: &str = "agent-config-sac-m2";
 
 fn ah_bin() -> PathBuf {
@@ -64,7 +67,6 @@ const AMBIENT: &[&str] = &[
     // recorder of its own).
     "AH_RECORDER_IPC_SOCKET",
     "AH_RECORDER_LAUNCH_PROMPT_TOKEN",
-    "_AH_TEST_HOME",
     // A provider endpoint override takes the launch off the capture wrapper
     // and onto the raw-`exec` path; each test chooses that path explicitly
     // (`sac_m2_unwrapped_launch_tears_down_its_delivery`).
@@ -255,6 +257,7 @@ exit 0
         for name in AMBIENT {
             command.env_remove(name);
         }
+        own_home::use_home(&mut command, &self.developer_home);
         command.arg(launcher);
         if !capture {
             command.arg("--no-monitoring");
@@ -275,7 +278,6 @@ exit 0
             .arg(&self.repo)
             .arg("review the code")
             .current_dir(&self.repo)
-            .env("HOME", &self.developer_home)
             .env("AH_HOME", &self.ah_home)
             .env("AH_CACHE_HOME", self.ah_home.join("cache"))
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.db"))
@@ -420,9 +422,23 @@ fn sac_m2_delivery_never_touches_tracked_files() {
         stderr.contains("location-occupied"),
         "the tracked review.toml is reported, not replaced:\n{stderr}"
     );
+    // The prompt of a one-shot launch reaches Gemini through a file below the
+    // home the agent uses. `ah` removes the file; its folder is all that stays.
+    let written = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("list a folder of the user's home")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let user_gemini = fixture.developer_home.join(".gemini");
+    assert_eq!(
+        written(&user_gemini),
+        ["agent-harbor-prompts"],
+        "no configuration is written to the user's home"
+    );
     assert!(
-        !fixture.developer_home.join(".gemini").exists(),
-        "the user's home is not written"
+        written(&user_gemini.join("agent-harbor-prompts")).is_empty(),
+        "the prompt file is removed when the agent has ended"
     );
     assert_eq!(
         fixture.snapshot(),
@@ -551,6 +567,7 @@ deny = ["shell(git push*)"]
         for name in AMBIENT {
             command.env_remove(name);
         }
+        own_home::use_home(&mut command, &fixture.developer_home);
         let out = command
             .args([
                 "agent-config",
@@ -562,7 +579,6 @@ deny = ["shell(git push*)"]
             ])
             .arg("--json")
             .current_dir(&fixture.repo)
-            .env("HOME", &fixture.developer_home)
             .env("AH_HOME", &fixture.ah_home)
             .env("AH_DAEMON_DB_PATH", fixture.ah_home.join("daemon.db"))
             .env("AH_LOG_LEVEL", "error")
@@ -866,9 +882,9 @@ if [ ! -t 0 ]; then timeout 5 cat > "$dir/stdin"; fi
 
     /// The environment every launch of `row`'s stand-in `agent` runs with.
     fn agent_env(&self, command: &mut Command, row: &PreambleRow, agent: &Path) {
+        own_home::use_home(command, &self.developer_home);
         command
             .current_dir(&self.repo)
-            .env("HOME", &self.developer_home)
             .env("AH_HOME", &self.ah_home)
             .env("AH_CACHE_HOME", self.ah_home.join("cache"))
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.db"))

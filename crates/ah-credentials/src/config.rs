@@ -531,7 +531,8 @@ impl CredentialsConfig {
         if let Some(ah_home_override) = &self.ah_home_override {
             return Ok(ah_home_override.join("credentials"));
         }
-        if let Ok(ah_home) = std::env::var("AH_HOME") {
+        // An empty value names no directory, as everywhere else.
+        if let Some(ah_home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
             return Ok(PathBuf::from(ah_home).join("credentials"));
         }
 
@@ -1542,6 +1543,23 @@ mod tests {
             base_config_dir: None,
             ..Default::default()
         }
+    }
+
+    /// An empty `AH_HOME` is no directory: the resolved configuration
+    /// directory applies, not one relative to the working directory.
+    #[test]
+    #[serial_test::serial(cred_areq10_guard_env)]
+    fn an_empty_ah_home_is_an_unset_one() {
+        let _restore = EnvRestore::capture(GUARD_ENV_VARS);
+        std::env::set_var("AH_HOME", "");
+        let config = CredentialsConfig {
+            base_config_dir: Some("/config/agent-harbor".into()),
+            ..unconfigured()
+        };
+        assert_eq!(
+            config.storage_dir().unwrap(),
+            PathBuf::from("/config/agent-harbor/credentials")
+        );
     }
 
     /// CRED-AREQ10, scenario (a): a process bearing the marker cargo-nextest

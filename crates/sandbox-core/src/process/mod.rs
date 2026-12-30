@@ -54,11 +54,17 @@ use crate::Result;
 use crate::error::Error;
 use crate::namespaces::NamespaceConfig;
 
+/// Covers the Btrfs snapshots the sandbox could see.
+mod btrfs_snapshot_cover;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
 use ah_proc_contain::forward_signals;
+mod copy_roots;
+/// The credential folders of a home folder: hidden in every sandbox, and no
+/// place for a launch to work in or be given.
+pub mod credential_folders;
 mod fs_policy;
 /// The setup helper's part of a nested-sandbox cgroup delegation.
 mod nested_cgroup;
@@ -90,6 +96,8 @@ mod supervised;
 mod trusted_helpers;
 /// Trusted workload lifecycle observation before namespace teardown.
 pub mod workload_observation;
+/// Covers the ZFS snapshot directories the sandbox could see.
+mod zfs_snapshot_cover;
 
 /// How long [`ProcessManager::reap`] waits for the setup's last diagnostics
 /// once the sandbox has exited. Draining takes microseconds; the bound only
@@ -213,6 +221,19 @@ struct LaunchOptions {
     /// Agent Harbor's managed state root, hidden whole (see
     /// [`ProcessManager::with_agent_harbor_state_root`]).
     agent_harbor_state_root: Option<std::path::PathBuf>,
+    /// Further folders of workspace copies to cover, beside
+    /// `ah_domain_types::ZFS_CLONE_MOUNT_ROOT` (see
+    /// [`ProcessManager::with_snapshot_copy_root`]).
+    snapshot_copy_roots: Vec<std::path::PathBuf>,
+    /// The session's own copy that the launcher grants at its own path (see
+    /// [`ProcessManager::with_own_snapshot_copy`]).
+    own_snapshot_copy: Option<std::path::PathBuf>,
+    /// The repository root the launcher grants for the working directory
+    /// (see [`ProcessManager::with_own_workspace_root`]).
+    own_workspace_root: Option<std::path::PathBuf>,
+    /// A folder of the session's own copy and the host folder it is the copy
+    /// of (see [`ProcessManager::with_own_copy_origin`]).
+    own_copy_origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
     /// Place the workload in a delegated cgroup subtree with its own cgroup
@@ -250,6 +271,10 @@ struct PreparedLaunch {
     /// so that the launcher can create the missing ones before it forks.
     /// Empty for a launch without the full sandbox mount tree.
     state_roots: Vec<std::path::PathBuf>,
+    /// Where the folders of workspace copies would be seen in this sandbox,
+    /// which it covers (see [`ProcessManager::plan_copy_root_covers`]).
+    /// Empty for a launch without the full sandbox mount tree.
+    copy_root_covers: Vec<std::path::PathBuf>,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -1180,51 +1205,117 @@ fn arm_parent_death_signal() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Mark every descriptor above `stderr` close-on-exec, so the next `execve`
-/// passes on only the three standard streams.
+/// Which inherited descriptors [`mark_inherited_fds_cloexec`] keeps from the
+/// workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptFromWorkload {
+    /// Every one above `stderr`.
+    All,
+    /// Those of directories. `openat(2)` on one leads to everything below that
+    /// directory as it was when it was opened, whatever a mount covers since.
+    /// A file, pipe or socket gives itself alone.
+    Directories,
+}
+
+/// Mark the descriptors above `stderr` that `kept` names close-on-exec, so the
+/// next `execve` does not pass them on.
 ///
-/// Uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux 5.11+), which needs
-/// no allocation and no knowledge of what is open; on older kernels it walks
-/// `/proc/self/fd` instead. Marking rather than closing keeps descriptors the
-/// setup code still holds (and Rust owners that may close them) valid until
-/// the exec. See <https://man7.org/linux/man-pages/man2/close_range.2.html>.
-fn mark_inherited_fds_cloexec() -> std::io::Result<()> {
-    // SAFETY: close_range only changes descriptor flags of this process.
-    let rc = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_close_range,
-            3 as nix::libc::c_uint,
-            nix::libc::c_uint::MAX,
-            nix::libc::CLOSE_RANGE_CLOEXEC,
-        )
-    };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if !matches!(
-        err.raw_os_error(),
-        Some(nix::libc::ENOSYS | nix::libc::EINVAL)
-    ) {
-        return Err(err);
-    }
-    // Pre-5.11 kernel: enumerate the open descriptors. Collect first, so the
-    // directory's own descriptor is closed before the flags are changed.
-    let fds: Vec<std::os::unix::io::RawFd> = std::fs::read_dir("/proc/self/fd")?
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&fd| fd > nix::libc::STDERR_FILENO)
-        .collect();
-    for fd in fds {
-        match nix::fcntl::fcntl(
-            fd,
-            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+/// For all of them it uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux
+/// 5.11+), which needs no allocation and no knowledge of what is open; on
+/// older kernels, and to tell the directories, it walks `/proc/self/fd`.
+/// Marking rather than closing keeps descriptors the setup code still holds
+/// (and Rust owners that may close them) valid until the exec. See
+/// <https://man7.org/linux/man-pages/man2/close_range.2.html>.
+fn mark_inherited_fds_cloexec(kept: KeptFromWorkload) -> std::io::Result<()> {
+    if kept == KeptFromWorkload::All {
+        // SAFETY: close_range only changes descriptor flags of this process.
+        let rc = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_close_range,
+                3 as nix::libc::c_uint,
+                nix::libc::c_uint::MAX,
+                nix::libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(nix::libc::ENOSYS | nix::libc::EINVAL)
         ) {
-            // EBADF: the read_dir descriptor itself, already closed.
-            Ok(_) | Err(nix::errno::Errno::EBADF) => {}
+            return Err(err);
+        }
+    }
+    let mark = |fd: std::os::unix::io::RawFd| -> nix::Result<()> {
+        if kept == KeptFromWorkload::All || is_directory(fd)? {
+            nix::fcntl::fcntl(
+                fd,
+                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+            )?;
+        }
+        Ok(())
+    };
+    for fd in descriptors_above_stderr()? {
+        match mark(fd) {
+            // EBADF: the listing's own descriptor, already closed.
+            Ok(()) | Err(nix::errno::Errno::EBADF) => {}
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+/// The descriptors above `stderr` that `/proc/self/fd` lists, among them the
+/// one of the listing itself, which is closed on return.
+fn descriptors_above_stderr() -> std::io::Result<Vec<std::os::unix::io::RawFd>> {
+    let mut fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let name = entry?.file_name();
+        let fd = name.to_str().and_then(|name| name.parse().ok()).ok_or_else(|| {
+            std::io::Error::other(format!("/proc/self/fd lists {name:?}, not a descriptor"))
+        })?;
+        if fd > nix::libc::STDERR_FILENO {
+            fds.push(fd);
+        }
+    }
+    Ok(fds)
+}
+
+/// Let go of every folder this process holds: work in the root folder, close
+/// the descriptors of directories above `stderr`, and keep other processes of
+/// the same user from its `/proc` entries (`PR_SET_DUMPABLE`).
+///
+/// For a process that is forked from the sandbox's setup and stays beside the
+/// workload without executing a program: marking its descriptors
+/// close-on-exec has no effect on it. A program it starts itself is dumpable
+/// again after its `execve`, and gets no folder from here. Nothing may use a
+/// closed descriptor afterwards, a Rust owner that would close it again
+/// included.
+///
+/// See <https://man7.org/linux/man-pages/man2/PR_SET_DUMPABLE.2const.html>.
+fn let_go_of_folders() -> std::io::Result<()> {
+    std::env::set_current_dir("/")?;
+    for fd in descriptors_above_stderr()? {
+        match is_directory(fd) {
+            Ok(true) => close(fd)?,
+            // EBADF: the listing's own descriptor, already closed.
+            Ok(false) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // SAFETY: plain prctl on the calling process with constant arguments.
+    if unsafe { nix::libc::prctl(nix::libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether `fd` is of a directory, opened for reading or with `O_PATH`.
+fn is_directory(fd: std::os::unix::io::RawFd) -> nix::Result<bool> {
+    let mode = nix::sys::stat::fstat(fd)?.st_mode;
+    Ok(mode & nix::libc::S_IFMT == nix::libc::S_IFDIR)
 }
 
 /// Install a classic-BPF seccomp filter on the calling thread
@@ -1520,6 +1611,59 @@ impl ProcessManager {
     /// from its own environment before it launches. Must be absolute.
     pub fn with_agent_harbor_state_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.launch_options.agent_harbor_state_root = root;
+        self
+    }
+
+    /// Cover `root` as a folder of workspace copies too, beside
+    /// [`ah_domain_types::ZFS_CLONE_MOUNT_ROOT`], which is always covered: the
+    /// sandbox covers it wherever its view would show it, and refuses a grant
+    /// that lies in it outside the session's own copy
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.2). A folder is
+    /// only ever added, never taken away.
+    pub fn with_snapshot_copy_root(mut self, root: std::path::PathBuf) -> Self {
+        self.launch_options.snapshot_copy_roots.push(root);
+        self
+    }
+
+    /// Name `copy`, a folder in a folder of workspace copies that the
+    /// launcher grants at its own path, as the session's own copy: a launch
+    /// inside a branch view that keeps its copy visible at the provider's
+    /// path. The launcher names it only once it has verified that the
+    /// process runs in that very copy. A grant in it is then accepted, and it
+    /// is carried across the cover of the folder of copies; the rest of that
+    /// folder stays covered.
+    pub fn with_own_snapshot_copy(mut self, copy: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.own_snapshot_copy = copy;
+        self
+    }
+
+    /// Name `root`, the repository root at or above the working directory
+    /// that the launcher itself grants (`ah sandbox` and `ah agent start` in
+    /// place, in an existing copy). In a folder of workspace copies it counts
+    /// as an own place, with what lies below it, only when it is written
+    /// without a link, lies in the same copy as the working directory, at or
+    /// above it, is or holds neither the home nor a copy of the home, and is,
+    /// holds or lies in no copy of a credential folder; otherwise the launch
+    /// is refused
+    /// ([`ProcessManager::plan_copy_root_covers`]). Outside such a folder it
+    /// changes nothing.
+    pub fn with_own_workspace_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.own_workspace_root = root;
+        self
+    }
+
+    /// Name `(copy, source)`: `copy`, a folder of the session's own copy in a
+    /// folder of workspace copies, is the copy of the host folder `source`
+    /// (a branch view bound over its source path names both). A copy keeps
+    /// the tree it was made of, so this places the whole copy: the copy of a
+    /// credential folder or of the home in it is then found where it lies,
+    /// not by its name. Without it, or for another copy, the names decide
+    /// and the check fails closed ([`ProcessManager::plan_copy_root_covers`]).
+    pub fn with_own_copy_origin(
+        mut self,
+        origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    ) -> Self {
+        self.launch_options.own_copy_origin = origin;
         self
     }
 
@@ -1891,6 +2035,8 @@ impl ProcessManager {
         if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
+            self.refuse_credential_folders(&credential_folders::credential_homes())?;
+            prepared.copy_root_covers = self.plan_copy_root_covers()?;
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
             let state_root = self.launch_options.agent_harbor_state_root.as_deref();
             if let Some(root) = state_root.filter(|root| !root.is_absolute()) {
@@ -2907,6 +3053,11 @@ impl ProcessManager {
             return Ok(());
         }
 
+        // What is mounted below can hide which directories are snapshots.
+        let home = child_env.get("HOME").map(std::path::PathBuf::from);
+        let snapshots_seen_before =
+            self.list_btrfs_snapshots(host.uid, host.gid, home.as_deref())?;
+
         // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
         // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
         // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
@@ -2984,6 +3135,12 @@ impl ProcessManager {
             &plan,
             &mounted_overlays,
         )?;
+
+        // The folders of workspace copies (a ZFS clone holds the whole dataset
+        // it was made of) are covered wherever this view shows them, after the
+        // covers above, so the session's own copy is carried with the covers
+        // that lie in it.
+        self.cover_copy_roots(&prepared.copy_root_covers, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -3241,9 +3398,9 @@ impl ProcessManager {
         // every posture) and blacklisted paths (static mode). Static mode then
         // seals the whole tree read-only and re-opens exactly the planned
         // writable areas; dynamic mode seals only its configured read-only
-        // paths. Agent Harbor's endpoint directories are sealed in both. This
-        // must be the last mount step: anything mounted after sealing would
-        // be writable.
+        // paths. Agent Harbor's endpoint directories are sealed in both.
+        // Anything mounted after sealing keeps its own flags, so a later
+        // step must mount read-only or mean the exception it makes.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays, &carried_endpoints)?;
         // The one exception: Agent Harbor's configuration is sealed after
@@ -3257,6 +3414,11 @@ impl ProcessManager {
         if self.launch_options.nested_cgroup.is_some() {
             nested_cgroup::mount_delegated_cgroupfs()?;
         }
+
+        // The last mount steps, so that no bind above can show a snapshot
+        // without its cover. The covers are read-only on their own.
+        self.hide_zfs_snapshot_dirs(host.uid, host.gid, &plan)?;
+        self.hide_btrfs_snapshots(host.uid, host.gid, &snapshots_seen_before, home.as_deref())?;
 
         Ok(())
     }
@@ -3350,17 +3512,10 @@ impl ProcessManager {
         // List of sensitive directories relative to home
         // These contain credentials, keys, and other secrets that should not
         // be accessible inside the sandbox
-        let sensitive_paths = [
-            ".ssh",           // SSH keys
-            ".gnupg",         // GPG keys
-            ".aws",           // AWS credentials
-            ".config/gcloud", // Google Cloud credentials
-            ".kube",          // Kubernetes credentials
-            ".docker",        // Docker credentials
-        ];
+        let sensitive_paths = credential_folders::HOME_CREDENTIAL_FOLDERS;
 
         let mut protected_count = 0;
-        for rel_path in &sensitive_paths {
+        for rel_path in sensitive_paths {
             let full_path = format!("{}/{}", home, rel_path);
             let path = Path::new(&full_path);
 
@@ -3505,6 +3660,8 @@ impl ProcessManager {
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
+        // The places covered in this loop, with their links resolved.
+        let mut covered = std::collections::HashSet::new();
         for path in &paths {
             if !path.exists() {
                 // Nothing to cover: either the entry lies in a state root
@@ -3531,6 +3688,18 @@ impl ProcessManager {
                 // owner initializes it.
                 continue;
             }
+            // Another name of a place that is covered already: a second cover
+            // would land on the same place, and carry nothing that the launch
+            // was given in it, since what is carried is matched by its path.
+            // The place stays covered: a cover is a mount, and carrying a
+            // folder clones the mounts below it too. In a folder that was
+            // carried to a link's name, that name is no link any more, so it
+            // resolves to itself and is covered here. A path that exists and
+            // cannot be resolved is covered as it is named.
+            let resolved = path.canonicalize().ok();
+            if resolved.as_ref().is_some_and(|place| covered.contains(place)) {
+                continue;
+            }
             self.hide_carrying(path, "0700", &carry).map_err(|e| {
                 Error::Execution(format!(
                     "failed to hide sensitive path {}: {e}",
@@ -3538,6 +3707,7 @@ impl ProcessManager {
                 ))
             })?;
             hidden += 1;
+            covered.extend(resolved);
         }
         debug!(
             hidden,
@@ -4527,8 +4697,16 @@ impl ProcessManager {
                 }
             }
             Ok(ForkResult::Child) => {
-                // Resolver process: never returns to the caller.
+                // Resolver process: never returns to the caller. It lives
+                // beside the workload, so it keeps no folder open. What it
+                // needs later is a socket, or `nft`, which it finds by `PATH`
+                // and gives no file.
                 let _ = close(ready_read);
+                if let Err(e) = let_go_of_folders() {
+                    error!("In-netns filtering DNS resolver could not let go of folders: {e}");
+                    // No readiness byte: the parent fails the session closed.
+                    std::process::exit(1);
+                }
                 match dns_filter::run_filtering_resolver(&cfg, ready_write) {
                     Ok(()) => std::process::exit(0),
                     Err(e) => {
@@ -5008,6 +5186,75 @@ mod tests {
                 .prepare_launch()
                 .is_ok()
         );
+    }
+
+    /// A process that lets go of its folders holds none, by descriptor or as
+    /// its working folder, and keeps its files. It changes the whole process,
+    /// so the test runs itself again and looks there.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the second run reports to the first on its stdout
+    fn a_process_that_lets_go_of_folders_holds_none() {
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        const AGAIN: &str = "SANDBOX_CORE_TEST_LETS_GO_OF_FOLDERS";
+        const DONE: &str = "holds no folder";
+        if std::env::var_os(AGAIN).is_none() {
+            let (_, module) = module_path!().split_once("::").expect("a module of this crate");
+            let test = format!("{module}::a_process_that_lets_go_of_folders_holds_none");
+            let output = StdCommand::new(std::env::current_exe().expect("this program"))
+                .args([test.as_str(), "--exact", "--nocapture"])
+                .env(AGAIN, "1")
+                .reliable_output()
+                .expect("run the test again");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains(DONE),
+                "{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("a temporary folder");
+        let file = scratch.path().join("file");
+        std::fs::write(&file, "text").expect("write a file");
+        // Raw numbers: no owner closes them a second time.
+        let open = |path: &std::path::Path, flags: i32| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)
+                .expect("open it")
+                .into_raw_fd()
+        };
+        let folder = open(scratch.path(), 0);
+        let by_path = open(scratch.path(), nix::libc::O_PATH);
+        let file = open(&file, 0);
+        std::env::set_current_dir(scratch.path()).expect("enter the folder");
+        assert_eq!(
+            (is_directory(folder), is_directory(by_path)),
+            (Ok(true), Ok(true)),
+            "the folders are open before"
+        );
+
+        let_go_of_folders().expect("let go of the folders");
+
+        for fd in [folder, by_path] {
+            assert_eq!(
+                is_directory(fd),
+                Err(nix::errno::Errno::EBADF),
+                "a folder is left open"
+            );
+        }
+        assert_eq!(is_directory(file), Ok(false), "the file stays open");
+        assert_eq!(
+            std::env::current_dir().expect("the working folder"),
+            std::path::Path::new("/")
+        );
+        // SAFETY: plain prctl on the calling process with constant arguments.
+        let dumpable = unsafe { nix::libc::prctl(nix::libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        assert_eq!(dumpable, 0, "its /proc entries stay open to others");
+        println!("{DONE}");
     }
 
     /// `/etc/subuid` parsing: matches by name or numeric uid, skips comments,
