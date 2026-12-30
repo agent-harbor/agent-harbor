@@ -836,6 +836,100 @@ mod tests {
         assert!(store.records("org-1", "setup-profile").await.unwrap().is_empty());
     }
 
+    /// An approved plan stored with a protected key, from before a plan could no
+    /// longer hold one, fails when it is applied, for a sample of every
+    /// security-critical key (`SecurityCriticalKey::ALL`, every seventh) and
+    /// the protected tables, as its key and as a table under its first segment:
+    /// nothing is written and the plan ends `failed`. A declared option
+    /// applies.
+    #[tokio::test]
+    async fn an_approved_plan_holding_a_protected_key_is_not_applied() {
+        use ah_config_types::policy_floor::SecurityCriticalKey;
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let dir = tempfile::tempdir().unwrap();
+        let targets = SetupTargets {
+            db: &db,
+            org: "org-1",
+            extension: "toy",
+            state_root: dir.path(),
+        };
+        let store = ExtensionSetupStore::for_database(&db);
+        let manifest = toy_declaring("classification");
+        let sample: Vec<String> = SecurityCriticalKey::ALL
+            .iter()
+            .step_by(7)
+            .map(|critical| critical.dotted())
+            .chain([
+                "credentials.account-policy",
+                "credentials.routing",
+                "repositories.*.llm-policy",
+            ])
+            .map(|key| key.replace('*', "toy"))
+            .collect();
+        assert!(sample.len() > 3, "{sample:?}");
+        let mut applied = 0usize;
+        for (index, key) in sample.iter().enumerate() {
+            let (first, rest) = key.split_once('.').unwrap_or((key.as_str(), ""));
+            let table = rest.split('.').filter(|segment| !segment.is_empty()).rev().fold(
+                json!("x"),
+                |inner, segment| {
+                    let mut table = serde_json::Map::new();
+                    table.insert(segment.to_string(), inner);
+                    Value::Object(table)
+                },
+            );
+            for (form, (written, value)) in
+                [(key.clone(), json!("x")), (first.to_string(), table)].into_iter().enumerate()
+            {
+                let op = SetupOperation::ConfigKey {
+                    scope: SetupScope::Workspace,
+                    scope_key: "ws-1".into(),
+                    key: written.clone(),
+                    value,
+                };
+                let id = format!("setup-protected-{index}-{form}");
+                let plan = approved_plan(&store, &id, op.clone()).await;
+                let outcome = apply_next(&targets, Ok(&manifest), &plan, &op).await.unwrap();
+                assert!(
+                    matches!(&outcome, Ok(ApplyOutcome::Failed { error, revert })
+                        if error.starts_with("operation 0: ") && revert.left.is_empty()),
+                    "`{written}` (protected key `{key}`): {outcome:?}"
+                );
+                assert_eq!(
+                    store.plan("org-1", &id).await.unwrap().expect("stored").state,
+                    SetupPlanState::Failed,
+                    "`{written}`"
+                );
+                assert!(store.records("org-1", &id).await.unwrap().is_empty());
+                applied += 1;
+            }
+        }
+        assert_eq!(applied, sample.len() * 2);
+        let (layer, _) = targets
+            .fragments()
+            .assemble_layer_document("org-1", FragmentScope::Workspace, "ws-1")
+            .await
+            .unwrap();
+        assert!(
+            layer.as_object().is_none_or(|table| table.is_empty()),
+            "nothing written: {layer}"
+        );
+
+        // Control: a declared option is applied, through the same path.
+        let ordinary = SetupOperation::ConfigKey {
+            scope: SetupScope::Workspace,
+            scope_key: "ws-1".into(),
+            key: "extensions.toy.options.classification".into(),
+            value: json!("open-source"),
+        };
+        let plan = approved_plan(&store, "setup-protected-control", ordinary.clone()).await;
+        let outcome = apply_next(&targets, Ok(&manifest), &plan, &ordinary).await.unwrap();
+        assert!(
+            matches!(outcome, Ok(ApplyOutcome::Applied { done: true, .. })),
+            "{outcome:?}"
+        );
+    }
+
     /// An option another fragment at the scope already holds (the user's own
     /// `extensions` fragment) is not written beside it: the operation fails
     /// under the failure rule, the plan ends `failed`, and the user's value

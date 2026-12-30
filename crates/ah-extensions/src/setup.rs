@@ -801,6 +801,106 @@ mod tests {
         );
     }
 
+    /// The tables a managed pin may not bind, protected beside the
+    /// security-critical keys (`config-core`'s list of them once it is on this
+    /// branch).
+    const PROTECTED_TABLES: [&str; 3] = [
+        "credentials.account-policy",
+        "credentials.routing",
+        "repositories.*.llm-policy",
+    ];
+
+    /// Every protected key, as a concrete key a setup could name: each
+    /// security-critical key of the product's own table
+    /// (`SecurityCriticalKey::ALL`, so one added there is walked without an
+    /// edit here) and each protected table, a `*` segment named `toy`.
+    fn protected_keys() -> Vec<String> {
+        use ah_config_types::policy_floor::SecurityCriticalKey;
+        SecurityCriticalKey::ALL
+            .iter()
+            .map(|critical| critical.dotted())
+            .chain(PROTECTED_TABLES)
+            .map(|key| {
+                key.split('.')
+                    .map(|segment| if segment == "*" { "toy" } else { segment })
+                    .collect::<Vec<_>>()
+                    .join(".")
+            })
+            .collect()
+    }
+
+    /// The tables `segments` name, nested, around `leaf`:
+    /// `{"mode": leaf}` for `["mode"]`.
+    fn nested(segments: &[&str], leaf: serde_json::Value) -> serde_json::Value {
+        segments.iter().rev().fold(leaf, |inner, segment| {
+            let mut table = serde_json::Map::new();
+            table.insert((*segment).to_string(), inner);
+            serde_json::Value::Object(table)
+        })
+    }
+
+    /// Every protected key is refused at every scope when a plan is submitted,
+    /// in each form a plan can name it: as its key, spelled with `-` and with
+    /// `_`; as a table value under its first segment; and named in `enforced`.
+    /// A setup's fragment that holds one, as tables or in `enforced`, is left
+    /// out of every layer. A declared option goes through. The walk counts its
+    /// cases, so an empty one fails.
+    #[test]
+    fn every_protected_key_is_refused_in_every_form() {
+        let keys = protected_keys();
+        assert!(
+            keys.len() > PROTECTED_TABLES.len(),
+            "the security-critical keys are walked: {keys:?}"
+        );
+        let fragment = setup_fragment_name("toy");
+        let option = json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}});
+        let (mut submitted, mut stored) = (0usize, 0usize);
+        for key in &keys {
+            let segments: Vec<&str> = key.split('.').collect();
+            let mut forms: Vec<(String, serde_json::Value)> = Vec::new();
+            for spelling in [key.clone(), key.replace('-', "_"), key.replace('_', "-")] {
+                if !forms.iter().any(|(seen, _)| *seen == spelling) {
+                    forms.push((spelling, json!("x")));
+                }
+            }
+            forms.push((segments[0].to_string(), nested(&segments[1..], json!("x"))));
+            forms.push(("enforced".to_string(), json!([key])));
+            forms.push(("Enforced".to_string(), json!([key])));
+            for (written, value) in &forms {
+                for scope in SCOPES {
+                    assert!(
+                        refusal_at(scope, written, value.clone()).is_some(),
+                        "`{written}` = {value} at {scope:?} (protected key `{key}`)"
+                    );
+                    submitted += 1;
+                }
+            }
+            let mut pinned = option.clone();
+            pinned["enforced"] = json!([key]);
+            for document in [nested(&segments, json!("x")), pinned] {
+                assert!(
+                    refused_setup_fragment_key(&fragment, &document).is_some(),
+                    "a setup's fragment {document} (protected key `{key}`)"
+                );
+                stored += 1;
+            }
+        }
+        assert!(
+            submitted >= keys.len() * 4 * SCOPES.len(),
+            "{submitted} cases submitted"
+        );
+        assert_eq!(stored, keys.len() * 2);
+        // Control: a declared option goes through, at every scope and in the
+        // setup's fragment.
+        for scope in SCOPES {
+            assert_eq!(
+                refusal_at(scope, "extensions.toy.options.room", json!("kitchen")),
+                None
+            );
+        }
+        assert_eq!(refused_setup_fragment_key(&fragment, &option), None);
+    }
+
     /// Sections of the configuration a setup does not write. The allow-list
     /// refuses them as it refuses every key outside the options table; these
     /// cases keep it so for each one by name.
