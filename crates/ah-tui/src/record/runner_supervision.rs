@@ -93,6 +93,19 @@ impl RunnerSupervisionArgs {
         }
     }
 
+    /// Where native-session discovery asks the daemon to watch for it
+    /// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through the
+    /// daemon"): the addresses of the control link of a recorder handed the
+    /// task-manager socket `handed`. None without a daemon.
+    pub(crate) fn native_watch_sockets(&self, handed: Option<&str>) -> Vec<PathBuf> {
+        handed.map_or_else(Vec::new, |handed| {
+            crate::recorder_control_link::daemon_addresses(
+                Path::new(handed),
+                &self.daemon_sockets(),
+            )
+        })
+    }
+
     /// The settings these flags give (`ah_session_supervision::runner_settings`).
     /// A malformed flag is logged and its default kept.
     pub(crate) fn settings(&self) -> RunnerSupervisionSettings {
