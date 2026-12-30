@@ -202,6 +202,7 @@ fn launch_origin(dispatch: &StoredDispatch) -> TaskLaunchOrigin {
         binding: Some(crate::binding_ledger::conversation_binding(
             &dispatch.channel_id,
         )),
+        authority: crate::sudo_authority::LaunchAuthority::Unattended,
     }
 }
 

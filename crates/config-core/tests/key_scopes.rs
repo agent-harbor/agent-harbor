@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use ah_config_types::key_scopes::{self, KeyScope};
 use ah_config_types::policy_floor::{ConfigScopeTier, SecurityCriticalKey};
+use ah_config_types::sandbox_profiles::SandboxProfileCatalog;
 use config_core::provenance::PinRefusal;
 use config_core::workspace_file::{
     EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
@@ -750,6 +751,44 @@ fn sudo_counts_from(test: &str, scope: Scope) {
 /// For a layer that is no workspace file.
 fn no_revision() -> (LoadedRevision, bool) {
     (LoadedRevision::Uncommitted, false)
+}
+
+/// A sandbox profile holds no `sudo`, in any layer: a file with one does not
+/// load, and a database layer's profile with one does not resolve.
+#[test]
+#[serial_test::serial(env)]
+fn a_sandbox_profile_holds_no_sudo() {
+    std::env::remove_var(config_core::paths::MANAGED_CONFIG_ENV);
+    let without = "[sandbox-profiles.x]\nkind = \"local\"\n";
+    let with =
+        format!("{without}[sandbox-profiles.x.sudo]\nallowed-commands = \"made-up-command\"\n");
+    for scope in [
+        Scope::System,
+        Scope::Managed,
+        Scope::User,
+        Scope::Repo,
+        Scope::RepoUser,
+        Scope::CliConfig,
+        Scope::WorkspaceFile,
+        Scope::DbOrg,
+        Scope::DbTeam,
+        Scope::DbWorkspace,
+        Scope::DbRepo,
+    ] {
+        for (document, holds) in [(without, true), (with.as_str(), false)] {
+            let loaded = load_sudo("", document, scope, no_revision(), None);
+            assert_eq!(loaded.is_ok(), holds || scope.is_database(), "{scope:?}");
+            let resolved = loaded.and_then(|loaded| {
+                SandboxProfileCatalog::from_config(&loaded.sandbox_effective_config())
+                    .normalize("x")
+                    .map_err(|error| format!("{error:?}"))
+            });
+            assert_eq!(resolved.is_ok(), holds, "{scope:?}: {resolved:?}");
+            if let Err(error) = resolved {
+                assert!(error.contains("sudo"), "{scope:?}: {error}");
+            }
+        }
+    }
 }
 
 /// An empty table, a name that holds a dot and a table in place of a value are

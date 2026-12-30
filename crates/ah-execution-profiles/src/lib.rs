@@ -56,6 +56,7 @@ pub mod preview;
 pub mod revision;
 pub mod rules;
 pub mod session_policy;
+pub mod sudo_origin;
 pub mod validate;
 
 pub use catalog::{ExecutionProfileCatalog, ResolvedProfile};

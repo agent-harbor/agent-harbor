@@ -71,6 +71,9 @@ pub enum FieldOrigin {
     },
     /// Inherited from the parent contract (child sessions).
     Parent,
+    /// Admission accepted it from whoever asked: a person who may publish it,
+    /// or a session whose own contract has it. Beside the field's other origins.
+    Accepted,
     /// The schema default.
     Default,
 }
@@ -91,6 +94,7 @@ impl std::fmt::Display for FieldOrigin {
             Self::Override => f.write_str("explicit override"),
             Self::Inline { field } => write!(f, "inline {field}"),
             Self::Parent => f.write_str("parent contract"),
+            Self::Accepted => f.write_str("accepted from whoever asked"),
             Self::Default => f.write_str("default"),
         }
     }

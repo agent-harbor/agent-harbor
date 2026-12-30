@@ -431,6 +431,11 @@ impl Server {
             config.deployment_mode,
         )
         .map_err(ServerError::Internal)?;
+        // Execution profiles whose launches are refused until they are published
+        // again. A hosted deployment's revisions belong to its tenants.
+        if crate::hosted_placement::local_execution_allowed(&config) {
+            crate::sudo_authority::name_unproven_revisions(&state.db).await;
+        }
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
