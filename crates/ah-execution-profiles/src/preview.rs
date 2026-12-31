@@ -196,6 +196,7 @@ pub async fn resolve_request(
 ) -> Resolution {
     let mut early = Vec::new();
     let mut pinned_revision = None;
+    let mut pinned_document = None;
     let profile = match (&request.revision, &request.profile) {
         (Some(revision), _) => match context.revisions {
             None => {
@@ -214,6 +215,7 @@ pub async fn resolve_request(
                         revision: revision.clone(),
                     };
                     let contribution = Contribution::from_body(origin, &document.fields);
+                    pinned_document = Some(document);
                     Some(ResolvedProfile {
                         name,
                         merged: Merged::of(&[contribution]),
@@ -271,6 +273,10 @@ pub async fn resolve_request(
     if let Some(revision) = pinned_revision {
         contract = contract.pinned_to(revision);
     }
+    early.extend(crate::sudo_origin::refusals(
+        &contract,
+        pinned_document.as_ref(),
+    ));
     for diagnostic in early {
         contract.push_diagnostic(diagnostic);
     }

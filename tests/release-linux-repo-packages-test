@@ -357,7 +357,7 @@ for n in running:
 # wait for the skipped build jobs.
 stage = block(r"^  stage-homebrew-tap-release-assets:$", r"^  [a-z0-9-]+:$")
 stage_if = stage.split("runs-on:")[0]
-assert "always()" in stage_if and "inputs.republish_tag != ''" in stage_if, "the Homebrew staging job must run on a republish"
+assert "!cancelled()" in stage_if and "inputs.republish_tag != ''" in stage_if, "the Homebrew staging job must run on a republish"
 assert "startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'" in stage_if, "a normal release must still need the macOS build"
 assert "!inputs.dry_run" in stage_if
 assert "gh release download" in stage and "AgentHarbor-${RELEASE_VERSION}-arm64.dmg" in stage, "republish must download the release's arm64 DMG"

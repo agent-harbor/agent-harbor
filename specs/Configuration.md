@@ -583,10 +583,11 @@ is restraint are in this file. Losing the `[sandbox]` profile, its `rw-paths`,
 **fails open while looking configured** — the
 session runs with whatever the remaining layers (or the defaults) permit, which
 is exactly the direction
-[Agent-Harbor-Sandboxing-Strategies.md §5) Networking](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
-rules out when it requires "**Egress off by default** (policy‑controlled) with
-simple **opt‑in** to enable": the _policy_ that controls it is this file, and a
-policy that was discarded is not a policy. Under a third-party grant the
+the restraint was written to prevent. The built-in `local` profile has the network
+open (☐ the code still has it off; [the operator's decision of 2026-12-04](Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on)),
+so a lost `allow-network = false` or a lost selection of a stricter profile gives
+the session the internet. The _policy_ that closes it is this file, and a policy
+that was discarded is not a policy. Under a third-party grant the
 [launch gate refuses](#security-critical-keys-and-the-monotonic-policy-floor)
 rather than warning, because the floor cannot certify a configuration it never
 saw. `ah config --explain-security` reports each layer's load outcome.
@@ -5954,7 +5955,7 @@ TOML keys (top-level section):
 [sandbox]
 mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
-allow-network = false    # Enable internet egress via slirp4netns (default: false)
+# allow-network = false  # Internet egress on or off (unset: the selected profile's network; built-in local: on, ☐ the code still has off)
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
@@ -6211,9 +6212,11 @@ profile it would replace another layer's. The rest of the layer loads. `ah` warn
 with the key and the layer, never the value, and `ah config --explain-security` shows
 the values and pins that were ignored. When a server loads the configuration for a
 launch, the warning goes to the server's standard error and the caller does not see
-it. The `sudo` settings of a REST request are the caller's own and count.
+it. Whether the `sudo` settings of a REST request or of a published execution profile
+count is decided at admission
+([The origin of sudo settings](Execution-Profiles.md#the-origin-of-sudo-settings)).
 
-Only `ah agent start` takes `[sudo]` from the configuration. The direct launchers
+Only `ah agent start` takes `[sudo]` from the configuration, unless a server started it. The direct launchers
 (`ah claude`, for example) take the flags and the `AH_SUDO_*` variables.
 
 ### `[ui_broker]` Section

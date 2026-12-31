@@ -254,6 +254,11 @@ impl SessionAttributor {
         }
     }
 
+    /// The agent's session map, if its store declares one.
+    pub(crate) fn map(&self) -> Option<NativeSessionProcessMap> {
+        self.map
+    }
+
     /// Whether the agent's store declares a session map at all.
     pub(crate) fn has_map(&self) -> bool {
         self.map.is_some()

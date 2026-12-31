@@ -59,6 +59,6 @@ metacraft-labs/reprobuild-llm-agent-packages=6648b29c86b5d677caa1c1f0ada32e81fed
 # without the first two.
 metacraft-labs/nim-shm-gset=d0bef92147533b0767246dc37f0340c358c91e0d
 metacraft-labs/nim-cli-spec=5817bafe7289d7da947120ad818ba78c74cd2ca6
-metacraft-labs/nim-entrypoints=7faba39727e5b7c8aa8f05fa36877e6b9aa52ef7
+metacraft-labs/nim-entrypoints=b84c27235a679bd3b4d1174c8c5d5a34b9753764
 metacraft-labs/nim-exec-protocols=ad6901b8f6d17e4d394d009b18bde41c4a7faa3c
 metacraft-labs/nim-confutils=7ac80e942f9d63fd58097c356ef5c64fa2987109

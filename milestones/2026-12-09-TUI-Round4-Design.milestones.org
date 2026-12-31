@@ -2,10 +2,12 @@
 
 * Document
 :PROPERTIES:
-:next_steps: TUIR-M0 (the shared round-4 scenario and the vocabulary sync) first; then TUIR-M1 (theme and fallback ladder) and TUIR-M2 (vocabulary and motion engine), which every rendering milestone builds on
-:last_updated: 2026-12-09
+:next_steps: TUIR-M0 in progress: the vocabulary sync test, the round-4 scenario and key script, and a recorded replay that carries per-stage pipeline results (no production code fills =pipeline_stages= today, CET-REQ3); TUIR-M1 (theme and fallback ladder) is written alongside, then TUIR-M2 (vocabulary and motion engine)
+:last_updated: 2026-12-31
 :current_milestone: TUIR-M0
-:executive_summary: Planned: build the adopted round-4 TUI (pinned and manager windows, Dock feed, dock, composer, ladder) and prove it against the mockups in Storybook
+:executive_summary: Started (TUIR-M0): build the adopted round-4 TUI (pinned and manager windows, Dock feed, dock, composer, ladder) and prove it against the mockups in Storybook
+:manager: @ah-fleet-mgmt
+:landing_branch: agents
 :END:
 
 * Introduction
@@ -45,7 +47,7 @@ conservative answer):
 
 ** TUIR-M0: The round-4 scenario and the vocabulary in one place
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :complexity: small
 :END:

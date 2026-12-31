@@ -134,6 +134,11 @@
 
 * Suggested direction
 
+  Design choice, 2026-12-21: the first shape below, a complete candidate that
+  is staged, verified and moved into place in one step (=specs/Packaging.md= §
+  "Activation Procedure"). Still open: what happens to a version that is
+  already installed and in use.
+
   Two shapes, with different costs:
 
   - Every hook stages a complete candidate of the version (the existing

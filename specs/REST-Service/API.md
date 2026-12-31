@@ -1379,7 +1379,8 @@ Notes:
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
     - `"static"`: Read-only with blacklists, no interactive gating
   - `allow-network`: Enable internet egress via slirp4netns
-    - `false` (default): Loopback-only networking
+    - Omitted: the profile's value, which is on for `local` ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has `false`)
+    - `false`: Loopback-only networking
     - `true`: Outbound internet access enabled
   - `containers`: Allow rootless containers inside the sandbox
     - `true` (default): Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories. Agents commonly need containers (e.g. to run dev environments or build containers), so this is permissive by default.

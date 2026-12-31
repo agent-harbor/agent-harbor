@@ -2543,7 +2543,7 @@ DESCRIPTION
 
 OPTIONS
   --type <local|devcontainer|vm>    Sandbox profile (default: local)
-  --allow-egress <yes|no>           Override default egress policy (default: no)
+  --allow-egress <yes|no>           Override the profile's egress policy (local: yes; ☐ the code still has no)
   --allow-ingress <PORT[/PROTO]>    Allow inbound tunnels on specific ports (repeatable)
   --allow-containers <yes|no>       Permit launching nested containers (default: yes)
   --allow-vms <yes|no>              Permit nested virtualization inside the sandbox
@@ -2581,7 +2581,7 @@ The `ah sandbox` command provides a seamless workflow for launching a process (e
 4. **Sandbox Environment Setup**: Launches the process within the configured sandbox profile:
    - **Namespace isolation**: User, mount, PID, UTS, IPC, and time namespaces
    - **Filesystem controls**: Bind mounts the pre-created snapshots, applies read-only sealing, and sets up overlay filesystems
-   - **Network isolation**: Loopback-only by default with optional slirp4netns integration
+   - **Network isolation**: Outbound access through slirp4netns in the `local` profile (☐ the code still starts it with loopback only); loopback only when the network is off
    - **Resource limits**: Cgroups v2 controls for memory, CPU, PID limits
    - **Device access**: Controlled access to `/dev/fuse`, `/dev/kvm` based on flags
 
@@ -2763,7 +2763,7 @@ OPTIONS
   --sandbox <local|devcontainer|vm|disabled>
                                  Sandbox profile to use (default: local)
   --devcontainer <PATH|TAG>     Devcontainer path or image/tag
-  --allow-egress <yes|no>       Allow network egress from sandbox (default: no)
+  --allow-egress <yes|no>       Allow network egress from sandbox (local: yes; ☐ the code still has no)
   --allow-containers <yes|no>   Permit nested containers (default: yes)
   --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents

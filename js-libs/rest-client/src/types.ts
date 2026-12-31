@@ -4374,6 +4374,7 @@ export type FieldOrigin =
   | { kind: 'override' }
   | { kind: 'inline'; field: string }
   | { kind: 'parent' }
+  | { kind: 'accepted' }
   | { kind: 'default' };
 
 /** How serious a diagnostic is. */

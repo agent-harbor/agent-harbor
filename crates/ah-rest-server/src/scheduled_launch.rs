@@ -130,6 +130,7 @@ impl AdmittingFireDispatcher {
             idempotency_key: Some(occurrence_key(run)),
             schedule_timeout_secs: task.timeout_secs,
             binding: Some(crate::binding_ledger::schedule_binding(&task.id)),
+            authority: crate::sudo_authority::LaunchAuthority::Unattended,
         };
         let (_, response) = crate::handlers::tasks::create_task_from_body(
             self.state.clone(),

@@ -409,6 +409,7 @@ impl FreshSpawnHost {
             idempotency_key: None,
             schedule_timeout_secs: None,
             binding: None,
+            authority: crate::sudo_authority::LaunchAuthority::Unattended,
         };
         let (_, response) = crate::handlers::tasks::create_task_from_body(
             self.state.clone(),
