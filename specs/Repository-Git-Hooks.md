@@ -410,14 +410,25 @@ Harbor's own parts:
   it is not written, and the installer names the hook that runs them. A
   configuration the installer cannot tell to be this one does not count, nor
   does a hook that names another directory (`--cd`).
+- **Reprobuild's default facet yields.** `50-prek` is what Reprobuild writes for
+  any repository with a configuration; this repository's own facet replaces it.
+  So a `50-prek` that is no bridge does not count as running the configuration,
+  whatever the bytes of `50-prek` are: `50-agent-harbor` is written beside it.
+  `repro hooks ensure` then removes `50-prek`. Until it has run, and for good
+  where Reprobuild is no longer installed, a configuration both declare runs
+  twice, which the installer says. Where `50-agent-harbor` cannot be written (a
+  shared hooks directory without its launcher), `50-prek` stays the one that
+  runs. A `50-prek` the dispatcher refuses (a link, another user's file,
+  writable by others) is named as what blocks the event.
 - **A facet that is there stays current.** Where `50-agent-harbor` exists and
   something else runs the configuration too, the installer keeps it up to date
   and says that the checks run twice, and from where.
-- **No T2 beside another owner's facet.** Where another `50-*` facet already runs
-  the configuration, the wrapper stays in the slot (unless the facet-dispatcher
-  sits at `.legacy`, above) and the installer says so: its own facet would not be
-  written, so the wrapper would stay behind the bridge for good, refused if the
-  bridge does not list it and a second run if it does.
+- **No T2 beside another owner's facet.** Where another `50-*` facet, other
+  than a yielding `50-prek`, already runs the configuration, the wrapper stays
+  in the slot (unless the facet-dispatcher sits at `.legacy`, above) and the
+  installer says so: its own facet would not be written, so the wrapper would
+  stay behind the bridge for good, refused if the bridge does not list it and a
+  second run if it does.
 - **A migration is whole or not at all.** When a step of it cannot be prepared,
   the install fails and the hooks directory stays as it was.
 - **An earlier bridge in a shared hooks directory** stays while the launcher
@@ -616,6 +627,11 @@ the real prek or python pre-commit also run in
     once. The same body with one line appended is refused.
   - Another owner's bridge that declares the configuration keeps
     `50-agent-harbor` out, of revision 5 and of revision 2.
+- **Reprobuild's default facet.** With `50-prek` there, each installer run twice
+  in turn, whichever starts, gives the same directory with `50-agent-harbor`
+  alone. After the first run of each, Reprobuild's first, both run and the
+  installer names it. Without a launcher for a shared directory `50-prek` stays;
+  one the dispatcher refuses is named.
 - **T2 and an earlier dispatcher at `.legacy`.** With Agent Harbor's wrapper in
   the slot and Reprobuild's earlier dispatcher at `.legacy` (or `.legacy.<n>`),
   the installer changes nothing. Reprobuild's lock refresh and certificate gate

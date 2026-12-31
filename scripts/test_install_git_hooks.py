@@ -790,6 +790,12 @@ class HookFixture(unittest.TestCase):
     def without_samples(self, snapshot: dict) -> dict:
         return {k: v for k, v in snapshot.items() if not k.endswith(".sample")}
 
+    # Another owner's framework facet for the same configuration.
+    PREK_FACET = (
+        "#!/bin/sh\n# facet-config: .pre-commit-config.yaml\n"
+        'echo other:pre-commit >>"$AH_TEST_MARKS"\n'
+    )
+
     def take_marks(self) -> list[str]:
         if not self.marks.exists():
             return []
@@ -1453,11 +1459,6 @@ class OlderLayoutTests(HookFixture):
     """Layouts that older installers and a bare `prek install` left behind:
     each converges, or is named, and no check is lost or runs twice."""
 
-    PREK_FACET = (
-        "#!/bin/sh\n# facet-config: .pre-commit-config.yaml\n"
-        'echo other:pre-commit >>"$AH_TEST_MARKS"\n'
-    )
-
     def test_the_dispatcher_behind_the_wrapper_goes_back_into_the_slot(self) -> None:
         current = VENDORED["dispatcher"].read_text(encoding="utf-8")
         for revision, text in (("5", current), ("4", self.revision_4())):
@@ -1491,7 +1492,7 @@ class OlderLayoutTests(HookFixture):
                     )
 
     def test_the_wrapper_goes_where_another_facet_runs_the_configuration(self) -> None:
-        self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+        self.plant("pre-commit.d/50-other", self.PREK_FACET)
         self.plant("pre-commit.legacy", VENDORED["dispatcher"].read_text())
         self.plant("pre-commit.legacy.1", VENDORED["dispatcher"].read_text())
         self.plant("pre-commit", k5("pre-commit"))
@@ -1670,7 +1671,11 @@ class OlderLayoutTests(HookFixture):
     def test_our_facet_stays_current_beside_another_that_runs_the_same(self) -> None:
         """A stale facet refuses commits and says to run the installer."""
         wrapper = k8("pre-commit").replace("# ID: ", "# My ID: ", 1)
-        for name, text in (("80-local", wrapper), ("50-prek", self.PREK_FACET)):
+        for name, text in (
+            ("80-local", wrapper),
+            ("50-prek", self.PREK_FACET),
+            ("50-other", self.PREK_FACET),
+        ):
             with self.subTest(other=name):
                 shutil.rmtree(self.hooks)
                 self.hooks.mkdir()
@@ -1682,6 +1687,11 @@ class OlderLayoutTests(HookFixture):
                     result = self.install(*arguments)
                     self.assertIn("runs twice", result.stderr, self.log.hint())
                     self.assertIn(name, result.stderr, self.log.hint())
+                    self.assertEqual(
+                        "Remove the one you do not want" in result.stderr,
+                        name == "50-other",
+                        self.log.hint(),
+                    )
                 self.assertEqual(self.assert_real_facet("pre-commit"), current)
 
     def test_the_wrapper_beside_an_adopted_one_becomes_our_facet(self) -> None:
@@ -1904,11 +1914,143 @@ class FailedPreparationTests(HookFixture):
 class FacetConfigTests(HookFixture):
     def test_another_facet_declaring_the_configuration_keeps_ours_out(self) -> None:
         other = '#!/bin/sh\n# facet-config: .pre-commit-config.yaml\necho other:pre-commit >>"$AH_TEST_MARKS"\n'
-        self.plant("pre-commit.d/50-prek", other)
+        self.plant("pre-commit.d/50-other", other)
         result = self.install()
         self.assertFalse(self.hook(f"pre-commit.d/{FACET}").exists(), self.log.hint())
-        self.assertIn("50-prek", result.stderr, self.log.hint())
+        self.assertIn("50-other", result.stderr, self.log.hint())
         self.assert_real_facet("pre-push")
+
+    def ensure(self) -> None:
+        """What Reprobuild's installer does with `50-prek`: written where no
+        other real facet declares the configuration, removed where one does."""
+        for event in ("pre-commit", "pre-push"):
+            ours = self.hook(f"{event}.d/{FACET}")
+            declares = ours.exists() and "# facet-config: .pre-commit-config.yaml" in (
+                ours.read_text().split("\n")[1:4]
+            )
+            if declares:
+                self.hook(f"{event}.d/50-prek").unlink(missing_ok=True)
+            else:
+                self.plant(f"{event}.d/50-prek", self.PREK_FACET)
+
+    def test_reprobuild_s_default_facet_yields_in_either_order(self) -> None:
+        ends = []
+        for first, second in ((self.ensure, self.install), (self.install, self.ensure)):
+            with self.subTest(first=first.__name__):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                first()
+                result = second()
+                if first == self.ensure:
+                    self.assertIn(
+                        "runs twice for now: from 50-agent-harbor and from "
+                        "pre-commit.d/50-prek",
+                        result.stderr,
+                        self.log.hint(),
+                    )
+                    self.commit()
+                    self.assertEqual(
+                        self.take_marks(),
+                        ["prek:pre-commit", "other:pre-commit"],
+                        self.log.hint(),
+                    )
+                first()
+                second()
+                self.assert_real_facet("pre-commit")
+                self.assertFalse(self.hook("pre-commit.d/50-prek").exists())
+                self.assertNotIn("twice", self.install().stderr, self.log.hint())
+                self.commit()
+                self.assertEqual(
+                    self.take_marks(), ["prek:pre-commit"], self.log.hint()
+                )
+                ends.append(self.snapshot())
+        self.assertEqual(ends[0], ends[1], self.log.hint())
+
+    def test_the_report_names_the_double_run_only_once_it_is_there(self) -> None:
+        self.ensure()
+        before = self.snapshot()
+        report = self.install("--report")
+        self.assertIn("would write 50-agent-harbor", report.stderr, self.log.hint())
+        self.assertNotIn("twice", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        self.assertIn(
+            "twice for now", self.install("--report").stderr, self.log.hint()
+        )
+
+        self.hook("pre-commit").unlink()
+        report = self.install("--report").stderr
+        self.assertIn("once the facet-dispatcher is in the slot", report)
+        self.assertNotIn("twice for now: from 50-agent-harbor and from pre-commit", report)
+
+    def test_a_default_facet_the_dispatcher_refuses_is_named(self) -> None:
+        for shape in ("link", "group-writable"):
+            with self.subTest(shape=shape):
+                self.hook("pre-commit.d/50-prek").unlink(missing_ok=True)
+                if shape == "link":
+                    self.plant("prek-body", self.PREK_FACET)
+                    self.hook("pre-commit.d").mkdir(exist_ok=True)
+                    self.hook("pre-commit.d/50-prek").symlink_to("../prek-body")
+                else:
+                    self.plant("pre-commit.d/50-prek", self.PREK_FACET, 0o775)
+                for arguments in ((), ("--report",)):
+                    result = self.install(*arguments)
+                    self.assertIn(
+                        "refuses pre-commit.d/50-prek", result.stderr, self.log.hint()
+                    )
+                    self.assertNotIn("twice", result.stderr, self.log.hint())
+                self.commit(expect=1)
+                self.take_marks()
+                self.hook("pre-commit.d/50-prek").unlink()
+                self.commit()
+                self.assertEqual(
+                    self.take_marks(), ["prek:pre-commit"], self.log.hint()
+                )
+
+    def test_the_default_facet_behind_reprobuild_s_bridge(self) -> None:
+        for label, chained, ours in (
+            ("K5, its own", k5("pre-commit"), True),
+            ("K8", k8("pre-commit"), False),
+        ):
+            with self.subTest(chained=label):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                self.plant("pre-commit", k1("pre-commit"))
+                self.plant("pre-commit.repro-managed", k2("pre-commit"))
+                self.plant("pre-commit.repro-local", chained)
+                self.reprobuild()
+                self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+                result = self.install()
+                self.assertEqual(self.hook(f"pre-commit.d/{FACET}").exists(), ours)
+                self.assertEqual(
+                    "runs twice for now" in result.stderr, ours, self.log.hint()
+                )
+                self.assertTrue(self.hook("pre-commit.d/50-prek").exists())
+
+    def test_the_wrapper_beside_reprobuild_s_default_becomes_our_facet(self) -> None:
+        for legacy in (False, True):
+            with self.subTest(dispatcher_at_legacy=legacy):
+                self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+                self.plant("pre-commit", k5("pre-commit"))
+                if legacy:
+                    self.plant(
+                        "pre-commit.legacy", VENDORED["dispatcher"].read_text()
+                    )
+                result = self.install()
+                self.assertIn("twice for now", result.stderr, self.log.hint())
+                self.assert_dispatcher("pre-commit")
+                self.assert_real_facet("pre-commit")
+                self.assertEqual(
+                    self.hook("pre-commit.d/50-prek").read_text(), self.PREK_FACET
+                )
+                for name in ("pre-commit.legacy", "pre-commit.agent-harbor-v0"):
+                    self.assertFalse(self.hook(name).exists(), self.log.hint())
+                self.commit()
+                self.assertEqual(
+                    self.take_marks(),
+                    ["prek:pre-commit", "other:pre-commit"],
+                    self.log.hint(),
+                )
 
     def test_another_owner_s_bridge_declaring_it_keeps_ours_out(self) -> None:
         bridge = VENDORED["bridge"].read_text()
@@ -1928,7 +2070,7 @@ class FacetConfigTests(HookFixture):
         for first, second in ((other, ours), (ours, other)):
             with self.subTest(first=first):
                 self.plant(
-                    "pre-commit.d/50-prek",
+                    "pre-commit.d/50-other",
                     f"#!/bin/sh\n# facet-config: {first}\n# facet-config: {second}\n",
                 )
                 self.install()
@@ -1969,12 +2111,12 @@ class FacetConfigTests(HookFixture):
         other = '#!/bin/sh\n# facet-config: .pre-commit-config.yaml\necho other >>"$AH_TEST_MARKS"\n'
         for body in (listed, unlisted):
             with self.subTest(listed=body == listed):
-                self.plant("pre-commit.d/50-prek", other)
+                self.plant("pre-commit.d/50-other", other)
                 self.plant("pre-commit", body)
                 for arguments in (("--report",), (), ()):
                     result = self.install_status(*arguments)
                     self.assertEqual(result.returncode, 0, self.log.hint())
-                    self.assertIn("50-prek", result.stderr, self.log.hint())
+                    self.assertIn("50-other", result.stderr, self.log.hint())
                     self.assertEqual(self.hook("pre-commit").read_text(), body)
                 self.assertFalse(self.hook("pre-commit.agent-harbor-v0").exists())
                 self.assertFalse(self.hook(f"pre-commit.d/{FACET}").exists())
@@ -2028,6 +2170,17 @@ class SharedHooksDirectoryTests(HookFixture):
             self.assertIn(text, result.stderr, self.log.hint())
         # The main work tree's body is not run for the other worktree.
         self.assertEqual(self.take_marks(), [], self.log.hint())
+
+    def test_reprobuild_s_default_facet_stays_where_ours_cannot_be_written(
+        self,
+    ) -> None:
+        self.add_worktree()
+        self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+        before = self.snapshot()
+        result = self.install()
+        self.assertIn(self.NO_ROWS, result.stderr, self.log.hint())
+        self.assertNotIn("twice", result.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
 
     def test_a_later_worktree_is_refused_on_commit_and_push(self) -> None:
         """The single-checkout body cannot check another worktree: it refuses
@@ -5007,6 +5160,14 @@ class LauncherInstallTests(WorktreeFixture):
                 self.assert_push_runs_own_checks(trees[name])
 
     # --- writing the launcher ---------------------------------------------------
+
+    def test_the_launcher_is_written_beside_reprobuild_s_default_facet(self) -> None:
+        self.add_worktrees()
+        self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+        result = self.install()
+        self.assert_launchers()
+        self.assertIn("runs twice for now", result.stderr, self.log.hint())
+        self.assertEqual(self.hook("pre-commit.d/50-prek").read_text(), self.PREK_FACET)
 
     def test_a_fresh_install_with_worktrees_checks_each_work_tree_once(self) -> None:
         """The worktrees exist before the first install."""
