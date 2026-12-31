@@ -1107,7 +1107,9 @@ async fn run() -> Result<()> {
                 // so broker arming honors config-file values (flags/env still take
                 // precedence). Passed via env to avoid threading config through the
                 // large AgentStartArgs::run signature.
-                if let Some(sudo_cfg) = config_result.config.sudo() {
+                // A server that starts the session has decided on them already.
+                let settled = std::env::var_os(ah_config_types::sudo::SUDO_SETTLED_VAR).is_some();
+                if let Some(sudo_cfg) = config_result.config.sudo().filter(|_| !settled) {
                     if let Ok(json) = serde_json::to_string(sudo_cfg) {
                         // SAFETY: set before the agent launch path reads it; this
                         // process is single-threaded at dispatch time.
