@@ -823,7 +823,7 @@ session must not pay for copying or scanning the repositories it does not use.
    An interpose branch is visible only to the processes bound to it.
    `ah branch exec` binds the processes it starts, and their descendants
    inherit the binding
-   ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
+   ([snapshot.md § Branches served by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
    An interpose branch therefore serves a session subset as any other branch
    does. On Windows an interpose branch needs the long-lived interpose daemon
    other platforms have. Until Windows has one, naming interpose there is a

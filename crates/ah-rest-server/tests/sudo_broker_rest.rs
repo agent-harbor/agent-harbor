@@ -36,6 +36,8 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
+const OWNER_KEY: &str = "made-up-owner-key";
+
 struct RunningServer {
     base_url: String,
     state: AppState,
@@ -55,6 +57,8 @@ async fn spawn_server() -> RunningServer {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
         enable_cors: true,
+        // Only a person who may publish a profile states sudo settings.
+        api_key: Some(OWNER_KEY.to_string()),
         ..Default::default()
     };
     let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
@@ -73,6 +77,19 @@ async fn spawn_server() -> RunningServer {
         state,
         handle,
     }
+}
+
+/// A client that sends the owner's key.
+fn http_client() -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let key = format!("ApiKey {OWNER_KEY}").parse().expect("a header");
+    headers.insert(reqwest::header::AUTHORIZATION, key);
+    Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("a client")
 }
 
 async fn wait_for_health(base_url: &str) {
@@ -210,8 +227,9 @@ async fn e2e_rest_launch_task_with_sudo_armed() {
     unsafe { std::env::set_var("AH_SUDO_REAL_SUDO", "/bin/true") };
 
     let server = spawn_server().await;
-    let rest = RestClient::from_url(&server.base_url, AuthConfig::default()).expect("rest client");
-    let http = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let rest = RestClient::from_url(&server.base_url, AuthConfig::with_api_key(OWNER_KEY))
+        .expect("rest client");
+    let http = http_client();
 
     // 1) A task WITHOUT sudo config: broker stays disarmed (no behavior change).
     let plain = rest
@@ -288,8 +306,9 @@ async fn e2e_rest_launch_task_with_sudo_armed() {
 #[tokio::test]
 async fn e2e_rest_resolve_sudo_approval() {
     let server = spawn_server().await;
-    let rest = RestClient::from_url(&server.base_url, AuthConfig::default()).expect("rest client");
-    let http = Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+    let rest = RestClient::from_url(&server.base_url, AuthConfig::with_api_key(OWNER_KEY))
+        .expect("rest client");
+    let http = http_client();
 
     // Create a real, tenant-owned session via the task endpoint (so the
     // sudo-approval endpoints pass the tenant-ownership check).

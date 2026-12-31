@@ -93,7 +93,7 @@ pub fn validate_review_loop_mode(mode: LoopMode) -> anyhow::Result<LoopMode> {
              handed the orchestration SDK and authors the loop it then runs, and the review \
              fan-out has no authoring step for it to run. The review loop is an ah-lib loop a \
              project replaces with its own `loops/review-fan-out.mjs` in an ah-lib overlay \
-             (named with --ah-lib-overlay, or the repository's `.ah/ah-lib-overlay` with \
+             (named with --ah-lib-overlay, or one your own configuration names, with \
              AH_REVIEW_TRUST_PROJECT_LOOP=1). Use --loop rigid (stop on a reviewer conflict and \
              hand it to you) or --loop smart (an agent resolves it, and the resolution is \
              verified before it lands)."

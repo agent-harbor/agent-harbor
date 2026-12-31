@@ -72,6 +72,14 @@ PROFILE_NAME="${AGENT_BROWSER_PROFILE:-default}"
 
 if [[ -n "${PLAYWRIGHT_USER_DATA_DIR:-}" ]]; then
   USER_DATA_DIR="$PLAYWRIGHT_USER_DATA_DIR"
+elif [[ "${AH_AGENT_SANDBOX:-}" == "1" ]]; then
+  # A session does not open the agents' browser profiles itself: it drives a
+  # signed-in profile through `ah browser`, which the daemon serves.
+  USER_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/playwright-mcp-profile.XXXXXX")"
+  # One line on stderr; the folder is left in TMPDIR (the server is exec'd).
+  echo "playwright-mcp-server: in an agent sandbox, using a throw-away" \
+    "browser profile, left in $USER_DATA_DIR; signed-in profiles are" \
+    "reached through 'ah browser'" >&2
 elif [[ "$(uname -s)" == "Darwin" ]]; then
   USER_DATA_DIR="$HOME/Library/Application Support/agent-browser-profiles/$PROFILE_NAME/browsers/chromium"
 else

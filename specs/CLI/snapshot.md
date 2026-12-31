@@ -130,7 +130,7 @@ something inside it):
   host (in the source workspace) **before** allocation, and `[branch]
 post-create` runs **inside** the new branch **after** allocation to bootstrap
   it, through the launcher `ah branch exec` uses (bound to the branch when the
-  branch is isolated by process interposition). Because these can come from untrusted repo scope they are trust-tiered
+  branch is served by process interposition). Because these can come from untrusted repo scope they are trust-tiered
   and consent-gated — see
   [Configuration → `[branch]`](../Configuration.md#branch-section).
 - **Resource obligation** — a durable cleanup obligation is recorded in the
@@ -164,7 +164,7 @@ plus `branch_id`:
   caller's branch is still reclaimed by the reaper even if the token is lost.
 - `interpose` — present only for an AgentHarborFS interpose branch:
   `{ "endpoint": "<daemon socket>", "branch_id": "<daemon branch id>" }`, the
-  binding `ah branch exec` binds to ([Branches isolated by process
+  binding `ah branch exec` binds to ([Branches served by process
   interposition](#branches-isolated-by-process-interposition)). The branch's
   working-copy record keeps the same binding, so `exec`, `enter`, `delete`
   and `ah snapshot create --branch` reach the branch through that endpoint;
@@ -486,13 +486,13 @@ folder has branches.
 
 <a id="branches-isolated-by-process-interposition"></a>
 
-**Branches isolated by process interposition.** An AgentHarborFS branch in
+**Branches served by process interposition.** An AgentHarborFS branch in
 interpose mode (`--fs-snapshots agentharborfs-interpose`, or the transport
 `auto` uses on macOS when FSKit is unavailable) has no directory a plain
 process could enter. Only processes **bound** to the branch see it
 ([AgentHarborFS.md § Interpose](../AgentHarborFS/AgentHarborFS.md#interpose)).
-The branch is served by a long-lived AgentHarborFS daemon on this host. Every
-file operation of a bound process goes through the interpose shim to that
+The branch is served by a long-lived AgentHarborFS daemon on this host. The
+file operations of a bound process go through the interpose shim to that
 daemon. `ah branch exec` therefore runs `CMD` bound to the branch:
 
 - `CMD` starts with the shim loaded (`LD_PRELOAD` on Linux,

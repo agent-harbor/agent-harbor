@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-24
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx memcheck callgrind helgrind cachegrind -->
 
 # Command Execution Tracing Design Rationale
 
@@ -320,7 +320,7 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - **Passthrough/root-agent mode** is activated when `AH_CMDTRACE_PASSTHROUGH=1` is present. The shim rewrites `exec/posix_spawn*` to run under `ah agent record --passthrough ...` and self-reports the agent process. On initialization it immediately removes `AH_CMDTRACE_PASSTHROUGH` from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode.
 - **Capture-only mode** is used when the flag is absent (or sockets are missing/invalid): the shim still self-reports and streams CommandStart/Chunk events. It does **not** rewrite commands, but it **does** auto-propagate itself to indirect children via `stackable-hooks` so grandchildren continue emitting CommandStart/Chunk events. Fail-open semantics (missing sockets/env) remain unchanged.
 - **Propagation adds the shim to a child's preload list; it never replaces the list.** The `stackable-hooks` propagation hooks that take an environment (`execve`, `execveat`, `execvpe`, `posix_spawn`, `posix_spawnp`) give the child an `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on macOS) that keeps every entry of the value in the environment it is started with, unchanged and in their order, and appends the shim only when no entry names it already (by the same path, or by another path to the same file; glibc's loader splits the variable on colons and spaces, dyld on colons). A tool that preloads its own library into the processes it starts — a filesystem monitor, a sanitizer runtime, rr's preload library, a second tracer — therefore works the same inside a session as outside it, and its library keeps the place the tool gave it (ahead of the shim, unless the tool put it after an entry naming the shim). A child whose environment has no `LD_PRELOAD` gets one naming the shim alone, as before this rule: that is the propagation this mode guarantees, and it is what keeps a command traced when its parent built a fresh environment for it. The exec calls that take the environment from `environ` (`execv`, `execvp`, which `env -u LD_PRELOAD` uses) pass it on unchanged, so there a removed `LD_PRELOAD` stays removed. Whether an explicit removal should opt a child out of tracing for every exec call is not decided here (it is an open question in the 2026-11-04 issue about the shim replacing a child's `LD_PRELOAD`); `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` are the opt-outs the shim reads.
-- **A child can leave the session by saying so.** A hooked `execve`, `execveat`, `execvpe`, `posix_spawn` or `posix_spawnp` whose environment carries `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` (any value) starts the child without the shim: the preload entries the caller inherited that name the shim are removed, every other entry is kept in its place, and the shim is not added. The variable is the one that already turns propagation off in a process that carries it, so the whole subtree below the marked child stays outside the session. It is for children that must not run under the shim and cannot be given a clean environment any other way, because `env -u LD_PRELOAD` and `env -i` do not help (the shim puts itself back): the private `sshd` of a test fixture, the hook harness that checks what a command receives. **It is honoured only where the shim opts in, and the shim opts in only when no exec veto is configured** (`stackable_hooks::auto_propagation::honour_leave_marker`, called from the Linux and macOS initializers; a process that never opts in, and an armed one, `latched_env::armed`, ignores it): in a veto session a child that could name its way out of the hooks would meet no veto. Windows (Detours) does not read the marker. The rebuild for a marked child allocates (it reads the registered paths), like the disabled-propagation path and the rest of the `exec` family listed under § 9's known gaps. Hooks and tests that run in such a session still see the shim and must tolerate it. Tests: `stackable-hooks` `auto_propagation::tests::a_marked_child_is_started_without_the_registered_library`, `an_unmarked_child_still_gets_the_registered_library`, `an_armed_process_ignores_the_marker`; `ah-command-trace-shim` `tests/child_preload_preservation.rs::a_marked_child_gets_no_shim_and_keeps_its_other_preloads`.
+- **A child can leave the session by saying so.** A hooked `execve`, `execveat`, `execvpe`, `posix_spawn` or `posix_spawnp` whose environment carries `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` (any value) starts the child without the shim: on Linux only this shim's own preload entries are removed while every other library (including co-loaded isolation shims) is kept in its place and other enabled libraries continue to propagate (on macOS and iOS, own-library-only stripping is gated behind `cfg(ah_shim_own_strip_macos)`; default builds keep standard macOS behavior). The variable is the one that already turns propagation off in a process that carries it, so the whole subtree below the marked child stays outside the session. It is for children that must not run under the shim and cannot be given a clean environment any other way, because `env -u LD_PRELOAD` and `env -i` do not help (the shim puts itself back): the private `sshd` of a test fixture, the hook harness that checks what a command receives. **It is honoured only where the shim opts in, and the shim opts in only when no exec veto is configured** (`stackable_hooks::auto_propagation::honour_leave_marker`, called from the Linux and macOS initializers; a process that never opts in, and an armed one, `latched_env::armed`, ignores it): in a veto session a child that could name its way out of the hooks would meet no veto. Windows (Detours) does not read the marker. On Linux (and on macOS/iOS when `cfg(ah_shim_own_strip_macos)` is enabled), the rebuild for a marked child uses a mapped environment block without heap allocation or large stack buffers; default macOS/iOS builds keep the standard rebuild path. Hooks and tests that run in such a session still see the shim and must tolerate it. Tests: `stackable-hooks` `auto_propagation::tests::a_marked_child_is_started_without_the_registered_library`, `an_unmarked_child_still_gets_the_registered_library`, `an_armed_process_ignores_the_marker`; `ah-command-trace-shim` `tests/child_preload_preservation.rs::a_marked_child_gets_no_shim_and_keeps_its_other_preloads`.
 - A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically. The guard is read from the environment of the launch itself, not only from the calling process's: a `posix_spawn*` hook runs in the parent, so a launch whose own environment carries the guard (Agent Harbor's launches of the capture wrapper and of `ah tui acp-client`, which must run locally) is started as given whether it is made with `execve` after `fork` or with `posix_spawn`. In allowlist mode a guard in a child's environment is instead a leak from a denied helper and is removed (Proxy-Driven-Command-Routing.md).
 
 ### Several copies of the shim
@@ -1045,6 +1045,51 @@ OpenSSH's pre-authentication child (`sshd-auth`) and `pasta` run under such filt
   filter is asked about and refused as any other, and where the filter keeps it from reaching the
   policy server, the exec does not happen (it is refused, or the kernel ends the process). Propagation
   into children, connect redirection and the exec rewrites are not recording and go on as well.
+
+### 10a. Ptrace and binary-instrumentation debuggers on Linux `☐ Proposed 2026-12-22`
+
+Preloading `libah_command_trace_shim.so` into `rr` interferes with recordings when shim hooks run
+recorder I/O or `getcwd` in `rr`'s pre-`execve` child, and preloading it into `strace`, `gdb`,
+`lldb`, or `valgrind` introduces extra recorder syscalls into traced targets.
+
+- **Trace-only sessions (no exec-time veto armed):**
+  - At load time (`#[ctor]`), when the session's recorded policy has no exec-time veto armed and
+    `/proc/self/exe` names a recognised ptrace or binary-instrumentation debugger (`rr`,
+    `.rr-wrapped`, `strace`, `gdb`, `.gdb-wrapped`, `lldb`, `.lldb-wrapped`, `valgrind`,
+    `memcheck-*`, `callgrind-*`, `helgrind-*`, `drd-*`, `massif-*`, `cachegrind-*`), the
+    command-trace shim removes only its own entry from `LD_PRELOAD` (preserving every other
+    preloaded library, including co-loaded isolation shims), latches pass-through mode so
+    its `exec*`, `fork`, `posix_spawn*`, `pidfd_spawn*`, `write`/`writev`, `prctl(PR_SET_SECCOMP)`
+    (§ 10; `rr` installs a filter itself) and `exit`/`_exit` trace hooks forward directly to `call_next!` without recorder I/O, `getcwd`, locks, or allocations,
+    installs `ShimState::Disabled`, disables its own auto-propagation, and bypasses its own
+    `stackable-hooks` propagation hooks in-process.
+  - When a traced parent process (with no exec-time veto armed and whose child environment does not
+    arm `AH_SAFETY_EXEC_VETO`) spawns a recognised debugger target path, `stackable-hooks` strips
+    only the command-trace shim's own entry from the child's `LD_PRELOAD` while preserving and
+    continuing to propagate all other enabled shims (including isolation shims). The
+    parent's own exec/wait hooks continue to trace the debugger invocation's `CommandStart` and
+    `CommandEnd`.
+  - Pass-through and preload removal follow recorded session policy only; untrusted child
+    environment variables (such as `RUNNING_UNDER_RR`) are never consulted.
+  - A program can leave the recording this way through its own file name: an executable called `rr`
+    counts as a debugger, whatever it does. A recording is evidence of what a session ran, not a
+    control over it. Refusing a command is the exec-time veto's task (§ 8), and pass-through is never
+    active in a process whose veto is armed.
+- **Veto-armed sessions (`AH_SAFETY_EXEC_VETO` armed in parent or child environment):**
+  - § 8 remains strictly fail-closed: debugger target paths and child environment variables never
+    suppress propagation or the exec-time veto.
+- **Disabled-state `getcwd` avoidance (all modes):**
+  - `emit_exec_command_start` short-circuits before calling `extract_command_info` / `getcwd`
+    whenever pass-through mode is active or no recorder socket is configured.
+- **Verification:** `crates/ah-command-trace-shim/tests/rr_debugger_compat.rs` and
+  `crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs` verify direct and
+  shell-launched `rr record` + `rr replay -a` (in-session and out-of-session portability plus
+  `rr dump -p`), `strace` cleanliness, co-loaded isolation shim preservation across both
+  `LD_PRELOAD` orders and symlinked paths, child-armed veto preservation, small-stack
+  (`PTHREAD_STACK_MIN`) thread execution, untrusted `RUNNING_UNDER_RR=1` non-interference, and § 8
+  veto-armed controls. Because `rr` is not in the default devshell or CI image, real-`rr` and
+  real-`strace` verification runs as a per-landing gate with `AH_REQUIRE_REAL_DEBUGGER_TESTS=1`
+  (which fails loudly instead of skipping if either binary or hardware PMU support is unavailable).
 
 ## Verification Strategy
 

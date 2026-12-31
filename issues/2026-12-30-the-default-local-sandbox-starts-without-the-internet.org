@@ -1,0 +1,67 @@
+#+TITLE: The default local sandbox starts without the internet
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-30
+  :observed_in: agent-harbor =a53b1f24094a=, by reading the code
+  :area: =crates/ah-config-types/src/sandbox.rs=, =crates/ah-config-types/src/sandbox_profiles.rs=, =crates/ah-config-types/src/policy_floor.rs=, =crates/ah-domain-types/src/task.rs=, =crates/ah-rest-server/src/browser_hosts.rs=
+  :END:
+
+* Observed
+
+  With no sandbox setting in any configuration layer and no flag,
+  =ah agent start= and =ah sandbox= start the built-in =local= profile without
+  internet access. =SandboxConfig::effective_allow_network= returns =false= when
+  =allow-network= is unset, and the built-in definition of =local= sets no
+  =network=.
+
+  Surfaces differ: the advanced options in =crates/ah-background/src/view_model.rs=
+  start with the network on, and =ah review= turns it on for its reviewers
+  (=effective_review_allow_network=). The TUI sends an explicit no with every task
+  (=DEFAULT_ALLOW_NETWORK= in =crates/ah-domain-types/src/task.rs=), so its tasks
+  would stay without the network after a change of the profile alone. The session
+  browser reads the stored request (=session_browser_network=), not the resolved
+  profile, so it would be refused in a session that has the network.
+
+* Expected
+
+  =specs/Sandbox-Profiles.md=, "The default sandbox has the internet on" (the
+  operator's decision of 2026-12-04): the built-in =local= profile has the
+  network open, and every surface takes the value from the profile.
+
+* Suggested direction
+
+  - Give the built-in =local= the field =network = "host"=. Leave the default of
+    the field at =none=, so that a profile that does not name it stays closed.
+    Changing =effective_allow_network= alone would open every such profile.
+  - Then follow the callers of =effective_allow_network= that read the
+    =[sandbox]= section without the resolved profile.
+  - Let the TUI and the session browser take the value from the profile.
+  - A profile that only a repository defines and that extends =local= has no
+    network until that question is decided, and still resolves. The checks for
+    untrusted layers compare it with the field defaults, so without a change they
+    would refuse it (=sandbox_untrusted_layer_widens=).
+  - Check that the policy floor, a third-party Extension's limits and
+    =default-tight= still close the network, and that the floor reports the value
+    the launch uses.
+  - =--allow-dynamic-domains= closes everything but the allowed names on Linux. On
+    macOS and Windows, close the network with it or refuse the flag.
+  - Before the default changes, make sure that work on outside input does not get
+    the open profile by omission: a trigger binding or a scheduled task that names
+    no profile runs under =default-tight=, or is refused where the launch cannot
+    run under it.
+  - Remove the ☐ notes that name this gap from the specifications, and look at the
+    default as =Remote-LLM-Proxy-Coverage.md=, =Remote-LLM-Proxy-Launch.md=,
+    =LLM-Request-Capture.md= and the example in =CLI/direct-launchers.md= state it.
+
+* Acceptance
+
+  - With no setting, a launched session connects to a public host. A task created
+    from the TUI, the web UI or the REST API does so too, and so does its browser.
+  - With =--allow-network no=, with =allow-network = false= in =[sandbox]=, and
+    under =default-tight=, it reaches no public host but its model endpoint.
+  - A profile that sets no =network= and extends nothing has none. A repository
+    profile that extends =local= resolves, without the network.
+  - A trigger binding and a scheduled task that name no profile run under
+    =default-tight= or are refused, with a test for each.

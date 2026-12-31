@@ -1351,18 +1351,27 @@ pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
+    manager: Option<Extension<crate::manager_consent::ManagerCaller>>,
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     body_bytes: axum::body::Bytes,
 ) -> ServerResult<(StatusCode, Json<CreateTaskResponse>)> {
     let idempotency_key = idempotency_key_header(&headers)?;
+    let authority = crate::sudo_authority::LaunchAuthority::of_request(
+        &state,
+        &team_ctx,
+        &principal,
+        manager.as_deref(),
+        &headers,
+    )
+    .await?;
     let (status, response) = create_task_from_body(
         state,
         tenant_ctx,
         team_ctx,
         principal,
         &body_bytes,
-        crate::admission::TaskLaunchOrigin::manual(idempotency_key),
+        crate::admission::TaskLaunchOrigin::manual(idempotency_key).asked_by(authority),
     )
     .await?;
     Ok((status, Json(response)))
@@ -1575,11 +1584,13 @@ pub(crate) async fn create_task_from_body(
     // created THERE, through this daemon's connection, before anything is
     // admitted or prepared here; its placement is that server's decision.
     if let Some(server) = crate::fleet_upstream::requested_server(&request.labels) {
+        origin.authority.check_forwarding(&request)?;
         let server = server.to_string();
         return create_task_on_connected_server(&state, &server, request).await;
     }
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
+    refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), request.sudo.as_ref())?;
 
     // ADMISSION (`specs/Execution-Profiles.md` § "Admission"): the request,
     // the execution profile it names and its explicit overrides resolve to one

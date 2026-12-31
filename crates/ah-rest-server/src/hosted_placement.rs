@@ -856,7 +856,8 @@ pub const SDK_TOKEN_ENV: &str = "AH_SDK_TOKEN";
 /// a read-only workspace, the static posture, overlays (writes that do not
 /// reach the host), an executable-mapping restriction (`allow` restricts
 /// nothing), and a named profile (`disabled` asks for no sandbox, so it is
-/// not one).
+/// not one). It also holds `sudo` with allowed commands, which is no
+/// restriction, but which the placed agent would not have either.
 pub fn placed_launch_drops(sandbox: &ah_rest_api_contract::SandboxConfig) -> Option<&'static str> {
     [
         (
@@ -886,6 +887,10 @@ pub fn placed_launch_drops(sandbox: &ah_rest_api_contract::SandboxConfig) -> Opt
         (
             sandbox.profile.as_deref().is_some_and(|profile| profile != "disabled"),
             "sandbox.profile",
+        ),
+        (
+            sandbox.sudo.as_ref().is_some_and(|sudo| sudo.is_armed()),
+            "sandbox.sudo",
         ),
     ]
     .into_iter()
@@ -2831,6 +2836,15 @@ mod tests {
             (
                 one(|s| s.profile = Some("local".to_string())),
                 "sandbox.profile",
+            ),
+            (
+                one(|s| {
+                    s.sudo = Some(ah_config_types::sudo::SudoConfig {
+                        allow_dynamic: Some(true),
+                        ..Default::default()
+                    });
+                }),
+                "sandbox.sudo",
             ),
         ]
     }

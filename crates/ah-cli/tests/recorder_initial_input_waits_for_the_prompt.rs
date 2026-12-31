@@ -56,6 +56,17 @@ fn test_dir(name: &str) -> PathBuf {
 /// Record `script` with `--initial-input`, wait for the recorder to exit,
 /// and return what the script wrote to `received`.
 fn record_with_initial_input(dir: &Path, script: &str, initial_input: &str) -> String {
+    record_agent_with_initial_input(dir, None, script, initial_input)
+}
+
+/// [`record_with_initial_input`], with `script` recorded as the agent
+/// `agent_software`.
+fn record_agent_with_initial_input(
+    dir: &Path,
+    agent_software: Option<&str>,
+    script: &str,
+    initial_input: &str,
+) -> String {
     let script_path = dir.join("agent.sh");
     let received = dir.join("received");
     fs::write(&script_path, script).expect("write the stand-in agent");
@@ -71,6 +82,7 @@ fn record_with_initial_input(dir: &Path, script: &str, initial_input: &str) -> S
             "--initial-input-submit-delay-ms",
             "200",
         ])
+        .args(agent_software.map(|agent| format!("--agent-software={agent}")))
         .arg("--out-file")
         .arg(dir.join("recording.ahr"))
         .arg("--")
@@ -173,4 +185,44 @@ fn the_initial_input_still_reaches_a_program_that_reads_lines() {
     let script = "IFS= read -r line\nprintf '%s' \"$line\" | od -An -tx1 > \"$1\"\n";
     let received = record_with_initial_input(&dir, script, "abc\\r");
     assert_eq!(received, "61 62 63", "see {}", dir.display());
+}
+
+/// How long the stand-in's consent dialog must have had no key before it goes:
+/// longer than the input's delays and the recorder's looks at the screen.
+const DIALOG_DECISECONDS: u32 = 30;
+
+/// An agent that opens on a data-consent dialog gets nothing typed into it
+/// (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs): the input
+/// arrives, text first and then the submit key, once the dialog is gone and
+/// the agent shows its prompt. The dialog is agy's; it writes down every byte
+/// it reads and leaves after a quiet while, as if the person had answered it.
+#[test]
+fn the_initial_input_waits_for_a_data_consent_dialog_to_go() {
+    let dir = test_dir("data-consent-dialog");
+    let into_dialog = dir.join("received.into-dialog");
+    let script = format!(
+        "stty raw -echo\n\
+         stty min 0 time {DIALOG_DECISECONDS}\n\
+         printf '\\033[2J\\033[HTerms of Service & Data Use\\r\\n\\r\\n\
+         \u{20} > [x] Yes, I agree to help improve Antigravity CLI\\r\\n\
+         \u{20}   [Previous]      [Done]\\r\\n\
+         \u{20} Navigate  enter Toggle\\r\\n\\033[?2004h'\n\
+         cat > \"$1.into-dialog\"\n\
+         printf '\\033[2J\\033[H> '\n\
+         stty min 0 time 255\n\
+         dd bs=1 count=4 2>/dev/null | od -An -tx1 > \"$1\"\n"
+    );
+    let received = record_agent_with_initial_input(&dir, Some("agy"), &script, "abc\\r");
+    assert_eq!(
+        fs::read(&into_dialog).expect("the dialog was shown"),
+        b"",
+        "nothing may be typed into the dialog; see {}",
+        dir.display()
+    );
+    assert_eq!(
+        received,
+        "61 62 63 0d",
+        "the input must arrive at the prompt after the dialog; see {}",
+        dir.display()
+    );
 }

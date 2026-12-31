@@ -1814,6 +1814,10 @@ async fn admit_sub_session(
                 // the contraction of a launch from one.
                 recorded_parent_session: None,
                 brings_llm_credential: false,
+                // Its settings are narrowed from its parent's contract.
+                authority: crate::sudo_authority::LaunchAuthority::session(
+                    parent.stored.session_id.clone().unwrap_or_default(),
+                ),
             };
             match crate::admission::admit(&state, &scope, spec).await? {
                 crate::admission::Admission::Prepared(prepared) => {

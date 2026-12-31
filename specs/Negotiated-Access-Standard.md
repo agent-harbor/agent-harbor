@@ -1,6 +1,6 @@
 ---
 title: Negotiated Access Standard
-status: Draft
+status: Approved
 last_updated: 2026-12-01
 ---
 

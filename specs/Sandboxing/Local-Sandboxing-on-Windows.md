@@ -28,7 +28,7 @@
 
 - Keep **debugging enabled by default** for in-sandbox processes only; allow it to be disabled per session.
 
-- Keep **internet egress disabled by default**; no inbound unless explicitly configured.
+- Keep **internet egress enabled in the default `local` profile** ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off) and off in stricter profiles; no inbound unless explicitly configured.
 
 - Prefer a **no-elevation startup path** for the common case. Any privileged work must be pushed into a minimal helper/service that never runs the workload itself.
 
@@ -42,10 +42,10 @@
 
 **Read this before reading any other use of the word "interpose" in the Agent Harbor specs.** The word names two independent things, and conflating them has already produced one wrong architectural conclusion (recorded in `docs/AgentHarborFS-Overhead-Research-Log.md`).
 
-| Axis                                                                             | Flag             | Values                                                                                           | What it selects                                                                                                                |
-| -------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Sandbox isolation mode** — the subject of § 1's "Dual-mode architecture" below | `--sandbox-mode` | `interpose` (default) \| `appcontainer`                                                          | Where the **security boundary** sits: user-mode Detours hooks + Job Objects, or a kernel-enforced AppContainer on top of them. |
-| **AgentHarborFS filesystem transport**                                           | `--fs-snapshots` | `agentharborfs` / `agentharborfs-winfsp` (the Windows default) \| `agentharborfs-interpose` \| … | How **filesystem** calls are mediated: a WinFsp kernel mount, or user-mode hooks plus FD forwarding to a per-session daemon.   |
+| Axis                                                                             | Flag             | Values                                                                                           | What it selects                                                                                                              |
+| -------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| **Sandbox isolation mode** — the subject of § 1's "Dual-mode architecture" below | `--sandbox-mode` | `interpose` (default) \| `appcontainer`                                                          | What the launcher uses: the interpose DLL and a Job Object, or a kernel-enforced AppContainer in addition to them.           |
+| **AgentHarborFS filesystem transport**                                           | `--fs-snapshots` | `agentharborfs` / `agentharborfs-winfsp` (the Windows default) \| `agentharborfs-interpose` \| … | How **filesystem** calls are mediated: a WinFsp kernel mount, or user-mode hooks plus FD forwarding to a per-session daemon. |
 
 The two combine freely. In particular **the default Windows session is `--sandbox-mode interpose` _with the WinFsp filesystem transport_** — so a statement that "interpose mode is the default" is true of the sandbox axis and says nothing about the filesystem axis.
 
@@ -316,22 +316,22 @@ already reported the host's times (the copy-up keeps them since f1cd59f83).
 - it is recorded in § 2.1 as a known limitation, naming the mechanism that would lift it;
 - the work to lift it is tracked.
 
-Today's refusals that meet this bar: children the shim cannot load into (the architecture gate of
+Today's refusals that meet this bar: children built for another architecture (the architecture gate of
 § 5.8, lifted by a shim for that architecture), processes started on the session's behalf by an
 out-of-process broker (§ 2.1, where AppContainer mode is the boundary), and a drive-letter alias in
 the interpose transport, which has no private device map to hold one (§ 2.1).
 
 ### Dual-mode architecture
 
-The Windows local sandbox supports two operational modes **of the sandbox-isolation axis defined in § 1.1** — every "interpose" in this subsection means `--sandbox-mode interpose`, never `--fs-snapshots agentharborfs-interpose`. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; they differ in where the **security boundary** sits.
+The Windows local sandbox supports two operational modes **of the sandbox-isolation axis defined in § 1.1** — every "interpose" in this subsection means `--sandbox-mode interpose`, never `--fs-snapshots agentharborfs-interpose`. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; AppContainer mode adds a per-session AppContainer.
 
 #### Mode A — Interpose mode (default)
 
-The Detours-based interpose DLL is the **primary isolation mechanism** for filesystem, network, and process APIs. Job Objects provide process containment, resource limits, and deterministic teardown. Drive substitution (`DefineDosDevice`) maps a virtual drive letter to the AgentHarborFS overlay branch, and the shim rewrites all covered path operations to that overlay drive. Network hooks enforce connection policy; process hooks filter enumeration and block cross-session signals.
+The Detours-based interpose DLL hooks filesystem, network, and process APIs in the processes it is loaded into. Job Objects provide process containment, resource limits, and deterministic teardown. The network hooks apply the connection policy; the process hooks filter enumeration and refuse to open or terminate processes outside the session.
 
 This mode offers the **best compatibility** with development tools, debuggers, profilers, and native Windows workflows. It does not require AppContainer support and works without elevation. A restricted token with lowered privileges and a low-integrity label can optionally be applied for additional defense-in-depth.
 
-The trade-off is that a sufficiently determined adversary could bypass user-mode hooks by issuing direct `Nt*` syscalls from hand-crafted code. In the intended threat model — containing AI-agent-driven development workflows and their transitive tool dependencies — this is an acceptable posture because the agent orchestrator controls what code is executed and the interpose DLL is injected before the target process runs.
+The hooks run in user mode, inside the process they are loaded into, so code that issues direct `Nt*` syscalls does not go through them.
 
 #### Mode B — AppContainer mode (opt-in, hardened)
 
@@ -341,15 +341,15 @@ This mode is recommended for **high-risk sessions**, CI runners, or environments
 
 #### Mode selection
 
-- `--sandbox-mode interpose` (default): interpose-only isolation
-- `--sandbox-mode appcontainer`: full AppContainer + interpose isolation
+- `--sandbox-mode interpose` (default): the interpose DLL and a Job Object
+- `--sandbox-mode appcontainer`: an AppContainer in addition to them
 - Configuration files can set the default per user, project, or organization
 
 Both modes are valid implementations of the cross-platform sandbox strategy. The project will ship interpose **sandbox** mode first (i.e. `--sandbox-mode interpose`, per § 1.1 — this is not a statement about `--fs-snapshots`) and add AppContainer mode as a hardening layer.
 
 -- Windows mechanisms --
 
-- **Security boundary (interpose mode):** **Job Objects** + **interpose DLL** hooks + optional restricted token. The shim enforces filesystem, network, and process policy at the Win32/NT API level.
+- **Mechanisms (interpose mode):** **Job Objects**, the **interpose DLL** hooks and an optional restricted token. The shim applies filesystem, network, and process policy at the Win32/NT API level.
 
 - **Security boundary (AppContainer mode):** per-session **AppContainer** for legacy/unpackaged apps, launched with `SECURITY_CAPABILITIES`; optional stricter mode when compatibility allows. The kernel enforces the boundary; hooks provide UX.
 
@@ -359,7 +359,7 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - **Dynamic filesystem policy:** supervisor-mediated approvals via the interpose shim and AgentHarborFS control plane.
 
-- **Network isolation (interpose mode):** interpose hooks on `connect`, `bind`, `WSAConnect`, `sendto`, and DNS APIs enforce connection policy directly.
+- **Network policy (interpose mode):** interpose hooks on `connect`, `bind`, `WSAConnect`, `sendto`, and DNS APIs apply the connection policy to the calls that go through them.
 
 - **Network isolation (AppContainer mode):** **Windows Filtering Platform (WFP)** keyed to the per-session AppContainer SID, combined with hook-based bind/connect rewriting for localhost semantics.
 
@@ -371,17 +371,19 @@ Both modes are valid implementations of the cross-platform sandbox strategy. The
 
 - Objective: prevent writes outside approved locations; prevent reads of sensitive data without explicit approval; prevent process and network visibility/collision with the host; contain resource abuse.
 
-- Security boundary:
-  - **Interpose mode:** the interpose DLL hooks all covered Win32 and NT APIs before the target process executes. Combined with a Job Object, optional restricted token, and optional low-integrity label, this provides practical isolation for the intended threat model (AI-agent-driven dev workflows).
+- What each mode uses:
+  - **Interpose mode:** the interpose DLL hooks the covered Win32 and NT APIs before the target process executes. It is used with a Job Object, an optional restricted token, and an optional low-integrity label.
   - **AppContainer mode:** the sandboxed workload runs in a **unique per-session AppContainer** using a **restricted token** at **low integrity**. The AppContainer receives access only to session objects, explicit overlay/mount paths, and broker-approved handles. If a process bypasses hooks and issues direct `Nt*` calls, it still fails to reach real host resources because the AppContainer token has not been granted direct access.
 
 - In AppContainer mode, the sandbox must avoid broad grants such as `ALL APPLICATION PACKAGES`, wide-open named pipes, global loopback exemptions, or persistent ACL edits to user directories. Access should be granted narrowly to the **session AppContainer SID** and only for the lifetime of the session.
 
-### 2.1) Interpose-mode confinement boundary: what a child must satisfy, and the known gaps
+<a id="21-interpose-mode-confinement-boundary-what-a-child-must-satisfy-and-the-known-gaps"></a>
 
-Interpose mode confines a process only if the shim DLL can be **loaded into it** — that is what installs both the API hooks and the § 5.8 per-process device map. Two properties therefore bound what interpose mode can enforce; the sandbox is built to **fail closed** on the first and documents the second as a residual gap.
+### 2.1) Interpose mode: what a child must satisfy, and the known gaps
 
-- **Architecture (enforced, fail-closed).** Windows refuses to load a DLL of a different machine into a process — a 64-bit shim into a WOW64 (x86) process, or an x64 shim into a native ARM64 / ARM64EC one. Such a child would run with neither the hooks nor the device map and could write to the host workspace (a measured escape via `SysWOW64\cmd.exe`; § 5.8). The sandbox **refuses to run any process it cannot inject into**: every creation path it controls creates the child suspended, checks its machine with `IsWow64Process2`, and terminates + fails (`ERROR_NOT_SUPPORTED`) anything that is not the shim's own machine. See § 5.8, "The architecture gate closes that escape by failing closed".
+Interpose mode works on a process only if the shim DLL can be **loaded into it** — that is what installs the API hooks and, where the session has one, the § 5.8 per-process device map. A child can miss that in two ways. The sandbox is built to **fail closed** on the first and documents the second as a residual gap.
+
+- **Architecture (fail-closed).** Windows refuses to load a DLL of a different machine into a process — a 64-bit shim into a WOW64 (x86) process, or an x64 shim into a native ARM64 / ARM64EC one. Such a child would run with neither the hooks nor the device map and could write to the host workspace (a measured escape via `SysWOW64\cmd.exe`; § 5.8). The sandbox **refuses to run a child built for another architecture**: every creation path it controls creates the child suspended, checks its machine with `IsWow64Process2`, and terminates + fails (`ERROR_NOT_SUPPORTED`) anything that is not the shim's own machine. See § 5.8, "The architecture gate closes that escape by failing closed".
 
 - **Same-architecture processes the shim never loads into (residual gap, in reach only of a different mechanism).** The architecture gate cannot help a process that is the _right_ machine but still starts without the DLL:
   - **Cygwin/MSYS2 `fork()`** copies the parent's address space and resumes at the fork-restore point, bypassing Detours' entry-point injection stub, so a forked-but-not-`exec`'d 64-bit child can run unhooked (`crates/agentharborfs-interpose-shim/src/windows/resume_hook.rs`; the `NtResumeThread`-coordinated fix is written but still dead code). Most workloads `fork`+`exec`, and the `exec` goes through the hooked `CreateProcessW` (where the architecture gate also applies); a child that `fork`s and then does real work without `exec` is the uncovered case.
@@ -389,7 +391,7 @@ Interpose mode confines a process only if the shim DLL can be **loaded into it**
   - **Out-of-process activation** (COM local/proxy servers, WMI `Win32_Process.Create`, the Task Scheduler, the service control manager, `ShellExecute` verbs brokered through explorer) asks a broker service to create the process, so the new process is a child of a _different_ parent (`svchost.exe`/`rpcss`, `WmiPrvSE.exe`, the Task Scheduler host, `services.exe`) the shim is not loaded into — it runs unconfined. Unlike the two rows above, the **request originates in the shimmed process** through a small set of client-side APIs, so the sandbox now **fails closed at that chokepoint** rather than treating the whole class as out of scope (measured 2026-09-30: every COM broker below activated for the operator's token, and WMI `Win32_Process.Create` was reachable — `bench/route-probe.ps1`). The gate lives in `crates/agentharborfs-interpose-shim/src/windows/activation_hooks.rs`, with the policy (a broker-CLSID denylist and the broker-CLI basenames) in `ah_win_image::activation_policy`; both are shared and unit-tested:
     - `ole32!CoCreateInstance` / `CoCreateInstanceEx` / `CoGetClassObject` are refused (`E_ACCESSDENIED`) for the WMI locator (`WbemLocator`/`SWbemLocator`), the Task Scheduler (`Schedule.Service`, legacy `CTaskScheduler`), `ShellWindows`, `ShellBrowserWindow`, `Shell.Application`, `MMC20.Application` and `WSMan.Automation` — **independent of `CLSCTX`**, because the WMI/Task-Scheduler/`Shell.Application` proxies are created in-process and only then broker the out-of-process call, so a local-server-bit test would miss them.
     - `ole32!CoGetObject` is refused for the `winmgmts:` and `new:` monikers WSH/PowerShell use to reach the same brokers without an explicit `CoCreateInstance`.
-    - `advapi32!CreateServiceW/A` and `StartServiceW/A` are refused outright (installing/starting a service reaches `services.exe`); and the hooked `CreateProcess*` refuses launching the pure broker CLIs `wmic.exe`/`schtasks.exe`/`sc.exe`/`at.exe` as defense-in-depth.
+    - `advapi32!CreateServiceW/A` and `StartServiceW/A` are refused outright (installing/starting a service reaches `services.exe`); and the hooked `CreateProcess*` also refuses launching the pure broker CLIs `wmic.exe`/`schtasks.exe`/`sc.exe`/`at.exe`.
 
     This is toolchain-safe: MSYS2, git, gcc, cargo and node never create these classes or services, and only these specific classes/executables are touched (all other COM, in-proc or out, passes through). **There is no opt-out.** The refusals are unconditional and read no environment variable or other in-process setting (see "Shim policy comes from the launcher" below). Pinned by `e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside`, which sets `AGENTHARBORFS_INTERPOSE_BROKER_POLICY=0` for the sandbox, for the process itself and for its child and requires every activation to be refused.
 
@@ -398,13 +400,13 @@ Interpose mode confines a process only if the shim DLL can be **loaded into it**
     - A **restricted / lowered-integrity token** (§ 4.2) on the interpose-mode workload narrows what any brokered child can touch even without AppContainer.
     - A **job object with `JOB_OBJECT_UILIMIT_HANDLES`** (and the other `UILIMIT_*` restrictions) blocks the USER-handle/shatter and clipboard vectors that some `ShellWindows`/DDE brokering relies on; note that a job object bounds process _lifetime_ for the session cohort (§ 4.3) but does **not** by itself confine a process the broker parents outside the job.
 
-  The first two rows' gaps are the direct-`Nt*`/unhooked-code residue already acknowledged in § 1 and § 2's boundary statement; the kernel-enforced answer to all three is AppContainer mode (§ 2, § 18), not the interpose hooks.
+  The first two rows' gaps are the direct-`Nt*`/unhooked-code residue already acknowledged in § 1 and § 2; the kernel-enforced answer to all three is AppContainer mode (§ 2, § 18), not the interpose hooks.
 
 - **Shim policy comes from the launcher (enforced, fail-closed).** Every environment variable is controlled by the sandboxed process itself: it can set one for itself, or for any child it spawns, so a policy read from the environment is a one-line escape. Every setting that bounds a shimmed process, the blacklist, the writable carve-outs, the overlay list, the device-map directory and the broker policy, therefore reaches each shim from the launcher's trusted configuration for the session, written at injection time where sandboxed code cannot rewrite it. A child's shim reads that session configuration, never its parent's environment, so a process cannot weaken the policy of its children. A shim that finds no configuration for its session refuses to run the process. A debugging opt-out, if ever needed, is part of that configuration too.
 
 - **Drive-letter aliases without the § 5.8 device map (refused, a limitation of that posture).** A `subst`, `DefineDosDevice` or drive-letter `NtCreateSymbolicLinkObject` inside the sandbox is virtualized as a session-owned entry in the private device map (§ 5.8, "Drive-letter aliases defined in the session"). The interpose transport has **no** private device map, so there is nowhere private to put one: unhooked, `DefineDosDevice` is serviced by CSRSS in the caller's logon-session map — the host's. There the shim refuses the request with `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`, as it does for a drive-letter link in any host DOS-device directory (`\GLOBAL??`, a logon session's) in every posture, and for the letters the session itself depends on (its workspace and backstore drives and every drive § 5.8 redirects). Pinned by `e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map`.
 
-- **A path through an alias is classified by what the alias names when the path is classified (residual race).** The shim resolves an alias before it classifies a path (§ 5.11) and passes the caller's own spelling to the real call, which the kernel resolves again. A process that redefines the letter between the two — a race between two sandboxed processes, under their own control — makes the open reach the new target under the old class. Under the § 5.8 map the open still resolves through the session's map, so the workspace stays the branch and a redirected drive stays served by the adapter, which enforces the blacklist itself; what the race can reach is an un-redirected drive, as an unhooked access can (§ 1, § 2's boundary statement). The same window exists for a link swapped below a carve-out (§ 5.11, "Links in a writable carve-out"). The kernel-enforced answer is AppContainer mode.
+- **A path through an alias is classified by what the alias names when the path is classified (residual race).** The shim resolves an alias before it classifies a path (§ 5.11) and passes the caller's own spelling to the real call, which the kernel resolves again. A process that redefines the letter between the two — a race between two sandboxed processes, under their own control — makes the open reach the new target under the old class. Under the § 5.8 map the open still resolves through the session's map, so the workspace stays the branch and a redirected drive stays served by the adapter, which enforces the blacklist itself; what the race can reach is an un-redirected drive, as an unhooked access can (§ 1, § 2). The same window exists for a link swapped below a carve-out (§ 5.11, "Links in a writable carve-out"). The kernel-enforced answer is AppContainer mode.
 
 ---
 
@@ -439,7 +441,7 @@ Windows has no PID namespaces, mount namespaces, or general-purpose unprivileged
 
 ### 4.1 Per-session AppContainer (kernel security boundary — AppContainer mode only)
 
-- In AppContainer mode, every sandbox session creates or reuses a **unique AppContainer profile** named with the session ID. In interpose mode, this section does not apply; isolation is provided by the interpose DLL and Job Object.
+- In AppContainer mode, every sandbox session creates or reuses a **unique AppContainer profile** named with the session ID. In interpose mode, this section does not apply.
 
 - The launcher derives the AppContainer SID and starts the workload with `SECURITY_CAPABILITIES` attached through `STARTUPINFOEX` / `UpdateProcThreadAttribute`.
 
@@ -530,10 +532,9 @@ resolves `ping`.
 - Every sandbox process object is created with a DACL that grants debug/terminate/query rights to:
   - the launching user (as needed)
   - **AppContainer mode:** the **session AppContainer SID**
-  - **Interpose mode:** the session's Job Object identity (processes outside the Job cannot open session processes due to DACL restrictions)
   - the sandbox supervisor/service if required for teardown
 
-- In AppContainer mode, each session uses a **different AppContainer SID**, so same-session debugging is allowed while cross-session access is denied by the kernel even if a caller bypasses the shim. In interpose mode, process DACLs provide defense-in-depth alongside the hook-based filtering.
+- In AppContainer mode, each session uses a **different AppContainer SID**, so same-session debugging is allowed while cross-session access is denied by the kernel even if a caller bypasses the shim.
 
 ---
 
@@ -682,7 +683,7 @@ The shim and AgentHarborFS server must canonicalize these consistently before po
 
 **8.3 short names (implemented 2026-09-24; the rule lives in `crates/ah-win-short-names`, the in-sandbox oracle in `crates/agentharborfs-interpose-shim/src/windows/short_names.rs`).** Every root the shim classifies against — workspace, backstore, overlay caches, blacklist, carve-outs — is compared in its long spelling, and a path component is resolved only where it could make a difference: the preceding components already name a root's first components, the component differs from the root's, and it is shaped like an 8.3 name. The question asked is "what is this root component's DOS alias?", asked of the **host** volume (a redirected drive is respelled to its pre-redirect volume-GUID name, never resolved through the § 5.8 device map) and cached per process. That covers auto-generated aliases (every NTFS/FAT-generated one contains `~`) and administrator-assigned custom ones alike; a root component that did not exist when first asked about is asked again for a `~` spelling, and one whose parent cannot be listed is compared by file identity. The blacklist, carve-out and overlay tests apply to that spelling as well as to the caller's raw one — before this they compared the raw spelling only, and a native Win32 reader printed a blacklisted file through its short spelling (`e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones`). Junctions, symbolic links, hard links and trailing-dot/space stripping are other aliasing mechanisms and are not resolved by this rule.
 
-The WinFsp adapter applies the **same rule, from the same crate,** before its own § 5.2 enforcement (`deny_if_blacklisted`, `deny_if_readonly_write`, the writable-carve-out test): every classification goes through `AgentHarborFsWinFsp::classify_for_branch`, which resolves the host path against the branch's policy roots with a direct host oracle (the adapter runs outside the sandbox, so its drive letters are the host's) and only then calls the lexical `FsCore` classifier. The shim is the first line; the adapter is defence in depth for whatever reaches the volume without it — the kernel's image loads, loader activity before the shim is attached, processes it cannot be injected into, a future hook gap. Before this the adapter compared the lexical path, so a short spelling of a blacklisted file was `ReadOnlyPassthrough` there and was re-opened on the host for any such caller. Only the classification uses the resolved spelling; the path an open is performed on is never rewritten. Pinned without any shim in the path by `short_spellings_of_blacklisted_paths_are_denied_without_the_shim` (`crates/agentharborfs-winfsp-host/src/main.rs`).
+The WinFsp adapter applies the **same rule, from the same crate,** before its own § 5.2 enforcement (`deny_if_blacklisted`, `deny_if_readonly_write`, the writable-carve-out test): every classification goes through `AgentHarborFsWinFsp::classify_for_branch`, which resolves the host path against the branch's policy roots with a direct host oracle (the adapter runs outside the sandbox, so its drive letters are the host's) and only then calls the lexical `FsCore` classifier. The shim classifies first; the adapter classifies whatever reaches the volume without it — the kernel's image loads, loader activity before the shim is attached, processes it cannot be injected into, a future hook gap. Before this the adapter compared the lexical path, so a short spelling of a blacklisted file was `ReadOnlyPassthrough` there and was re-opened on the host for any such caller. Only the classification uses the resolved spelling; the path an open is performed on is never rewritten. Pinned without any shim in the path by `short_spellings_of_blacklisted_paths_are_denied_without_the_shim` (`crates/agentharborfs-winfsp-host/src/main.rs`).
 
 **Reserved DOS device names (2026-09-24).** A name the Win32 layer opens as a device must be passed to the real API, and a name it opens as a file must be mediated; both directions matter, because passing a file through is a write the sandbox does not see. The shim decides by asking the OS's own DOS-path parser, `RtlIsDosDeviceName_U` — the function `RtlDosPathNameToNtPathName_U` consults when `CreateFileW` converts a path — rather than by matching the documented name list ([Naming Files, Paths, and Namespaces](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions): `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `COM`/`LPT` + `¹²³`; plus the console names `CONIN$`/`CONOUT$` from [`CreateFileW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#consoles)). The list is not a fixed function of the name: on Windows 11 (measured on 26200) `nul.txt`, `con.txt` and `com1.log` are ordinary files, `CON`/`COM1` are devices only as a bare name, `NUL` is one in every directory, `COM0`/`LPT0` are not devices, and trailing dots, spaces and a trailing `:` are ignored. The shim used to follow the documented "`NUL.txt` is equivalent to `NUL`" rule and did not know `CONIN$`/`CONOUT$`, so with the § 5.8 net off a workspace `nul.txt` was written to the host, and MSYS2 `git`'s `CONOUT$` became a failed daemon open of `<cwd>\CONOUT$`. `\\?\` and `\??\` paths bypass Win32 parsing, so under them only a single component (`\??\nul`, `\\.\CONOUT$`) names the device. Pinned by the shim's reserved-name unit tests — which check each name against what `CreateFileW` actually does on the running system — and by `e2e_windows_sandbox_interpose_reserved_stem_files_stay_in_the_overlay`.
 
@@ -723,7 +724,7 @@ The same regression-detection shape exists on Linux (`crates/ah-cli/tests/sandbo
 > forwarded a read-only handle to the lower file, and an open that may write is
 > copied up in the daemon with no size limit.
 
-**`subst` is NOT the primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook coverage is.** Every path-level Win32/NT call in the sandboxed child is intercepted and forwarded to the AgentHarborFS daemon (see `AgentHarborFS.md`:127-134 and `Windows-FS-Hooks.md`). If `subst` were the primary mechanism, we would be in **WinFsp mode** (`--fs-snapshots agentharborfs` on Windows), where the WinFsp adapter is the kernel-enforced mount and the substituted drive letter is the actual data path.
+**In `agentharborfs-interpose` mode the data path is the shim, not `subst`.** The shim forwards the path-level Win32/NT calls of a process it is loaded into to the AgentHarborFS daemon (see `AgentHarborFS.md`:127-134 and `Windows-FS-Hooks.md`). In **WinFsp mode** (`--fs-snapshots agentharborfs` on Windows) the WinFsp adapter serves the mount and the substituted drive letter is the data path.
 
 The interpose transport installs no device map and mounts no volume. The shim's hooks are its only mechanism, as on Linux and macOS. The per-process device map below belongs to the WinFsp transport, where it is the data path.
 
@@ -731,7 +732,7 @@ The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_
 
 - **The mount the launcher waits for is the mount it started.** Whoever starts an `agentharborfs-winfsp-host` — the provider for the shared per-user mount, or a test for a dedicated drive letter — reports it ready only when the host at the mount point identifies itself with the pid and the 128-bit instance nonce it was started with, never on the mere presence of `<mount>\.agentharborfs\control`; a host that cannot have its mount point exits at once with code 17. A dedicated mount whose letter turns out to be another host's fails as `MountPointInUse` (the free-letter helper then tries the next letter) instead of carrying the session's workload through a mount another process owns; the shared mount, a rendezvous by design, reuses whichever host won. Contract and verdict table: [AgentHarborFS-WinFsp-Adapter.md](../AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md) § "Host Startup and Readiness".
 - **Every redirected drive is served as itself.** The map covers multi-drive scope: besides the workspace's drive it redirects every drive a session's `--mount-rw`, `--overlay` or `--blacklist` roots are on, so their classes are enforced by the AgentHarborFS adapter for every process the map binds, hooked or not (the WinFsp transport has no other enforcement). The workspace's drive points at the branch root, `<mount>\branches\<id>`, which is shaped like that drive (`AgentHarborFS-Per-process-FS-mounts.md` § "Drive-Shaped Branch Layout"). Every other drive `<L>:` points at the branch's **view of that drive**, `<mount>\branches\<id>@<L>`: each path under it is the host path on `<L>:` itself, classified by the session's policy like any passthrough — a carve-out is written on the host, a blacklisted root is denied, everything else is read-only passthrough (§ 5.2), the operating system's image directories included (§ 5.9). There is no overlay on such a drive; the workspace is not on it. The view of the workspace's own drive through `@<L>` resolves to nothing, because it would serve the host workspace past the overlay; so does the view of a branch that does not exist. Until 2026-10-03 every drive pointed at the branch root, whose passthrough goes to the **workspace's** drive: with the workspace on `D:` and a carve-out on `C:`, `C:\Windows\System32\…` resolved to `D:\Windows\System32\…`, and no process could start in such a session (`STATUS_DLL_NOT_FOUND`). Implementation: `build_winfsp_overlay_device_map` (`crates/ah-cli/src/sandbox.rs`), `agentharborfs_core::config::other_drive_view_name`, and `PassthroughDrive` in `crates/agentharborfs-winfsp-host`. Regression coverage: `e2e_windows_sandbox_roots_on_two_drives_run_like_one` (both transports, the workspace on either drive, a `cmd.exe` top-level program) and `e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives`; unit tests `every_redirected_drive_is_pointed_at_a_view_of_itself`, `a_second_drive_is_passed_through_to_itself_under_the_branch_policy`, `other_drive_view_is_passthrough_on_that_drive`.
-- **The interpose transport has one line of defence: hook coverage.** A process the shim does not load into is refused, not run (the architecture gate; a Cygwin-forked child the parent's `CreateProcess*` hook cannot inject, whose `fork` then fails with `EAGAIN`, WA3d). A coverage gap is therefore a defect in the transport, not something a WinFsp mount absorbs. `AGENTHARBORFS_INTERPOSE_SAFETY_NET` and `InterposeConfig::safety_net_subst` are retired.
+- **The interpose transport works through the shim alone.** The launcher and the shim's `CreateProcess*` hooks refuse to run a child built for another architecture (the architecture gate). A missing hook is therefore a defect in the transport; no WinFsp mount serves that call. `AGENTHARBORFS_INTERPOSE_SAFETY_NET` and `InterposeConfig::safety_net_subst` are retired.
 - **Lifecycle:** the device map is per-process. It's installed via `NtSetInformationProcess(ProcessDeviceMap)` on the suspended child handle before `ResumeThread`, and dies with the child — no explicit teardown is required.
 - **Drive-letter aliases defined in the session (Windows-Sandbox-Transparency M5, § 1.2).** A `subst`, a `DefineDosDevice` or a drive-letter `NtCreateSymbolicLinkObject` inside the sandbox becomes an entry in this private directory, owned by the **session**: it stays usable after the process that defined it exits, as a `subst` drive does on a normal system, it is visible to every process of the session (they all bind this directory) and to nothing else, it never reaches the host's device map, and it is removed at teardown.
   - **Who owns it.** A symbolic link in an object directory is a temporary object (a permanent one needs `SeCreatePermanentPrivilege`), named for as long as some handle to it is open — the rule `DeviceMapHandles` documents for the launcher's own entries. So the launcher owns aliases the same way: `run_in_job_object_with_dlls_and_device_map` starts a small **alias broker** (`crates/ah-sandbox-windows/src/drive_alias_broker.rs`) beside the private directory and keeps it, like `_device_map_guards`, until the job has drained. The broker creates each alias with the primitive the launcher uses for its own entries and holds the handle until the alias is removed or the session ends, when dropping it unlinks every alias. A sandboxed process asks it over a named pipe published in `AGENTHARBORFS_DEVICE_MAP_ALIAS_PIPE` (propagated like the directory, below); the broker serves only processes in the session's job object (`GetNamedPipeClientProcessId` + `IsProcessInJob`). The request and its encoding are `ah_win_device_map::alias`.
@@ -830,17 +831,17 @@ The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_
 
 - **The directory name must survive every spawn path.** MSYS2 builds a Cygwin child's environment block itself and drops variables it does not know, so `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` is re-injected by the shim's `CreateProcess*` hooks along with the rest of `process_hooks::PROPAGATED_ENV_VARS`. Until 2026-09-23 it was not on that list, and every MSYS2 program run by a shell in the sandbox (700 of 6 034 shim instances in a Nim bootstrap) started with no directory to bind and was outside the net. Each shim now logs `device-map status pid=… status=bound|failed|not-configured`; `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified` asserts every shimmed process reports `bound`.
 - **Residual limit, stated plainly:** because the per-process bind is performed by the shim, safety-net coverage equals shim-_injection_ coverage, not shim-_hook_ coverage. That is still the property the safety net is for — it fails closed for a process whose DLL loaded but whose syscall was not hooked — but a process the shim never loads into is covered by neither mechanism. **That includes every process of a different architecture from the shim**, because Windows cannot load a DLL of one machine into a process of another: an x64 shim cannot inject into a WOW64 (x86) process, nor into a native ARM64 / ARM64EC one. Every x64 Windows ships 32-bit `cmd.exe`, `powershell.exe` and friends in `SysWOW64`, so this was a one-command escape: measured 2026-09-24, `SysWOW64\cmd.exe /c "echo x> leak32.txt"` run from the sandboxed shell wrote `leak32.txt` to the **host** workspace with the net on and off alike (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-24 (later), § 4). Windows offers no unelevated way to _confine_ such a process: the only device map a whole process tree inherits is the per-logon-session DosDevices directory, which would require a new logon session (`SeTcbPrivilege` / credentials, unavailable per section 10) or mutating the operator's own session directory and thereby their machine's drive letters.
-- **The architecture gate closes that escape by failing closed (2026-09-25).** Because a process the shim cannot be injected into cannot be confined, it is **not allowed to run**. Every process-creation path the sandbox controls creates the child **suspended**, determines the machine it will actually execute as with `IsWow64Process2` (authoritative for WOW64 and ARM64 x64-emulation alike), and — unless that machine is the shim's own — terminates the suspended child before it runs and fails the creation with `ERROR_NOT_SUPPORTED` plus a log line naming the image and the machine. The predicate is machine-exact (an ARM64 image is refused by an x64 build even though both are 64-bit) and fails closed on an undetermined query; it is the platform-neutral `ah_win_image::pe_arch::running_process_confinability`, shared by both enforcers and unit-tested there.
+- **The architecture gate closes that escape by failing closed (2026-09-25).** Because the shim cannot be loaded into such a process, it is **not allowed to run**. Every process-creation path the sandbox controls creates the child **suspended**, determines the machine it will actually execute as with `IsWow64Process2` (authoritative for WOW64 and ARM64 x64-emulation alike), and — unless that machine is the shim's own — terminates the suspended child before it runs and fails the creation with `ERROR_NOT_SUPPORTED` plus a log line naming the image and the machine. The predicate is machine-exact (an ARM64 image is refused by an x64 build even though both are 64-bit) and fails closed on an undetermined query; it is the platform-neutral `ah_win_image::pe_arch::running_process_confinability`, shared by both enforcers and unit-tested there.
   - **In the shim** (`crates/agentharborfs-interpose-shim/src/windows/process_hooks.rs`, `process_arch.rs`): the `CreateProcessW/A` and `CreateProcessAsUserW/A` hooks force `CREATE_SUSPENDED` (preserving the caller's own intent so a legitimately-suspended launch is left suspended), gate the created child, and resume it only if confinable. This covers every descendant spawn that reaches a Win32 `CreateProcess*` — including the MSYS2/Cygwin `exec` path, through which the measured `SysWOW64\cmd.exe` escape ran (confirmed in the shim's own `CreateProcessW` log).
   - **In the launcher** (`crates/ah-sandbox-windows/src/child_arch.rs`, applied in `run_in_job_object_with_dlls_and_device_map` and `launcher.rs`): the first sandboxed process is gated the same way after its suspended creation and before `ResumeThread`. `ah-cli` additionally resolves 32-bit launcher stubs to their 64-bit target and refuses a foreign top-level program up front (`resolve_unhookable_launcher_stub`, `sandbox_shim_injection_blocker`).
   - Regression tests: `e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked` (net ON and OFF — proven to leak with the pre-fix shim, refused with the fix); the unit tests in `ah_win_image::pe_arch` and the shim's `process_arch`.
   - **Known gaps that remain (in reach only of a different mechanism):** see the threat-model note in § 2.1 below. The proper _confinement_ of a foreign-architecture child — a 32-bit shim build with cross-bitness injection — is assessed in the research log (2026-09-25) and not implemented; fail-closed refusal is the shipped behaviour.
 
-**Out-of-process activation brokers are gated at the client chokepoint (2026-09-30).** The architecture gate above covers children the sandboxed process creates directly; it does nothing for a process a **broker** creates on the caller's behalf (COM local/proxy servers, WMI `Win32_Process.Create`, the Task Scheduler, the SCM, explorer-brokered `ShellExecute`), because that process is parented by `svchost`/`WmiPrvSE`/`services` — never shimmed, never device-map-bound, so it writes straight to the host. The request originates in the shimmed process through a small set of client-side APIs, so the shim now **refuses it there**: `CoCreateInstance`/`CoCreateInstanceEx`/`CoGetClassObject` for a denylisted broker CLSID (WMI locator, Task Scheduler, `ShellWindows`/`ShellBrowserWindow`/`Shell.Application`/`MMC20.Application`/`WSMan.Automation`) return `E_ACCESSDENIED`; `CoGetObject` refuses `winmgmts:`/`new:` monikers; `CreateServiceW/A` and `StartServiceW/A` are refused; and `CreateProcess*` of `wmic.exe`/`schtasks.exe`/`sc.exe`/`at.exe` is refused as defense-in-depth. The verdict is `CLSCTX`-independent (the WMI/Task-Scheduler/`Shell.Application` proxies activate in-process, so a local-server-bit test would miss them) and only these specific classes/executables are touched, so real toolchains (MSYS2, git, gcc, cargo, node) are unaffected. Implementation: `crates/agentharborfs-interpose-shim/src/windows/activation_hooks.rs` and `process_hooks.rs`, policy in `ah_win_image::activation_policy` (shared, unit-tested). It is unconditional — no environment variable or other state the sandboxed code controls can disable it (see § 2.1). What a user-mode hook cannot close — a hand-rolled DCOM/RPC request to a broker, the MI/WSMan WMI path, or an activation from an already-unshimmed process — is documented in § 2.1 with the AppContainer / restricted-token / job-object-`UILIMIT` mitigations. Regression tests: `e2e_windows_sandbox_interpose_wmi_process_create_is_refused_not_leaked` (host-write escape, proven to leak with the pre-fix shim), `e2e_windows_sandbox_interpose_com_broker_activation_is_refused`, `e2e_windows_sandbox_interpose_broker_launcher_process_is_refused` and `e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside` in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, plus the `ah_win_image::activation_policy` unit tests.
+**Out-of-process activation brokers are gated at the client chokepoint (2026-09-30).** The architecture gate above covers children the sandboxed process creates directly; it does nothing for a process a **broker** creates on the caller's behalf (COM local/proxy servers, WMI `Win32_Process.Create`, the Task Scheduler, the SCM, explorer-brokered `ShellExecute`), because that process is parented by `svchost`/`WmiPrvSE`/`services` — never shimmed, never device-map-bound, so it writes straight to the host. The request originates in the shimmed process through a small set of client-side APIs, so the shim now **refuses it there**: `CoCreateInstance`/`CoCreateInstanceEx`/`CoGetClassObject` for a denylisted broker CLSID (WMI locator, Task Scheduler, `ShellWindows`/`ShellBrowserWindow`/`Shell.Application`/`MMC20.Application`/`WSMan.Automation`) return `E_ACCESSDENIED`; `CoGetObject` refuses `winmgmts:`/`new:` monikers; `CreateServiceW/A` and `StartServiceW/A` are refused; and `CreateProcess*` of `wmic.exe`/`schtasks.exe`/`sc.exe`/`at.exe` is refused too. The verdict is `CLSCTX`-independent (the WMI/Task-Scheduler/`Shell.Application` proxies activate in-process, so a local-server-bit test would miss them) and only these specific classes/executables are touched, so real toolchains (MSYS2, git, gcc, cargo, node) are unaffected. Implementation: `crates/agentharborfs-interpose-shim/src/windows/activation_hooks.rs` and `process_hooks.rs`, policy in `ah_win_image::activation_policy` (shared, unit-tested). It is unconditional — no environment variable or other state the sandboxed code controls can disable it (see § 2.1). What a user-mode hook cannot close — a hand-rolled DCOM/RPC request to a broker, the MI/WSMan WMI path, or an activation from an already-unshimmed process — is documented in § 2.1 with the AppContainer / restricted-token / job-object-`UILIMIT` mitigations. Regression tests: `e2e_windows_sandbox_interpose_wmi_process_create_is_refused_not_leaked` (host-write escape, proven to leak with the pre-fix shim), `e2e_windows_sandbox_interpose_com_broker_activation_is_refused`, `e2e_windows_sandbox_interpose_broker_launcher_process_is_refused` and `e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside` in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, plus the `ah_win_image::activation_policy` unit tests.
 
 The M4 verification tests live alongside the M3 leak tests:
 
-- `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` — proves the shim's hook coverage alone is sufficient (the safety net does not mask hook regressions when disabled).
+- `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` — runs the leak-test workload on the hooks alone (the safety net does not mask hook regressions when disabled).
 - `e2e_windows_sandbox_interpose_safety_net_catches_hook_gap` — proves the device-map primitive returns path-not-found when an unhooked child reaches for the substituted drive.
 - `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely` — proves the mount follows the map: zero adapter operations with the net off, pass-through-dominated traffic with it on, both measured in one run against one dedicated host.
 
@@ -911,7 +912,7 @@ a user-mode filesystem round-trip.
 
 None of that is the price of isolation. Read-only passthrough is by definition
 traffic the sandbox has decided **not** to mediate, and in interpose mode the
-safety net is defense in depth, not the mechanism (§5.8, first paragraph). And
+safety net is not the data path (§5.8, first paragraph). And
 the total cost is large: a Nim `csources_v3` build spawns on the order of a
 thousand compiler / assembler / linker processes, each loading its image, its
 DLLs and its headers from a toolchain directory that happens to live on the
@@ -981,7 +982,7 @@ shim mediates or the class it classifies and releases. It is paid by routing an
 entire drive letter through a user-mode filesystem, and the majority of the
 resulting operations are ones no path hook can see. Recovering it requires changing the
 redirect's **scope or target** — a DOS device map cannot express a subtree, so
-defense-in-depth for the workspace subtree currently costs a 3x tax on the whole
+the safety net for the workspace subtree currently costs a 3x tax on the whole
 drive — or making the branch's `BranchPassthrough` per-operation cost an order
 of magnitude cheaper. Respelling the subset the shim can rewrite is correct, but
 it is not that fix.
@@ -1279,7 +1280,7 @@ link on the host — and name the workspace or a blacklisted file through it.
 Every access through it is classified by the resolved target, per § 5.6's
 precedent (commit `0b86e605f`) in both the shim and the adapter:
 
-- **Shim, first line.** The `CreateSymbolicLinkW` hook and the
+- **Shim.** The `CreateSymbolicLinkW` hook and the
   `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
   `kernel32!DeviceIoControl` and `mklink /J` lower to) let a link in a
   writable carve-out be created on the host, and the classifier follows the
@@ -1290,15 +1291,15 @@ precedent (commit `0b86e605f`) in both the shim and the adapter:
   `FSCTL_SET_REPARSE_POINT` — is not this vector: it is a link node in the
   branch and never a reparse point on the backstore (see "Links created in the
   workspace" below).
-- **Daemon + adapter, defence in depth.** `FsCore::classify_path`
+- **Daemon + adapter.** `FsCore::classify_path`
   canonicalises a symlink target for the blacklist in interpose mode and
   reclassifies a resolved target that lands in the **workspace** (routing the
   access through the overlay instead of the host). The WinFsp adapter's
   `classify_for_branch` resolves reparse points (`resolve_reparse_target`,
   `std::fs::canonicalize`) before its own § 5.2 enforcement, for the
-  lexically-outside classes that could hide one — the same
-  first-line-shim / defence-in-depth-adapter split the 8.3 short-name rule
-  uses. This covers a host-placed reparse point and any future hook gap. It
+  lexically-outside classes that could hide one — the same split between
+  the shim and the adapter that the 8.3 short-name rule uses. This covers a
+  host-placed reparse point. It
   resolves the links in a path's **parent** and classifies a link at the final
   component where the link is: every operation that reaches the adapter on a
   final link is an operation on the link itself, because an access that
@@ -1315,7 +1316,7 @@ can be created in a carve-out in both § 5.8 postures and the resolution above
 
 Regression coverage: unit tests in the shim's `windows/mod.rs`
 (`dealias_*`, `link_target_absolute`, `reparse_substitute_name`) and
-`ah_win_device_map::alias::drive_letter_of_device_name`; defence-in-depth unit tests with real `mklink /J`
+`ah_win_device_map::alias::drive_letter_of_device_name`; adapter unit tests with real `mklink /J`
 junctions,
 `junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim`
 (adapter) and
@@ -1657,9 +1658,9 @@ its host junction back — each proven to fail before this change.
 
 ### 7.1 Baseline networking policy
 
-- **Default:** no egress, no inbound.
+- **Default (`local` profile):** egress, no inbound ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has no egress).
 
-- The per-session AppContainer receives **no network capability** by default.
+- **Without the network:** no egress, no inbound. The per-session AppContainer receives **no network capability**.
 
 - WFP installs per-session rules keyed to the session AppContainer SID at least at:
   - `ALE_RESOURCE_ASSIGNMENT` (bind/resource allocation)
@@ -1842,7 +1843,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
 - **Defaults:**
   - Mode = **Secure-Dynamic**
   - Debugging = **enabled** (same-session only)
-  - Internet egress = **disabled**
+  - Internet egress = **enabled** in the `local` profile (☐ the code still has it disabled)
   - Containers/VMs = **enabled**
   - Localhost strategy = **fail with error**
   - AppContainer mode = **standard AppContainer**
@@ -1883,7 +1884,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
   - cross-session and host process manipulation fails even if direct `Nt*` APIs are used
 
 - Networking isolation verified:
-  - default no egress/no inbound
+  - without the network, no egress/no inbound
   - `--allow-network` enables outbound only under policy
   - localhost strategies behave as configured and avoid port collisions
 
@@ -1981,7 +1982,7 @@ Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` 
 
 - The rewrite library is the developer-illusion layer for localhost semantics.
 
-- Default behavior:
+- Behavior without the network:
   - no network capability in AppContainer
   - WFP denies outbound and inbound
 

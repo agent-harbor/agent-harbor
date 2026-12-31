@@ -16663,6 +16663,21 @@
           },
           {
             "type": "object",
+            "description": "Admission accepted it from whoever asked: a person who may publish it,\nor a session whose own contract has it. Beside the field's other origins.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "accepted"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The schema default.",
             "required": [
               "kind"

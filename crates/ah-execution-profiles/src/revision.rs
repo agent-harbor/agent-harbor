@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::contract::ResolvedExecutionContract;
 use crate::rules::GRANT_FIELDS;
+use crate::sudo_origin::{SudoOrigins, origins_to_record};
 
 /// The pins a revision records next to its fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,10 @@ pub struct RevisionPins {
     /// The sandbox profile and its normalized revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_profile: Option<PinnedSandbox>,
+    /// The layers that `sudo` and `sandbox.sudo` came from, when the revision
+    /// arms the sudo broker ([`crate::sudo_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudo_origins: Option<SudoOrigins>,
 }
 
 /// A sandbox profile pin.
@@ -158,6 +163,10 @@ pub fn normalize_revision(
                 contract.origins().remove("sandbox-profile").unwrap_or_default(),
             )),
         }
+    }
+    match origins_to_record(contract, &body) {
+        Ok(origins) => pins.sudo_origins = origins,
+        Err(refusals) => errors.extend(refusals),
     }
     if !errors.is_empty() {
         return Err(errors);

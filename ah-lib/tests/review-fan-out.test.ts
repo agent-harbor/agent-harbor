@@ -44,6 +44,7 @@ import {
   reviewerBranch,
   runReviewFanOut,
   runSchemaGate,
+  useHandedOverOverlay,
   type ReviewerPlan,
 } from '../loops/review-fan-out.js';
 import {
@@ -953,5 +954,36 @@ describe('the review loop', () => {
     const finished = events(eventsFile).find(event => event.event === 'finished')!;
     expect((finished.phases as Record<string, string>).collection).toBe('failed');
     expect(printed.join('\n')).toContain('reviewer work was not collected');
+  });
+});
+
+describe('the overlay ah review hands over', () => {
+  it('is where the prompts come from, by its absolute path only, and nothing else is', () => {
+    const saved = process.env.AH_LIB_OVERLAY_DIR;
+    const named = path.join(os.tmpdir(), 'named-overlay');
+    try {
+      delete process.env.AH_LIB_OVERLAY_DIR;
+      useHandedOverOverlay(['codebase', `--ah-lib-overlay=${named}`]);
+      expect(process.env.AH_LIB_OVERLAY_DIR).toBe(named);
+
+      // A relative one would name a directory in the checkout under review.
+      delete process.env.AH_LIB_OVERLAY_DIR;
+      useHandedOverOverlay(['codebase', '--ah-lib-overlay=.ah/ah-lib-overlay']);
+      expect(process.env.AH_LIB_OVERLAY_DIR).toBeUndefined();
+
+      // With none handed over, one this process inherited is not used.
+      process.env.AH_LIB_OVERLAY_DIR = path.join(os.tmpdir(), 'inherited-overlay');
+      useHandedOverOverlay(['codebase']);
+      expect(process.env.AH_LIB_OVERLAY_DIR).toBeUndefined();
+
+      // A later call with an argument vector a project loop built keeps what
+      // the first one decided.
+      process.env.AH_LIB_OVERLAY_DIR = named;
+      useHandedOverOverlay(['codebase'], false);
+      expect(process.env.AH_LIB_OVERLAY_DIR).toBe(named);
+    } finally {
+      if (saved === undefined) delete process.env.AH_LIB_OVERLAY_DIR;
+      else process.env.AH_LIB_OVERLAY_DIR = saved;
+    }
   });
 });

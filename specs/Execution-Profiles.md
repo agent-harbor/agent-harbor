@@ -297,6 +297,66 @@ therefore makes a new revision. Rewriting the old revisions is left to a
 revision format change, if one is ever made
 (`issues/2026-11-28-rewrite-the-extras-key-of-published-execution-profile-revisions-at-a-format-bump.org`).
 
+### The origin of sudo settings
+
+A profile, a revision or a request whose `sudo` and `sandbox.sudo` together allow
+commands arms the sudo broker ([Sudo Broker](Sandboxing/Sudo-Broker.md)). The launch
+runs with them only when their origin is proven; otherwise it is refused, never started
+without them. All settings of both fields are judged, because each decides a part of what
+runs. The refusal names the profile, the revision, the field and what to do, never the
+value.
+
+- **A live profile.** The settings came from the user, team, organization, system,
+  managed or built-in layer. A server reads the organization's and team's layers only,
+  so a profile of the user's file can neither be named in a task nor published there.
+- **A published revision.** It records the layers of each field in
+  `pins.sudo-origins`, and every one is of that list. A missing, empty or unknown entry
+  proves nothing. Publishing refuses settings from any other origin, `--config`
+  included. A revision that allows no command records nothing, so its id does not
+  change. A revision published before the record existed is refused until the profile is
+  published again; there is no transition period. A server that runs
+  sessions itself names each such profile in its log when it starts: its newest revision, and one that a binding pins.
+- **A request that states them** (`sudo`, `sandbox.sudo`, or an override). They count
+  only for a person who may publish an execution profile in that team. The server decides
+  from the credential, never from a field of the request. Anybody else gets `403` with
+  the reason, and so does a launch over the control socket, which names no person. A schedule, a message or another launch that no person asks for may not
+  state them; it names a published profile that has them. `POST /api/v1/sessions` accepts
+  none, because its session has no contract.
+- **A session.** Whatever credential it was given (session, SDK or Manager token, the
+  control socket of its sandbox), it starts only launches that allow no command or that
+  have exactly the settings of its own contract, whose origin must be proven too. Any
+  other launch gets `422`. It
+  publishes no profile that allows commands. A launch by anybody else that names a
+  `parentSessionId` is held to that session's settings as well; the name gives nobody a
+  right.
+- **A task for a connected server.** That server sees the credential of this one, so this
+  one checks who states a sudo setting, `run-as` alone included, before it sends it. A session sends neither sudo
+  settings nor an execution profile there.
+- **A binding.** It carries no sudo settings of its own; a contract that has them from a
+  binding is refused.
+
+The contract records the origin of each field, and `accepted` beside it when admission
+took the setting from whoever asked. The right to state it is judged once, at admission.
+A task that waited is judged by this record when
+it is dispatched, a child by the contract it was narrowed from. A session with sudo
+settings and no contract, or with other settings than its contract has, is not started.
+A session that the server starts, for the first time or again, has the settings of its
+contract and no others. No `AH_SUDO_*` or `AH_NET_*` variable reaches it from the server's
+own environment, a Manager's launch configuration or a launch plan, and the user's `[sudo]`
+does not either: when that would allow commands, the server says once, in its log and the
+session's, that it is not used and where to set it. The same holds for an `ah agent start` inside the session, which finds
+the variables of its session. A session placed on an enrolled executor cannot have any,
+so such a task is refused.
+
+On a single-user server every API key is the owner's, so whoever holds one may state
+sudo settings.
+
+**A server without REST authentication** cannot tell who asks, so it accepts sudo
+settings in a request from nobody. A person starts `ah agent start` in a terminal or
+names a profile of the organization's or team's settings. Every request to such a server may name every profile it has,
+also one of a connected server. REST authentication is therefore required on a server
+whose profiles allow commands and that others can reach.
+
 ### Pure preview
 
 `POST /api/v1/execution-profiles/preview` and `ah execution-profile preview`
@@ -339,7 +399,9 @@ path (`ah_rest_server::admission`, with its pure half in
    admitted contract instead (`narrow_child`).
 2. **Authorize** against what holds now: the workspace is one of the caller's
    team and not unenrolled; the sandbox profile resolves in the catalog and
-   is pinned to its revision; no untrusted-tier layer set a confinement field;
+   is pinned to its revision; no untrusted-tier layer set a confinement field; the
+   origin of its sudo settings is proven
+   ([The origin of sudo settings](#the-origin-of-sudo-settings));
    when the contract names projects, the dependency closure — planned purely
    from the workspace source's recorded resolution snapshot, never by
    fetching — lies within the repository grant (a dependency outside it is

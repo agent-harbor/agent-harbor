@@ -260,6 +260,15 @@ fn sandboxed_helper() {
                 install_filter(REPORTING, false);
                 install_filter(REPORTING, false);
             }
+            // A first filter, which the shim does not see, kills what the
+            // hook on `prctl` calls of its own. The second goes through that
+            // hook, and must arrive as given: it makes `sched_yield` fail.
+            "prctl-under-filter" => {
+                install_filter(&[libc::SYS_getppid, libc::SYS_socket], true);
+                install_filter_answering(FAIL, &[libc::SYS_sched_yield], false);
+                check(libc::syscall(libc::SYS_sched_yield) == -1);
+                check(*libc::__errno_location() == libc::EACCES);
+            }
             // Refused by the kernel (EFAULT): no filter is in place.
             "prctl-refused" => {
                 check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
@@ -729,6 +738,29 @@ fn an_unknown_message_costs_its_own_connection_only() {
         assert!(Instant::now() < deadline, "reports were lost: {requests:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A debugger in pass-through installs its filter as if the shim were not
+/// there: the hook hands the call to the kernel unchanged and does nothing of
+/// its own. Control: under any other name the hook makes its report, which
+/// the first filter punishes.
+///
+/// @spec specs/Command-Execution-Tracing.md § "10a. Ptrace and binary-instrumentation debuggers on Linux"
+#[test]
+fn a_debugger_installs_its_filter_past_the_shim() {
+    use std::os::unix::process::ExitStatusExt;
+    for debugger in ["rr", "strace"] {
+        let outcome = assert_untouched(debugger, "prctl-under-filter:exit", Await::Nothing);
+        assert!(outcome.silence_reported.is_empty(), "{debugger}");
+        assert!(!outcome.start_recorded, "{debugger}");
+    }
+    let control = run_as("other-daemon", "prctl-under-filter:exit", Await::Nothing);
+    assert_eq!(
+        control.status.signal(),
+        Some(libc::SIGSYS),
+        "an ordinary image reports before its filter, got {:?}",
+        control.status
+    );
 }
 
 /// With no recorder in reach the filter is installed all the same, without a

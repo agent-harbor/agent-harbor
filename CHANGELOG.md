@@ -54,6 +54,26 @@ view of the same history going forward.
 - **`sandbox.sudo` of an execution profile merges apart from the rest of
   `sandbox`.** A later layer or override that sets another key of `sandbox` no
   longer removes it; an empty `sandbox.sudo` does.
+- **A published execution profile that allows sudo commands must be published
+  again.** Its launches are refused until then, because the old revision does
+  not record where the setting came from. The server names each such profile
+  in its log when it starts. Then move its bindings to the new revision.
+- **After the upgrade, end the running sessions that may use sudo and start
+  them again.**
+- **A REST request may allow sudo commands only for a person who may publish
+  an execution profile in that team.** A session, a schedule and a request to
+  a server without REST authentication may not, and `POST /api/v1/sessions`
+  accepts no such setting. Publish a profile that allows them and name it, or
+  use `ah agent start`. See [The origin of sudo
+  settings](specs/Execution-Profiles.md#the-origin-of-sudo-settings).
+- **A session that a server starts does not use `[sudo]` of your
+  configuration.** Set it in an execution profile of your organization's or
+  team's settings and name that profile in the task; a server reads no profile
+  from your file. The server says so once, in its log and the session's, when
+  it starts a session while `[sudo]` allows commands.
+- **A server no longer passes the `AH_SUDO_*` and `AH_NET_*` variables it was
+  started with to its sessions.** This includes `AH_SUDO_BROKER_BIN`, so a
+  session finds the broker next to `ah` or on `PATH`.
 - **The install script has one route per host.** `--nix` is refused; on NixOS
   the script prints the module configuration to use. `--variant` accepts only
   `agent-harbor`.
@@ -271,6 +291,12 @@ view of the same history going forward.
   one whose version has a suffix, is reported without a warning; for one
   below 0.44 the output says that `zellij action list-panes` is missing and
   which version to install.
+- **The configuration keys an Extension's setup writes are the options its
+  Extension declares.** Each is `extensions.<name>.options.<option>` for an
+  option its manifest declares, and not a `secret-ref` or `json` option. A
+  plan that names any other setting is refused when it is submitted, and
+  again when it is applied. See
+  [specs/Extensions.md](specs/Extensions.md#the-setup-plan-and-its-operations).
 
 ### Added
 

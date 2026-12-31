@@ -103,6 +103,10 @@ pub mod tool_calling;
 /// published for the recorder to keep in the session's AHR file.
 pub mod traffic_capture;
 pub mod translation_common;
+/// The out-dir and the trust directory of a local capture launch
+/// (`raw-tls-mitm-launch --trust-dir`), and an out-dir given as an inherited
+/// directory descriptor.
+pub mod trust_dir;
 /// Process-scoped trust injection for an intercepting proxy CA, shared by the
 /// local launch and the remote-proxy launch.
 pub mod trust_env;

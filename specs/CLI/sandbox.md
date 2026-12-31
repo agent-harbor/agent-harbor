@@ -36,8 +36,8 @@ machinery Agent Harbor gives agents. It has two jobs:
   - **strong isolation on every OS**: on Linux, the native user-namespace
     sandbox. macOS and Windows have no user namespaces, so their native
     sandboxes approximate the same properties: a per-process filesystem view
-    (copy-on-write workspace, hidden credential paths), no network unless
-    allowed, resource limits, and no escape
+    (copy-on-write workspace, hidden credential paths), a network that
+    can be switched off, resource limits, and no escape
     ([macOS](../Sandboxing/Local-Sandboxing-on-macOS.md),
     [Windows](../Sandboxing/Local-Sandboxing-on-Windows.md));
   - **daemon-managed jobs** with lifetimes and labels, for CI runner pools.
@@ -259,7 +259,7 @@ as `ah sandbox` documents them.
   - `dynamic` (default): Meant for the interactive read allow-list, where unapproved filesystem accesses block until approved via the supervisor prompt. That supervisor is not implemented on Linux and Windows, so nothing asks today. On Linux, a write reaches the host only in the workspace, a `--mount-rw` path, the agent's own directories and the shared build caches (the dev shell's build target and Cargo's registries). Any other write in your home, and any write in `/var/tmp`, succeeds inside the session and is gone when it ends: `git config --global`, `cargo install`, `pip install --user`, shell history, and changes to other repositories or dotfiles in the home; the launch then prints how many files it discarded. A write anywhere else fails with "read-only file system", and so does a write in the home on a host where the throwaway layer cannot be set up, which the launch reports. In a `git worktree add` worktree whose repository lies in the home, commits work, and come back to the repository when the session ends: the worktree's branch moves only on a fast-forward that nothing changed meanwhile (its index is then rebuilt from the new commit), any other tip, and the tip of another branch the session ends on, is kept under `refs/ah/kept/`, and the end line prints the command that takes it; commits on a branch the session left before it ended, and the rest of the repository's metadata, do not come back. Where that cannot be done (the repository outside the homes, no layer), a commit there fails with "read-only file system" too (pass `--mount-rw` on that repository's `.git` to keep commits). So does a write in the top directories of a home that has a mount below it, which the launch names ([Local-Sandboxing-on-Linux § 5.4.3](../Sandboxing/Local-Sandboxing-on-Linux.md#543-dynamicmode-write-policy-the-home-layer-statusapproved)).
   - `static`: Non-interactive read-only access to host tools and dependencies, blocking access to sensitive credential locations via blacklist. On Linux, writes outside the workspace and the configured writable paths fail.
 - `--allow-network <BOOL>`:
-  Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
+  Allow network egress. Defaults to the profile's `network`: on for the built-in `local` ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still defaults to `no`), off for `default-tight`. On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
 - `--allow-containers <BOOL>`:
   Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, under both `ah sandbox` and `ah agent start` (with the launchers built on it), `yes` exposes the host's `/dev/fuse` and lets the workload create user namespaces, as a rootless runtime needs, and `no` hides `/dev/fuse` and denies the workload, and everything it starts, the creation of any namespace: `unshare -U` fails, and `unshare(2)` or `clone(2)` with a `CLONE_NEW*` flag fails with `EPERM` ([Local-Sandboxing-on-Linux § 9](../Sandboxing/Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)). Nothing else the workload may do changes with it: `ptrace`, for one, follows `--debug`.
 - `--allow-vms <BOOL>`:
@@ -436,7 +436,7 @@ failed command and reports the command's own status on stderr and through
 Run a test suite in the default dynamic mode and with the network disabled:
 
 ```shell
-ah sandbox -- cargo test
+ah sandbox --allow-network no -- cargo test
 ```
 
 Run an automated build with static read-only filesystem, network access enabled, and strict memory limits:

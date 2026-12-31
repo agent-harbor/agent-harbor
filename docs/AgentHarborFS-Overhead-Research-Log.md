@@ -158,14 +158,14 @@ well use the WinFsp transport — and by default does.
 
 ### Design intent, per the specs
 
-| Mechanism                                           | Spec                                              | What it says                                                                                                                                                                                            |
-| --------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FD forwarding is the primary path                   | `specs/AgentHarborFS/AgentHarborFS-Core.md:41-56` | `fd_open(req)` materializes an upper entry and returns a **transferable upper handle**; on Windows it is "duplicated via `DuplicateHandle` to shim process". The kernel then serves I/O on that handle. |
-| KBP (the WinFsp mount) is a **fallback**            | `AgentHarborFS-Core.md:54`                        | "**Fallback (KBP only, never real syscalls)**: When forwarding is unavailable, the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that process."                                     |
-| …used only when forwarding is declined              | `Local-Sandboxing-on-Windows.md:199`              | "Hidden **WinFsp KBP fallback mounts** exist only for correctness when FD forwarding is declined."                                                                                                      |
-| …and it is expected to be rare                      | `Local-Sandboxing-on-Windows.md:245`, `:903`      | The shim "may fall back to a hidden AgentHarborFS/WinFsp mount"; observability is expected to report "forwarded-handle vs hidden-mount **fallback rates**".                                             |
-| Declining is a bounded, specific condition          | `AgentHarborFS-Core.md:47-50`                     | Forwarding is declined with `FORWARDING_UNAVAILABLE` only when the file exceeds `interpose-max-copy-bytes` **and** reflink is unavailable.                                                              |
-| The shim is the security boundary, not the redirect | `Local-Sandboxing-on-Windows.md:303`              | "subst is NOT the primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook coverage is."                                                                                         |
+| Mechanism                                   | Spec                                              | What it says                                                                                                                                                                                            |
+| ------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FD forwarding is the primary path           | `specs/AgentHarborFS/AgentHarborFS-Core.md:41-56` | `fd_open(req)` materializes an upper entry and returns a **transferable upper handle**; on Windows it is "duplicated via `DuplicateHandle` to shim process". The kernel then serves I/O on that handle. |
+| KBP (the WinFsp mount) is a **fallback**    | `AgentHarborFS-Core.md:54`                        | "**Fallback (KBP only, never real syscalls)**: When forwarding is unavailable, the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that process."                                     |
+| …used only when forwarding is declined      | `Local-Sandboxing-on-Windows.md:199`              | "Hidden **WinFsp KBP fallback mounts** exist only for correctness when FD forwarding is declined."                                                                                                      |
+| …and it is expected to be rare              | `Local-Sandboxing-on-Windows.md:245`, `:903`      | The shim "may fall back to a hidden AgentHarborFS/WinFsp mount"; observability is expected to report "forwarded-handle vs hidden-mount **fallback rates**".                                             |
+| Declining is a bounded, specific condition  | `AgentHarborFS-Core.md:47-50`                     | Forwarding is declined with `FORWARDING_UNAVAILABLE` only when the file exceeds `interpose-max-copy-bytes` **and** reflink is unavailable.                                                              |
+| The shim is the data path, not the redirect | `Local-Sandboxing-on-Windows.md` § 5.8            | "In `agentharborfs-interpose` mode the data path is the shim, not `subst`."                                                                                                                             |
 
 **Read correctly, these describe interpose mode's internals**, not a ranking of
 the two transports: within an interpose session, opens should be forwarded
@@ -1429,9 +1429,9 @@ reduction in defence-in-depth, and it is now a documented **mode property** —
 `Local-Sandboxing-on-Windows.md` § 5.8 states it,
 `AgentHarborFsProvider::prepare_windows_interpose_workspace`'s doc comment
 states it, and the session logs it. Spec basis for that posture being
-permissible at all: `Local-Sandboxing-on-Windows.md:303` ("subst is NOT the
-primary isolation mechanism in `agentharborfs-interpose` mode — the shim's hook
-coverage is"), with `e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
+permissible at all: `Local-Sandboxing-on-Windows.md` § 5.8 ("In
+`agentharborfs-interpose` mode the data path is the shim, not `subst`"), with
+`e2e_windows_sandbox_interpose_no_safety_net_still_isolates`
 as standing evidence that the hooks hold for the leak-test workload.
 
 ##### The measurement

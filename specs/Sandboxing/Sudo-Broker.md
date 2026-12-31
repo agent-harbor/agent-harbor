@@ -554,6 +554,10 @@ credential is transmitted — approval alone authorizes the daemon run.
   session record and the launch path. When the launched agent process starts,
   the server exports the effective config as `AH_SUDO_CONFIG_JSON` so the agent
   launcher arms the per-session broker (the same path the CLI flags drive).
+  It sets `AH_SUDO_SETTLED=1` for every session, with which `ah agent start`
+  takes no `[sudo]` from the configuration.
+  Who may state it, and which published profiles may carry it, is in [The origin
+  of sudo settings](../Execution-Profiles.md#the-origin-of-sudo-settings).
 - The interactive approval flow is surfaced through a pair of session-scoped
   endpoints, which the broker reaches as
   [§ Approval transport](#approval-transport) describes:

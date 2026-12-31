@@ -153,6 +153,28 @@ const REVISION_COLUMNS: &str =
     "team_key, revision, profile_name, schema_version, document, published_by, published_at";
 
 impl ExecutionProfileRevisions {
+    /// The newest revision of each profile, and every revision a binding pins
+    /// now, of every organization and team: what a server names at its start.
+    pub async fn newest_and_bound(pool: &sqlx::AnyPool) -> crate::Result<Vec<PublishedRevision>> {
+        let sql = format!(
+            "SELECT DISTINCT {REVISION_COLUMNS} FROM execution_profile_revisions p \
+             WHERE NOT EXISTS (SELECT 1 FROM execution_profile_revisions n \
+                 WHERE n.org_id = p.org_id AND n.team_key = p.team_key \
+                   AND n.profile_name = p.profile_name AND n.published_at > p.published_at) \
+             OR EXISTS (SELECT 1 FROM execution_profile_bindings b \
+                 JOIN execution_profile_binding_revisions r \
+                   ON r.org_id = b.org_id AND r.binding_id = b.binding_id \
+                 WHERE b.org_id = p.org_id AND b.team_key = p.team_key \
+                   AND r.profile_revision = p.revision \
+                   AND r.binding_revision = (SELECT MAX(m.binding_revision) \
+                       FROM execution_profile_binding_revisions m \
+                       WHERE m.org_id = b.org_id AND m.binding_id = b.binding_id)) \
+             ORDER BY profile_name, revision"
+        );
+        let rows = sqlx::query(&sql).fetch_all(pool).await?;
+        rows.iter().map(Self::map_revision).collect()
+    }
+
     fn map_revision(row: &sqlx::any::AnyRow) -> crate::Result<PublishedRevision> {
         Ok(PublishedRevision {
             team_key: row.try_get("team_key")?,

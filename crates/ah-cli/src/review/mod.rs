@@ -670,13 +670,12 @@ pub struct ReviewCommonArgs {
 /// `ah review` runs JavaScript — its loop, and a project's replacement for it —
 /// and a repository is untrusted input (`specs/Configuration.md` §
 /// "Security-critical keys and the monotonic policy floor"): its `.ah/ah-lib-overlay`, and an `[ah-lib]` section in its
-/// `.agents/config.toml`, are the repository's to write. Prompts may come from
-/// there, as they always have, because a prompt is text a sandboxed reviewer
-/// reads; code that runs on the host, outside any sandbox, with the operator's
-/// credentials, may not. So the dispatcher is told which roots the operator
-/// named here, and those — with the packaged ah-lib and this build's own
-/// checkout — are the only places it runs loop code from
-/// (`dispatch::project_review_loop`).
+/// `.agents/config.toml`, are the repository's to write, and neither chooses
+/// the prompts or the loop of its review. Code that runs on the host, outside
+/// any sandbox, with the operator's credentials, needs more still: the
+/// dispatcher is told which roots the operator named here, and those — with
+/// the packaged ah-lib and this build's own checkout — are the only places it
+/// runs loop code from without consent (`dispatch::project_review_loop`).
 #[derive(Clone, Debug, Default)]
 pub struct CommandLineAhLib {
     /// `--ah-lib`, when given.

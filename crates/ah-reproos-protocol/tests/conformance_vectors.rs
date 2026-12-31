@@ -248,7 +248,7 @@ fn test_reproos_protocol_corpus_covers_every_operation_and_refusal() {
 
 /// The one session, plan and item the message vectors speak of.
 const SESSION: &str = "s1-0011223344556677";
-const PLAN: &str = "a955cd86b21902c968d5eaea10e08980067d612b1818d1be98af625737a45916";
+const PLAN: &str = "5ae0ca7ad76207ab14d7747dfeacc817ae733cfdca593d114f4177885de7b320";
 const APPROVAL: &str = "00112233445566778899aabbccddeeff";
 
 fn digest(hex_text: &str) -> [u8; 32] {

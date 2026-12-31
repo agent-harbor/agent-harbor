@@ -937,7 +937,7 @@ async fn run() -> Result<()> {
     }
 
     // Construct the AhLib loader once, before the match moves cli.command.
-    let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+    let ah_lib = cli.ah_lib_with_trusted_config(&config_result, &mut std::io::stderr());
     // The interface language of every TUI surface this process shows (the
     // dashboard, the recorder's palette, an attach), resolved once from the
     // final configuration before anything renders (specs/Localization.md §
@@ -1107,7 +1107,9 @@ async fn run() -> Result<()> {
                 // so broker arming honors config-file values (flags/env still take
                 // precedence). Passed via env to avoid threading config through the
                 // large AgentStartArgs::run signature.
-                if let Some(sudo_cfg) = config_result.config.sudo() {
+                // A server that starts the session has decided on them already.
+                let settled = std::env::var_os(ah_config_types::sudo::SUDO_SETTLED_VAR).is_some();
+                if let Some(sudo_cfg) = config_result.config.sudo().filter(|_| !settled) {
                     if let Ok(json) = serde_json::to_string(sudo_cfg) {
                         // SAFETY: set before the agent launch path reads it; this
                         // process is single-threaded at dispatch time.

@@ -459,7 +459,8 @@ metadata outside the workspace (Linux §5.5).
 ### 5) Networking
 
 - **Isolated networking** to avoid port clashes and cross‑tenant visibility.
-- **Egress off by default** (policy‑controlled) with simple **opt‑in** to enable; **no inbound** unless explicitly configured.
+- **Egress on in the default sandbox, off where a policy says so.** The built‑in `local` profile, which a session gets when nothing selects another, reaches the internet ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off). `--allow-network no` or `allow-network = false` turns it off. A profile of kind `local` that neither sets `network` nor inherits it has none, `default-tight` has none either, and the third‑party floor allows brokered egress only.
+- **No inbound** unless explicitly configured.
 
 ### 6) Resource governance
 
@@ -487,7 +488,7 @@ metadata outside the workspace (Linux §5.5).
 - Launch/teardown completes in seconds; leaves no host residue.
 - Default policy prevents writes outside approved locations; **no secrets readable** without explicit approval. `[status:approved]` Under §3.1: no write outside the workspace and the designated writable host directories reaches the host, and a write the host would allow succeeds in the sandbox.
 - Debugging of in‑session processes works; host processes remain invisible/inaccessible.
-- Enabling internet egress or container/VM support is a **conscious, explicit action** documented by the tooling.
+- The tooling documents whether a profile allows internet egress and container/VM support. Opening either in a profile that has it closed is a **conscious, explicit action**.
 - Clear test matrix validating isolation (process, filesystem, network) and resource limits.
 - All sandbox behaviors are configurable via user/project/org configuration files, with CLI flags providing per-session overrides (see [Configuration](../Configuration.md#sandbox-configuration) for details).
 

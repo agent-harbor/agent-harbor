@@ -139,7 +139,11 @@ A remote-mode `cursor-cli` launch (`ah agent start --agent cursor-cli`, `ah curs
 - **The agent turn runs over HTTP/1.1.** By default `cursor-agent` runs its turn as an HTTP/2
   bidirectional stream (`agent.v1.AgentService/Run`), whose request side stays open for the
   whole turn; the proxy forwards a request once its body is complete, so the turn stalls
-  ("Connection stalled repeatedly", observed with 2026.09.28 before this rule). Over HTTP/2
+  ("Connection stalled repeatedly", observed with 2026.09.28 before this rule). When Cursor's
+  server configuration forces that transport (`FORCE_ALL_ENABLED`, `FORCE_BIDI_ENABLED`), the
+  proxy must refuse the `Run` request at once and name the forced transport as the reason, so that
+  the turn ends with that reason instead of stalling. ☐ Not implemented. _Design choice,
+  2026-12-21._ Over HTTP/2
   Cursor's server configuration may also move the turn to agent hosts of its own
   (`agentUrl`/`agentnUrl` of `GetServerConfig`). With `network.useHttp1ForAgent` (Cursor's
   setting for proxies) the turn is `RunSSE` plus `BidiAppend` on `api2.cursor.sh`, request by
@@ -246,9 +250,9 @@ login's token is an authentication fault that switches an unnamed session.
 **Not verified / remaining.** macOS (the in-memory store keeps the Keychain untouched by
 design; `NODE_EXTRA_CA_CERTS` is honoured, untested there). A Cursor server configuration that
 forces the HTTP/2 agent transport (`FORCE_ALL_ENABLED`, `FORCE_BIDI_ENABLED`) would put the turn
-back on a bidirectional stream, possibly on another host: it fails closed (the proxy cannot
-forward it; a host it does not intercept gets only the placeholder token), but the session
-does not run; serving it needs streaming request bodies in the proxy. Real Cursor's answers
+back on a bidirectional stream, possibly on another host. The proxy must refuse it by name (above, ☐),
+and a host it does not intercept gets only the placeholder token; serving it needs streaming
+request bodies in the proxy. Real Cursor's answers
 to an exchange the proxy makes (its headers, its token lifetime) are taken from the CLI's code,
 not observed against Cursor.
 

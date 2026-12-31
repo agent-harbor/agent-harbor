@@ -177,6 +177,9 @@ path = "../ah-logging"
 workspace = true
 
 [dev-dependencies]
+# `tests/recorder_question_pipe.rs` compiles the recorder's question pipe from
+# its source file, which reads the agent's input line through this crate.
+ah-agent-activity = { workspace = true }
 # M10 bridge tests: the prevented-halts derivation the resume-confirmed event
 # feeds, the daemon database `ah agent notifications` reads (and its `sessions`
 # row), and the built `ah` binary.

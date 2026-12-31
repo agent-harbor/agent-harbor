@@ -118,6 +118,9 @@ agent's model endpoint(s), as the Linux sandbox's egress firewall admits them (E
 allowlist: the agent's own LLM endpoint is always included"). Every other
 network operation stays denied. `--allow-network` is unchanged.
 
+_Note, 2026-12-30:_ the network is on by default since [the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on) (☐ the
+code still has it off). This requirement holds for every launch without it.
+
 Rationale: without it a default sandboxed `ah claude` cannot reach its model
 at all on macOS, captured or not, while the same launch works on Linux; and
 opening the network would give up the egress-off default (§7.1) for every
@@ -424,7 +427,7 @@ that does not hold.
 
 - Debugging enabled for in‑sandbox processes; configurable to disable.
 
-- Internet egress disabled by default; opt‑in enablement; no inbound unless explicitly configured.
+- Internet egress enabled in the default `local` profile ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off) and off in stricter profiles; no inbound unless explicitly configured.
 
 — macOS mechanisms —
 
@@ -570,12 +573,14 @@ The profile denies by default, `file-ioctl` included; the terminal-mode ioctls o
 
 ### 7.1 Baseline networking policy
 
-- Default: no egress and no inbound (no bind at all), except what
+- Default (`local` profile): the network is allowed ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off).
+
+- Without the network: no egress and no inbound (no bind at all), except what
   MACSB-REQ2 admits for `ah <agent>`: connecting to the capture wrapper's
   listener, which `ah` binds and hands down, and to the agent's model
   endpoint(s), a remote one through the host-side model egress relay.
 
-- Opt‑in egress: allow outbound network (still default‑deny via ES with approvals and caching). No inbound unless explicitly configured.
+- With the network: allow outbound network (still default‑deny via ES with approvals and caching). No inbound unless explicitly configured.
 
 - Loopback ports denied even with egress allowed. Every profile `configure_macos_launcher` builds with the network allowed — `ah sandbox` and the `ah <agent>` default sandbox alike — carries `(deny network-outbound (remote ip "localhost:<port>"))` for each port of the desktop automation range 47230–47245, where a desktop session's Appium server listens, and for 10100, the Mac2 driver's WebDriverAgent ([Computer-Use.md § Appium Topology](../Computer-Use/Computer-Use.md#appium-topology)). Those servers drive the operator's login session, so these deny entries keep a sandboxed workload off both, whatever the servers themselves check (☐ target: WebDriverAgent accepts requests only from the session that started it; SEC-764, SEC-776). The range is fixed, so a session started after the launch is covered too. Without network these ports were never reachable. Test: `a_network_allowed_profile_denies_the_desktop_automation_ports` (`crates/ah-cli/src/sandbox.rs`, macOS).
 
@@ -811,7 +816,7 @@ preparation included
 - Process isolation verified: inside→outside signals denied; same‑cohort signals allowed; debug attach limited to in‑sandbox when enabled.
 
 - Networking isolation verified:
-  - Default: no egress; localhost only.
+  - Without the network: no egress; localhost only.
   - Strategy A: `bind()` outside the assigned port window or on disallowed device is denied with a clear error; audit recorded.
   - Strategy B: localhost binds/connects are rewritten to the configured loopback device; applications operate normally; audit records the rewritten destination.
   - Strategy C: binds/connects are rewritten per port map; connections succeed on remapped ports; audit records mapping.

@@ -455,6 +455,35 @@ rejected.
 of an endpoint adds it to the session's governing set, as for conversation
 sources. The broker sees each use, so this happens lazily, unlike a directory.
 
+### Secret files a setting names
+
+A setting may name a file that holds a key, a token, a passphrase or a
+credential: `[servers.<name>] api-key-file`, `[[llm-provider]] api-key-file`,
+`AH_VAULT_PASSPHRASE_FILE` and others. The file can be anywhere the person
+chose, so the set of such files is a rule, not a list of paths
+(`ah_config_types::secret_files`):
+
+- **Configuration keys.** Every key of the configuration it is given, at
+  any depth, whose name ends in `file` or `path` and holds one of the words
+  `key`, `token`, `secret`, `passphrase`, `password`, `credential` or
+  `credentials` (`-` and `_` alike), and `remote.key`. A CA certificate
+  (`ca-cert-file`) is not a secret file.
+- **The enrollment registry.** Each enrollment's `identity-key` in the
+  registry `ah login` writes, which is not part of the configuration.
+- **Variables.** Those the daemon, a server or the launcher reads outside
+  every sandbox (`AH_API_KEY_FILE`, `AH_VAULT_PASSPHRASE_FILE`,
+  `AWS_SHARED_CREDENTIALS_FILE`, …), and those the launch passes to the agent
+  (`ANTHROPIC_API_KEY_FILE`, `OPENAI_API_KEY_FILE`, `GH_TOKEN_FILE`, …). Unit
+  tests hold the rule and both lists against every `…_file` and `…_path`
+  field of the configuration types and every such variable name in the code:
+  a new one is matched, listed, or excluded with its reason.
+- **Expansion.** A value is expanded as its reader expands it: `~` and `~/`
+  for the server catalog, the LLM provider presets and the forge import;
+  `~/` only for the semantic index; nothing for the rest. The home is the
+  person's, never an agent's managed home.
+- **Hard links.** A file with more than one name is reported by the names of
+  its settings and the count of names, never by its path or content.
+
 ### Delivery to agents
 
 Agents read history only through Agent Harbor. Every surface goes through the

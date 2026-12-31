@@ -87,9 +87,11 @@ Measured on the operator's fleet on 2026-10-21:
    - It is indexed by the same server index.
    - No parallel archive, no second index.
 2. **Searchable by content.** The index covers user and assistant text,
-   tool calls, and tool output (bounded), for every recorded session,
-   imported or live. A PR URL or a sentence of a PR body finds the
-   session that produced it.
+   tool calls, and tool output, for every recorded session, imported or
+   live, within the bounds of § 4. A PR URL or a sentence of a PR body
+   within those bounds finds the session that produced it. ☐ A hit whose
+   session was too long to be indexed in full says so (`index_truncated`).
+   _Design choice, 2026-12-21._
 3. **Faithful.** The import keeps what the native file says: original
    timestamps, cwd, git branch, agent and agent version, model, and the
    parent session of a sub-agent transcript. It also keeps the origin host,
@@ -1746,7 +1748,8 @@ stores, searches and excerpts entries).
   where it has one (an imported session's): `origin_node` (the importing
   executor), `node_hostname`, `native_session_id` and `native_file_path`; a
   session without provenance has `origin_node: "local"` and none of the
-  other three. `has_filesystem_snapshots` is the session's own snapshot
+  other three. ☐ `index_truncated` is `true` when the entry reached its
+  bound on turn text or on URLs. `has_filesystem_snapshots` is the session's own snapshot
   state (Session properties, §3), so it is `false` for an imported, a
   direct and a continuation session until a snapshot is taken of it. Every
   hit carries `working_directory` when the recording states one, `matched_in`

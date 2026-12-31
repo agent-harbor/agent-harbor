@@ -39,7 +39,7 @@
 
 - **Debugging enabled** for in‑sandbox processes; configuration allows disabling it.
 
-- **Internet egress disabled** by default; opt‑in enablement; no inbound unless explicitly configured.
+- **Internet egress enabled** in the default `local` profile ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has it off); `--allow-network no` turns it off, and stricter profiles have none; no inbound unless explicitly configured.
 
 - Prefer **no‑sudo startup** via user namespaces; provide a minimal privileged fallback where required.
 
@@ -525,9 +525,11 @@ fails with `EROFS`, and passes after.
 
 ## 7) Networking requirements
 
-- **Default:** loopback only; **no egress** and **no inbound**.
+- **Default (`local` profile):** a network namespace of the sandbox's own with egress and **no inbound** ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on)). ☐ The code still starts it with loopback only.
 
-- **Opt‑in egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
+- **Without egress** (`network = "none"`, `--allow-network no`): loopback only, and the necessary services below.
+
+- **Egress:** provide NAT via **slirp4netns** (no‑sudo) or veth/bridge (privileged setup); still no inbound by default.
 
 - **Egress is not the host's loopback.** slirp4netns forwards its host address (`10.0.2.2`) to the host's `127.0.0.1` unless told otherwise, and local services there — the Agent Harbor REST server among them, which serves every session of the user without authentication — are not the sandbox's to reach. slirp4netns therefore always runs with `--disable-host-loopback`. The one exception is explicit and narrow: a launch may name host loopback TCP ports (`Sandbox::with_host_loopback_ports`); slirp4netns then keeps the host loopback, and an nftables rule in the sandbox's network namespace drops every packet to `10.0.2.2` but those to the named ports (failing the launch closed if it cannot be installed). `ah agent start` names exactly the port of the agent's own LLM endpoint when that endpoint is `10.0.2.2` (a local LLM proxy on the host), resolved as for the egress allowlist. When the sandbox's egress is restricted (the deny-by-default allowlist chain, EX8 or EX8b), that chain admits `10.0.2.2` whole whenever ports are named, because every `output` base chain judges a packet and the narrowing rule alone cannot let it past the allowlist's `policy drop`; the narrowing rule still drops every other port of the address. Before this (found by Department SaaS Connectors M7d), a named port was unreachable from every restricted sandbox. _(Agent-proposed amendment from Department SaaS Connectors M7d; approved 2026-11-21 by operator, relayed by fm-mgr.)_ The only other ports a launch names this way are those of the session's necessary services (next item: its capture routes' upstreams and the daemon's token-only session listener), the SDS10 endpoint brokers, the capture wrapper's limit-ingest listener and the session's connector egress broker ([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md) § "Delivered by M2, and what is not", item 2).
 - **Necessary services.** A session's upstream LLM and the Agent Harbor REST server are necessary services of the session: every sandboxed session can reach them, and the sandbox arranges it itself, with no per-launch opt-in. Each is reachable as exactly that service, never by opening the host's loopback in general:
@@ -655,7 +657,7 @@ fails with `EROFS`, and passes after.
 
   - Debugging = **enabled** (scoped to sandbox).
 
-  - Internet egress = **disabled**.
+  - Internet egress = **enabled** in the `local` profile (☐ the code still has it disabled; §7).
 
   - Containers/VMs = **enabled**.
 

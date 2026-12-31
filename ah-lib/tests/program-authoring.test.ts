@@ -34,6 +34,7 @@ import {
   ASSET_DIRECTORIES,
   AUTHORING_DIR,
   AUTHORING_PACKAGES,
+  packageAnchors,
   packagesNamedIn,
   planAuthoringWorkspace,
   prepareAuthoringWorkspace,
@@ -215,12 +216,9 @@ describe('the authoring workspace', () => {
   });
 
   it('checks out workflows when the loop runs with the campaign workspace as its cwd', () => {
-    // `ahLibCandidates` roots the asset tree at `<cwd>/.ah/program-authoring`
-    // once its `workflows/` exists. When the loop's cwd IS the campaign
-    // workspace — as in the `loop_mode_implement_program_*` e2e cases — the
-    // second workflows checkout resolved its source to its own destination,
-    // deleted it, and `cpSync` failed with ENOENT on the path it just removed.
-    // A source that is the destination is already checked out.
+    // When the loop's cwd IS the campaign workspace — as in the
+    // `loop_mode_implement_program_*` e2e cases — a second checkout over the
+    // same workspace must be idempotent rather than fail with ENOENT.
     const previous = process.cwd();
     const previousAhLibDir = process.env.AH_LIB_DIR;
     process.chdir(tmp);
@@ -581,22 +579,63 @@ describe('overlay resolution for program mode', () => {
     }
   });
 
-  it('automatically resolves overlays from .ah/program-authoring in cwd', () => {
-    const authoringWorkflows = path.join(tmp, '.ah', 'program-authoring', 'workflows');
-    fs.mkdirSync(authoringWorkflows, { recursive: true });
-    const file = path.join(authoringWorkflows, 'overlay-test.md');
-    fs.writeFileSync(file, 'overlay content');
+  it('never resolves an asset or a package from the working directory', () => {
+    // A checkout that plants an asset or a package wherever a lookup in it could find one.
+    for (const file of [
+      path.join(tmp, '.ah', 'program-authoring', 'workflows', 'overlay-test.md'),
+      path.join(tmp, '.ah', 'ah-lib-overlay', 'workflows', 'overlay-test.md'),
+      path.join(tmp, '.ah', 'ah-lib-overlay', 'loops', 'program', 'anchor.js'),
+      path.join(tmp, '.ah', 'ah-lib-overlay', 'package.json'),
+      path.join(tmp, 'ah-lib', 'workflows', 'overlay-test.md'),
+      path.join(tmp, 'workflows', 'overlay-test.md'),
+      path.join(tmp, 'package.json'),
+    ]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'planted');
+    }
 
     const originalCwd = process.cwd();
+    const saved = { dir: process.env.AH_LIB_DIR, overlay: process.env.AH_LIB_OVERLAY_DIR };
+    delete process.env.AH_LIB_DIR;
+    delete process.env.AH_LIB_OVERLAY_DIR;
     try {
       process.chdir(tmp);
+      const checkout = fs.realpathSync(tmp);
+      const inCheckout = (candidate: string) => {
+        const resolved = path.resolve(candidate);
+        return [tmp, checkout].some(root => resolved.startsWith(root + path.sep));
+      };
       const candidates = ahLibCandidates('workflows', 'overlay-test.md');
-      const resolved = candidates.find(c => fs.existsSync(c));
-      expect(resolved).toBeDefined();
-      expect(fs.realpathSync(resolved!)).toBe(fs.realpathSync(file));
-      expect(fs.readFileSync(resolved!, 'utf8')).toBe('overlay content');
+      expect(candidates.length).toBeGreaterThan(0);
+      expect(candidates.filter(inCheckout)).toEqual([]);
+      expect(packageAnchors().filter(inCheckout)).toEqual([]);
+      // This ah-lib's own assets still resolve.
+      const shipped = ahLibPath('workflows', 'milestone-execution', 'implementation.md');
+      expect(fs.existsSync(shipped)).toBe(true);
+
+      // A relative AH_LIB_DIR or AH_LIB_OVERLAY_DIR would be found in the working
+      // directory: neither counts.
+      process.env.AH_LIB_DIR = 'ah-lib';
+      process.env.AH_LIB_OVERLAY_DIR = path.join('.ah', 'ah-lib-overlay');
+      expect(ahLibCandidates('workflows', 'overlay-test.md').filter(inCheckout)).toEqual([]);
+      expect(packageAnchors().filter(inCheckout)).toEqual([]);
+
+      // An overlay the person names may lie in the checkout and gives prompts, but never packages.
+      delete process.env.AH_LIB_DIR;
+      process.env.AH_LIB_OVERLAY_DIR = path.join(checkout, '.ah', 'ah-lib-overlay');
+      expect(ahLibPath('workflows', 'overlay-test.md')).toBe(
+        path.join(checkout, '.ah', 'ah-lib-overlay', 'workflows', 'overlay-test.md'),
+      );
+      expect(packageAnchors().filter(inCheckout)).toEqual([]);
     } finally {
       process.chdir(originalCwd);
+      for (const [name, value] of [
+        ['AH_LIB_DIR', saved.dir],
+        ['AH_LIB_OVERLAY_DIR', saved.overlay],
+      ] as const) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
     }
   });
 });

@@ -1334,9 +1334,10 @@ The first production integration is in place:
   `ah qwen`, and similar launchers enable monitoring by default and expose
   `--no-monitoring` for the degraded profile.
 - The listener's CA key never leaves the `raw-tls-mitm-launch` process: it
-  writes only `ca.pem` to `--out-dir` for the child's trust environment
-  (RLP-REQ3). On macOS, when the local proxy's persistent device CA
-  exists, `ah` reads its key from the Keychain without a dialog and passes
+  writes only `ca.pem` for the child's trust environment, to `--trust-dir`
+  when given and to `--out-dir` otherwise (RLP-REQ3). On macOS, when the
+  local proxy's persistent device CA exists, `ah` reads its key from the
+  Keychain without a dialog and passes
   `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
   pipe that carries the key (decision Q108); the listener then signs with it, so
   agents that verify only against the system trust settings accept it, and
@@ -1345,6 +1346,16 @@ The first production integration is in place:
   an agent (`agy`) and runs any other with a per-session CA, naming `ah
 health fix-proxy-trust` either way
   ([Remote-LLM-Proxy-Trust.md § Keychain access after an upgrade](Remote-LLM-Proxy-Trust.md#keychain-access-after-an-upgrade)).
+- `--trust-dir DIR` is the folder for what the agent may read: `ca.pem`, the
+  CA bundle, and the debug logs a child writes on request (it is the
+  child's `AH_RAW_TLS_MITM_OUT_DIR`). Captured requests stay in `--out-dir`.
+  `--out-dir` may be `/proc/self/fd/N`, a folder descriptor its launcher
+  opened; the wrapper then requires `--trust-dir`, refuses to start while
+  its process is dumpable, and marks the descriptor close-on-exec, so the
+  agent it starts does not inherit it. Any other path below `/proc/self/fd`
+  or `/dev/fd` is refused for either flag. The relay launch
+  (`--remote-proxy`) takes neither form: `--trust-dir` is refused there, and
+  its `--out-dir` is a folder path.
 - CA injection is agent-specific: Node-oriented clients receive
   `NODE_EXTRA_CA_CERTS`, curl/OpenSSL-oriented clients receive
   `SSL_CERT_FILE`/`CURL_CA_BUNDLE`, and Gemini currently avoids curl/OpenSSL

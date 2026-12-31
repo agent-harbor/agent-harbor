@@ -51,20 +51,23 @@
 //!
 //! - **A project loop runs only with the operator's say-so**
 //!   ([`project_review_loop`]). `loops/review-fan-out.mjs` in the overlay named
-//!   on the command line (`--ah-lib-overlay`) is the operator's own; one in the
-//!   repository's `.ah/ah-lib-overlay`, or in an overlay a configuration file
-//!   named (the repository's `.agents/config.toml` included), runs only when
-//!   [`TRUST_PROJECT_LOOP_ENV`] is set and is refused otherwise — never skipped
-//!   in silence, which would run the review under a policy nobody chose. The
-//!   loop it resolves to is handed to the router as `--project-loop`; the
+//!   on the command line (`--ah-lib-overlay`) is the operator's own; one in an
+//!   overlay the operator's own configuration named (a repository's files
+//!   never name one) runs only when [`TRUST_PROJECT_LOOP_ENV`] is set and is
+//!   refused otherwise — never skipped in silence, which would run the review
+//!   under a policy nobody chose. The repository's own `.ah/ah-lib-overlay` is
+//!   not used at all unless it is the overlay named on the command line: its
+//!   prompts and its loop are left out, and the screen says so
+//!   ([`super::invocation::unnamed_repository_overlay`]). The loop the
+//!   decision resolves to is handed to the router as `--project-loop`; the
 //!   router looks nowhere else.
-//! - **The shipped loop is never looked up in the reviewed tree**
-//!   (`ExecArgs::without_repository_scripts`). The engine's other workflows
-//!   prefer `<repo>/ah-lib/dist/…` to this build's own, so a checkout of Agent
-//!   Harbor runs its freshly compiled loops; for `ah review` that preference
-//!   would run whatever the reviewed branch put at that path. Its scripts come
-//!   from `--ah-lib`, the packaged ah-lib, or the checkout this binary was built
-//!   from.
+//! - **The shipped loop is never looked up in the reviewed tree.**
+//!   No workflow's scripts come from the tree it runs in: they come from
+//!   `--ah-lib`, the packaged ah-lib, or the checkout this binary was built
+//!   from (`specs/Graph-Workflows.md` § "Which scripts run"). `ah review`
+//!   also refuses a relative script path on its command line
+//!   (`ExecArgs::without_repository_scripts`), which would name a file of the
+//!   reviewed branch.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -80,10 +83,9 @@ use serde_json::json;
 use super::conflict::validate_review_loop_mode;
 use super::invocation::{
     home_isolation_arg, launcher_for_agent, resolve_per_reviewer_accounts, resolve_reviewers,
-    review_ah_lib_for_repo, review_artifact_coordinate_paths, review_artifact_coordinates,
-    review_launcher_sandbox_kind, review_repo_policy, review_run_dir, review_uses_multiplexer,
-    starting_point_arg, uses_remote_review_sandbox, validate_review_configuration,
-    validate_reviewers,
+    review_artifact_coordinate_paths, review_artifact_coordinates, review_launcher_sandbox_kind,
+    review_repo_policy, review_run_dir, review_uses_multiplexer, starting_point_arg,
+    uses_remote_review_sandbox, validate_review_configuration, validate_reviewers,
 };
 use super::run::{ReviewRun, RunChannel};
 use super::subject::{ReviewSubject, git_repo_root, review_subject};
@@ -95,8 +97,8 @@ use crate::session_report::{finish_report_with_loop, reports_dir};
 pub(crate) const REVIEW_WORKFLOW: &str = "review";
 
 /// Consent to run a project review loop that the operator did not name on the
-/// command line — one from the repository's `.ah/ah-lib-overlay`, or from an
-/// overlay a configuration file named. `1` or `true`.
+/// command line: one from an overlay their own configuration named. `1` or
+/// `true`.
 ///
 /// The non-interactive consent `AH_BRANCH_TRUST_REPO_HOOKS` is for repository
 /// `[branch]` hooks, for the same reason: it is arbitrary code from the
@@ -116,8 +118,8 @@ fn project_loop_consent_granted() -> bool {
 
 /// The project review loop this run may hand the terminal to, if any.
 ///
-/// `overlay` is the overlay prompts resolve through (the operator's, a
-/// configuration file's, or the repository's `.ah/ah-lib-overlay`), and
+/// `overlay` is the overlay prompts resolve through (named on the command line
+/// or in the operator's own configuration), and
 /// `named_on_command_line` whether the operator typed it on this command line.
 /// A loop found there runs when the operator named the overlay or `consent` was
 /// given; otherwise the run is refused before anything else happens, naming the
@@ -143,8 +145,8 @@ pub(crate) fn project_review_loop(
     }
     anyhow::bail!(
         "{} would replace `ah review`'s loop with code from an ah-lib overlay you did not name \
-         on the command line ({}). A repository is untrusted input, and its review loop would \
-         run on this host outside any sandbox, so it is not run unasked. To run it, name the \
+         on the command line ({}). A review loop runs on this host outside any sandbox, so one \
+         you did not name is not run unasked. To run it, name the \
          overlay with `--ah-lib-overlay {}` or set {TRUST_PROJECT_LOOP_ENV}=1; to review with \
          the shipped loop, remove the file or point --ah-lib-overlay elsewhere.",
         found.display(),
@@ -212,9 +214,13 @@ fn resolve(
     ah_core::repository_isolation::usable_worktree(&cwd)
         .context("refusing to review this checkout")?;
     let repo_root = git_repo_root()?;
-    // `.ah/ah-lib-overlay` is the project convention prompts already honour
-    // (`specs/CLI/review.md` § "PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES").
-    let review_ah_lib = review_ah_lib_for_repo(ah_lib, &repo_root);
+    // Only the overlay the person named: the reviewed repository's own
+    // `.ah/ah-lib-overlay` is reported, not used (`specs/CLI/review.md`
+    // § "PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES").
+    if let Some(line) = super::invocation::unnamed_repository_overlay(ah_lib, &repo_root) {
+        eprintln!("{line}");
+    }
+    let review_ah_lib = ah_lib.clone();
     // Decided before anything else — before a detached launch registers a
     // session, and before a dry run renders a prompt — so a refusal costs
     // nothing and leaves nothing behind.
@@ -675,9 +681,13 @@ pub(crate) fn engine_args(
         format!("--repo-root={}", repo_root.display()),
     ];
     if let Some(base) = ah_lib.base_path() {
+        let base = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
         args.push(format!("--ah-lib-base={}", base.display()));
     }
     if let Some(overlay) = ah_lib.overlay_path() {
+        // Absolute, as the person typed it: the loop takes its prompts from
+        // it and counts no relative path.
+        let overlay = std::path::absolute(overlay).unwrap_or_else(|_| overlay.to_path_buf());
         args.push(format!("--ah-lib-overlay={}", overlay.display()));
     }
     if let Some(project_loop) = project_loop {
@@ -1113,8 +1123,8 @@ mod tests {
         );
     }
 
-    /// The security property: a loop the operator neither named nor trusted —
-    /// the reviewed repository's own `.ah/ah-lib-overlay/loops/…` — is refused,
+    /// The security property: a loop in an overlay the operator did not name on
+    /// the command line, and has not said to trust, is refused,
     /// naming the file and both ways to run it, rather than run or skipped.
     #[test]
     #[serial_test::parallel(env)]

@@ -120,6 +120,8 @@ use ah_notification_routing::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+use crate::native_tui_question_pipe::ConsentLook;
+
 /// The logging component and operation (`specs/Logging-Guidelines.md`).
 const COMPONENT: &str = "ah-tui";
 const OPERATION: &str = "tui_inject";
@@ -221,6 +223,8 @@ enum InputParser {
 pub struct ObservedInput {
     /// The chunk submitted the composer at least once.
     pub submitted: bool,
+    /// One of those submits had typed or pasted text before it.
+    pub submitted_text: bool,
 }
 
 impl ComposerModel {
@@ -248,6 +252,7 @@ impl ComposerModel {
     /// may have inserted a newline or selected a completion instead.
     fn submit_key(&mut self, observed: &mut ObservedInput) {
         observed.submitted = true;
+        observed.submitted_text |= self.started;
         if self.after_backslash || self.completion_word {
             self.unfollowable();
         } else {
@@ -344,6 +349,7 @@ impl ComposerModel {
             // either way: a notice is held, never typed into a draft.
             b'\n' => {
                 observed.submitted = true;
+                observed.submitted_text |= self.started;
                 self.unfollowable();
             }
             // Backspace (DEL, and BS from some terminals).
@@ -407,6 +413,36 @@ fn without_submit_keys(bytes: &[u8]) -> (Vec<u8>, usize) {
     }
     kept.append(&mut key);
     (kept, dropped)
+}
+
+/// Ctrl+C as a terminal sends it: the control byte, and the encodings of the
+/// kitty keyboard protocol
+/// (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>) and of xterm's
+/// `modifyOtherKeys`.
+const INTERRUPT_KEYS: [&[u8]; 4] = [b"\x03", b"\x1b[99;5u", b"\x1b[99;5:1u", b"\x1b[27;5;99~"];
+
+/// The Ctrl+C keys in `bytes`, in order, and whether anything else was typed:
+/// a key, or a bracketed paste, whose text is never a key. The terminal's focus
+/// reports are neither.
+fn interrupt_keys(bytes: &[u8]) -> (Vec<u8>, bool) {
+    let mut model = ComposerModel::default();
+    let mut interrupts = Vec::new();
+    let mut others = false;
+    let mut key = Vec::new();
+    for &byte in bytes {
+        key.push(byte);
+        model.observe(&[byte]);
+        if !matches!(model.parser, InputParser::Ground) {
+            continue;
+        }
+        if INTERRUPT_KEYS.contains(&key.as_slice()) {
+            interrupts.append(&mut key);
+        } else if key != b"\x1b[I" && key != b"\x1b[O" {
+            others = true;
+        }
+        key.clear();
+    }
+    (interrupts, others || !key.is_empty())
 }
 
 /// The characters (UTF-8 start bytes and ASCII) in `bytes`.
@@ -486,6 +522,14 @@ pub struct PromptGate {
     /// reached the composer, so the model's count is not trusted alone: the
     /// screen decides ([`Self::check`]).
     startup_input: bool,
+    /// A paste whose submit key was withheld may still be in the composer.
+    /// Nothing is pasted after it until the screen reads the composer empty or
+    /// the agent starts a turn: the next notice would join it, and the same
+    /// notice would be there twice.
+    paste_left_behind: bool,
+    /// Whether the last submit of the operator's had text before it, so it was
+    /// more than a key for a dialog.
+    submitted_text: bool,
 }
 
 impl PromptGate {
@@ -500,6 +544,8 @@ impl PromptGate {
             in_flight: false,
             turn_reported: false,
             startup_input: false,
+            paste_left_behind: false,
+            submitted_text: false,
         }
     }
 
@@ -518,8 +564,10 @@ impl PromptGate {
         // Input after the first turn boundary is composition the model
         // counts; once any arrives, the model's count is trusted again.
         self.startup_input = !self.turn_reported;
-        let submitted = self.composer.observe(bytes).submitted;
+        let observed = self.composer.observe(bytes);
+        let submitted = observed.submitted;
         if submitted {
+            self.submitted_text = observed.submitted_text;
             // A submit starts a turn; the next boundary is that turn's end.
             self.at_prompt_since = None;
         }
@@ -536,6 +584,7 @@ impl PromptGate {
     pub fn observe_turn_started(&mut self) {
         self.at_prompt_since = None;
         self.turn_reported = true;
+        self.paste_left_behind = false;
     }
 
     /// Whether the composer model's count is not trusted alone: what it
@@ -563,7 +612,9 @@ impl PromptGate {
         // declaration for the agent, no prompt in view, a dialog still
         // shown) leaves them counted, so nothing is ever typed after text
         // the person left there.
-        if self.composer_unconfirmed() && screen.composer != ComposerOnScreen::Empty {
+        if (self.composer_unconfirmed() || self.paste_left_behind)
+            && screen.composer != ComposerOnScreen::Empty
+        {
             return Err(Hold::Composing);
         }
         Ok(())
@@ -630,11 +681,19 @@ impl PromptGate {
         self.in_flight = false;
         self.last_injection = Some(now);
         self.at_prompt_since = None;
+        self.paste_left_behind = false;
     }
 
     /// The pasted notice could not be submitted.
     pub fn injection_abandoned(&mut self) {
         self.in_flight = false;
+    }
+
+    /// The submit key of the pasted notice was withheld, so the paste may
+    /// still be in the composer ([`Self::paste_left_behind`]).
+    fn submit_withheld(&mut self) {
+        self.in_flight = false;
+        self.paste_left_behind = true;
     }
 }
 
@@ -1133,6 +1192,8 @@ struct Verifying {
     /// confirmed (or given up), so no key of the operator's is ever submitted
     /// by a retried Enter.
     held_operator_input: Vec<u8>,
+    /// Since when the looks before the next step are unsure.
+    unsure_since: Option<Instant>,
     /// Whether it was submitted at the agent's prompt, between turns. Only
     /// then is the next turn start the turn it submitted; a steering agent
     /// takes one submitted mid-turn into the running turn.
@@ -1225,6 +1286,28 @@ fn hold_reason(hold: Option<Hold>) -> String {
     format!("not delivered within {}s: {why}", PROMPT_HOLD.as_secs())
 }
 
+/// Why a pasted prompt was not submitted when a data-consent dialog or a safety
+/// prompt came up (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs).
+const SUBMIT_WITHHELD: &str = "pasted, and its submit key was withheld because of a dialog";
+
+/// What the status row says when keys of the operator's were not sent
+/// ([`TuiInjectionHost::status_notice`]). It does not quote them.
+const KEYS_NOT_SENT_NOTICE: &str = "input typed just before a dialog was not sent; type it again";
+
+/// What the status row says while a paste whose submit key was withheld may
+/// still be in the agent's composer.
+const PASTE_LEFT_NOTICE: &str = "a pasted message was not submitted because of a dialog; \
+     submit or clear it in the agent's input";
+
+/// How long a submit key waits while looks are unsure
+/// ([`ConsentLook::is_unsure`]); after that it is withheld.
+/// Pages of an onboarding follow each other faster, and the operator's keys wait
+/// as long.
+const UNSURE_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long after an unsure look the next one is made.
+const UNSURE_RETRY: Duration = Duration::from_millis(100);
+
 /// How many characters of a dropped launch prompt its notice quotes.
 const NOTICE_PROMPT_CHARS: usize = 60;
 
@@ -1232,12 +1315,21 @@ const NOTICE_PROMPT_CHARS: usize = 60;
 /// not typed (`specs/Configuration.md` § "The launch prompt of an `assembly`
 /// launch"): the person who launched the session has to type it again, and
 /// the log line alone would leave them waiting for it. The prompt is quoted
-/// on one line, cut at [`NOTICE_PROMPT_CHARS`] characters. `None` for any
-/// other outcome: a typed prompt needs no notice, and one whose submit is not
-/// confirmed is in the agent's composer, where they see it.
+/// on one line, cut at [`NOTICE_PROMPT_CHARS`] characters. A prompt whose
+/// submit key was withheld from a data-consent dialog has a notice too: the
+/// dialog covers the composer, so nothing shows whether the prompt is there.
+/// `None` for any other outcome: a typed prompt needs no notice, and one whose
+/// submit is not confirmed is in the agent's composer, where they see it.
 pub fn launch_prompt_dropped_notice(prompt: &str, outcome: &PromptOutcome) -> Option<String> {
-    let PromptOutcome::NotDelivered(reason) = outcome else {
-        return None;
+    let what = match outcome {
+        PromptOutcome::NotDelivered(reason) => {
+            format!("launch prompt not typed ({reason}); type it again")
+        }
+        PromptOutcome::Ambiguous(reason) if reason == SUBMIT_WITHHELD => format!(
+            "launch prompt not submitted ({reason}); submit it, or type it again if the agent's \
+             input is empty"
+        ),
+        _ => return None,
     };
     let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let quoted = if one_line.chars().count() > NOTICE_PROMPT_CHARS {
@@ -1246,9 +1338,7 @@ pub fn launch_prompt_dropped_notice(prompt: &str, outcome: &PromptOutcome) -> Op
     } else {
         one_line
     };
-    Some(format!(
-        "launch prompt not typed ({reason}); type it again: {quoted}"
-    ))
+    Some(format!("{what}: {quoted}"))
 }
 
 /// A delivered prompt's text as it is pasted: line endings made line feeds
@@ -1277,6 +1367,8 @@ pub struct InFlight {
     pub held_operator_input: Vec<u8>,
     answer: InFlightAnswer,
     injection_id: String,
+    /// Since when the looks before the submit key are unsure.
+    unsure_since: Option<Instant>,
 }
 
 /// The recorder loop's TUI-injection state: the prompt gate, which follows the
@@ -1301,6 +1393,12 @@ pub struct TuiInjectionHost {
     /// not typed ([`launch_prompt_dropped_notice`]), until the person at the
     /// terminal submits something of their own.
     launch_prompt_notice: Option<String>,
+    /// Whether that notice is about a withheld submit key: the keys that answer
+    /// the dialog do not clear it.
+    launch_prompt_withheld: bool,
+    /// Whether keys of the operator's were not sent because of a data-consent
+    /// dialog, until they submit text or the agent starts a turn.
+    keys_not_sent: bool,
 }
 
 impl Default for TuiInjectionHost {
@@ -1317,6 +1415,8 @@ impl Default for TuiInjectionHost {
             launch_prompt_taken: false,
             launch_prompt_text: None,
             launch_prompt_notice: None,
+            launch_prompt_withheld: false,
+            keys_not_sent: false,
         }
     }
 }
@@ -1475,6 +1575,10 @@ impl TuiInjectionHost {
     pub fn turn_started_at(&mut self, now: Instant) {
         self.start_launch_prompt_hold(now, "the agent reported a turn boundary");
         self.gate.observe_turn_started();
+        self.keys_not_sent = false;
+        if std::mem::take(&mut self.launch_prompt_withheld) {
+            self.launch_prompt_notice = None;
+        }
         if let Some(clock) = &self.backstop {
             clock.turn_started(Instant::now());
         }
@@ -1526,6 +1630,40 @@ impl TuiInjectionHost {
         Some(bytes)
     }
 
+    /// Whether the operator typed text at the agent that they have not
+    /// submitted, as far as the composer model follows their keys.
+    pub fn operator_draft_pending(&self) -> bool {
+        !self.gate.composer.is_empty()
+    }
+
+    /// A data-consent dialog came up while the operator's `held` keys waited:
+    /// send only their Ctrl+C through `write`, and have the status row say that
+    /// the rest was not sent.
+    fn keep_keys_from_the_dialog(
+        &mut self,
+        held: &[u8],
+        now: Instant,
+        write: &mut impl FnMut(&[u8]) -> bool,
+    ) {
+        let (interrupts, mut not_sent) = interrupt_keys(held);
+        if !interrupts.is_empty() {
+            if write(&interrupts) {
+                self.operator_wrote(&interrupts, now);
+            } else {
+                not_sent = true;
+            }
+        }
+        if not_sent {
+            self.keys_not_sent = true;
+            warn!(
+                component = COMPONENT,
+                operation = OPERATION,
+                bytes = held.len(),
+                "a dialog came up; the operator\'s input typed just before it was not sent"
+            );
+        }
+    }
+
     /// The operator's `bytes` are written to the agent now. A submit of
     /// theirs starts a turn of their own, so a turn start a delivered prompt
     /// still waits for may be theirs: it is credited to no prompt.
@@ -1535,10 +1673,15 @@ impl TuiInjectionHost {
             self.prompts.awaiting_processed = None;
             self.prompts.turn_start_unattributable = true;
         }
-        if submitted {
-            // The person typed something of their own (the dropped launch
-            // prompt again, or not): the notice has been seen.
+        // The person typed something of their own (the dropped launch prompt
+        // again, or not): the notices have been seen. Those about a
+        // data-consent dialog stay while they answer it.
+        if submitted && (self.gate.submitted_text || !self.launch_prompt_withheld) {
             self.launch_prompt_notice = None;
+            self.launch_prompt_withheld = false;
+        }
+        if submitted && self.gate.submitted_text {
+            self.keys_not_sent = false;
         }
     }
 
@@ -1678,6 +1821,7 @@ impl TuiInjectionHost {
             held_operator_input: Vec::new(),
             answer: InFlightAnswer::Notice(delivery.reply),
             injection_id: delivery.injection_id,
+            unsure_since: None,
         });
     }
 
@@ -1820,6 +1964,23 @@ impl TuiInjectionHost {
         self.launch_prompt_notice.as_deref()
     }
 
+    /// Everything the session's status row says about what was not typed:
+    /// [`Self::launch_prompt_notice`], keys of the operator's that were not sent,
+    /// and a paste that may still be in the agent's composer. The last two come
+    /// from a data-consent dialog.
+    pub fn status_notice(&self) -> Option<String> {
+        let paste_left = self.gate.paste_left_behind && !self.launch_prompt_withheld;
+        let notices: Vec<&str> = [
+            self.keys_not_sent.then_some(KEYS_NOT_SENT_NOTICE),
+            self.launch_prompt_notice(),
+            paste_left.then_some(PASTE_LEFT_NOTICE),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!notices.is_empty()).then(|| notices.join(" \u{b7} "))
+    }
+
     /// The next delivered prompt to paste, when the gate is open: the bytes to
     /// write to the PTY now, reported back with [`Self::prompt_paste_outcome`].
     /// A prompt that waited past [`PROMPT_HOLD`] is answered as not delivered
@@ -1905,6 +2066,7 @@ impl TuiInjectionHost {
             held_operator_input: Vec::new(),
             injection_id: operation_id.clone(),
             answer: InFlightAnswer::Prompt(operation_id),
+            unsure_since: None,
         });
     }
 
@@ -1919,6 +2081,7 @@ impl TuiInjectionHost {
                 .as_deref()
                 .and_then(|text| launch_prompt_dropped_notice(text, &ack.outcome))
             {
+                self.launch_prompt_withheld = matches!(ack.outcome, PromptOutcome::Ambiguous(_));
                 self.launch_prompt_notice = Some(notice);
             }
         }
@@ -1978,15 +2141,32 @@ impl TuiInjectionHost {
     /// is settled. When the prompt's text is still in the composer, the
     /// operator's keys join it there, visibly, without their carriage returns
     /// and line feeds, so no Enter of theirs submits the two as one turn.
+    ///
+    /// While `look` sees a data-consent dialog, the submit key is not pressed
+    /// again: the submit is left unconfirmed, and the operator's held keys are
+    /// treated as in [`Self::submit`]. An unsure look puts the confirmation off.
     pub fn verify(
         &mut self,
         now: Instant,
+        look: ConsentLook,
         composer: ComposerOnScreen,
         mut write: impl FnMut(&[u8]) -> bool,
     ) {
         let Some(mut verifying) = self.verifying.take() else {
             return;
         };
+        if put_off(look, &mut verifying.unsure_since, now) {
+            verifying.check_at = tokio::time::Instant::now() + UNSURE_RETRY;
+            self.verifying = Some(verifying);
+            return;
+        }
+        if !look.is_clear() {
+            self.gate.submit_withheld();
+            self.prompts.answer(verifying.operation_id, PromptOutcome::Unconfirmed);
+            self.keep_keys_from_the_dialog(&verifying.held_operator_input, now, &mut write);
+            return;
+        }
+        verifying.unsure_since = None;
         let mut left_in_composer = false;
         match composer {
             ComposerOnScreen::Empty => {
@@ -2083,22 +2263,49 @@ impl TuiInjectionHost {
 
     /// Send the pending submit key through `write`, then the operator input
     /// held meanwhile, and answer the injector or the prompt's sender.
-    pub fn submit(&mut self, now: Instant, mut write: impl FnMut(&[u8]) -> bool) {
-        let Some(in_flight) = self.in_flight.take() else {
+    ///
+    /// While `look` sees a data-consent dialog, the submit key is withheld: it
+    /// would toggle or confirm the dialog. The notice or prompt is reported as
+    /// not submitted, and nothing more is pasted until its text has left the
+    /// composer. The operator's held keys are not sent either: they were typed
+    /// for the composer while the paste and its confirmation were pending (a
+    /// few seconds at most), and an Enter among them would confirm the dialog.
+    /// The status row tells the operator to type them again
+    /// ([`Self::status_notice`]). Their Ctrl+C is sent: it confirms nothing.
+    ///
+    /// An unsure look puts the submit key off, for [`UNSURE_LIMIT`] at most.
+    pub fn submit(
+        &mut self,
+        now: Instant,
+        look: ConsentLook,
+        mut write: impl FnMut(&[u8]) -> bool,
+    ) {
+        let Some(mut in_flight) = self.in_flight.take() else {
             return;
         };
+        if put_off(look, &mut in_flight.unsure_since, now) {
+            in_flight.submit_at = tokio::time::Instant::now() + UNSURE_RETRY;
+            self.in_flight = Some(in_flight);
+            return;
+        }
+        let withhold = !look.is_clear();
         // Read before the submit moves the gate past the boundary.
         let at_prompt = self.gate.at_prompt_since.is_some();
-        let submitted = write(SUBMIT);
+        let submitted = !withhold && write(SUBMIT);
         if submitted {
             self.gate.injected(now);
         } else {
-            self.gate.injection_abandoned();
+            if withhold {
+                self.gate.submit_withheld();
+            } else {
+                self.gate.injection_abandoned();
+            }
             warn!(
                 component = COMPONENT,
                 operation = OPERATION,
                 injection_id = %in_flight.injection_id,
-                "could not send the submit key after the paste"
+                withheld = withhold,
+                "did not send the submit key after the paste"
             );
         }
         match in_flight.answer {
@@ -2120,6 +2327,7 @@ impl TuiInjectionHost {
                         attempts: 1,
                         check_at: tokio::time::Instant::now() + VERIFY_AFTER_SUBMIT,
                         held_operator_input: in_flight.held_operator_input,
+                        unsure_since: None,
                         at_prompt,
                     });
                     return;
@@ -2127,17 +2335,31 @@ impl TuiInjectionHost {
                     self.prompts.answer(
                         operation_id,
                         PromptOutcome::Ambiguous(
-                            "pasted, and its submit key could not be written".to_string(),
+                            if withhold {
+                                SUBMIT_WITHHELD
+                            } else {
+                                "pasted, and its submit key could not be written"
+                            }
+                            .to_string(),
                         ),
                     );
                 }
             }
         }
-        if !in_flight.held_operator_input.is_empty() {
+        if withhold {
+            self.keep_keys_from_the_dialog(&in_flight.held_operator_input, now, &mut write);
+        } else if !in_flight.held_operator_input.is_empty() {
             self.operator_wrote(&in_flight.held_operator_input, now);
             let _ = write(&in_flight.held_operator_input);
         }
     }
+}
+
+/// Whether a step waits for another look, because `look` is unsure and the
+/// looks have not been unsure for [`UNSURE_LIMIT`] yet.
+fn put_off(look: ConsentLook, unsure_since: &mut Option<Instant>, now: Instant) -> bool {
+    look.is_unsure()
+        && now.saturating_duration_since(*unsure_since.get_or_insert(now)) < UNSURE_LIMIT
 }
 
 /// `text` as one bracketed paste.
@@ -2196,12 +2418,12 @@ mod tests {
         let (paste, pending) = host.next_prompt_paste(now, || FREE)?;
         host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
         let mut written = vec![paste];
-        host.submit(now, |bytes| {
+        host.submit(now, ConsentLook::CLEAR, |bytes| {
             written.push(bytes.to_vec());
             true
         });
         assert!(host.verify_due().is_some(), "the submit is confirmed next");
-        host.verify(now, ComposerOnScreen::Empty, |bytes| {
+        host.verify(now, ConsentLook::CLEAR, ComposerOnScreen::Empty, |bytes| {
             written.push(bytes.to_vec());
             true
         });
@@ -2275,7 +2497,7 @@ mod tests {
         let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
         host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
         let mut written = Vec::new();
-        host.submit(quiet(start), |bytes| {
+        host.submit(quiet(start), ConsentLook::CLEAR, |bytes| {
             written.push(bytes.to_vec());
             true
         });
@@ -2290,10 +2512,15 @@ mod tests {
         );
         // The text stays: the submit key again, twice more.
         for press in 2..=SUBMIT_ATTEMPTS {
-            host.verify(quiet(start), ComposerOnScreen::Text, |bytes| {
-                written.push(bytes.to_vec());
-                true
-            });
+            host.verify(
+                quiet(start),
+                ConsentLook::CLEAR,
+                ComposerOnScreen::Text,
+                |bytes| {
+                    written.push(bytes.to_vec());
+                    true
+                },
+            );
             assert!(acks(&mut host).is_empty(), "press {press}");
         }
         assert_eq!(
@@ -2301,10 +2528,15 @@ mod tests {
             vec![b"\r".to_vec(); usize::from(SUBMIT_ATTEMPTS)],
             "three presses of the submit key, and never the operator's input"
         );
-        host.verify(quiet(start), ComposerOnScreen::Text, |bytes| {
-            written.push(bytes.to_vec());
-            true
-        });
+        host.verify(
+            quiet(start),
+            ConsentLook::CLEAR,
+            ComposerOnScreen::Text,
+            |bytes| {
+                written.push(bytes.to_vec());
+                true
+            },
+        );
         // notif-routing's review of step A (2026-12-08, defect 3): the text
         // was pasted and is still in the composer, so it is not "not
         // delivered" (a resend would type it twice). The operator's held keys
@@ -2342,15 +2574,20 @@ mod tests {
         let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
         host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
         let mut written = Vec::new();
-        host.submit(quiet(start), |bytes| {
+        host.submit(quiet(start), ConsentLook::CLEAR, |bytes| {
             written.push(bytes.to_vec());
             true
         });
         assert_eq!(host.operator_input(b"typed", quiet(start)), None);
-        host.verify(quiet(start), ComposerOnScreen::Unknown, |bytes| {
-            written.push(bytes.to_vec());
-            true
-        });
+        host.verify(
+            quiet(start),
+            ConsentLook::CLEAR,
+            ComposerOnScreen::Unknown,
+            |bytes| {
+                written.push(bytes.to_vec());
+                true
+            },
+        );
         assert_eq!(
             acks(&mut host),
             vec![("op-1".into(), PromptOutcome::Unconfirmed)]
@@ -2370,8 +2607,13 @@ mod tests {
             host.enqueue_prompt(id.into(), "hello".into(), now);
             let (_, pending) = host.next_prompt_paste(quiet(now), || FREE).expect("paste");
             host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
-            host.submit(quiet(now), |_| true);
-            host.verify(quiet(now), ComposerOnScreen::Empty, |_| true);
+            host.submit(quiet(now), ConsentLook::CLEAR, |_| true);
+            host.verify(
+                quiet(now),
+                ConsentLook::CLEAR,
+                ComposerOnScreen::Empty,
+                |_| true,
+            );
         };
         let start = Instant::now();
 
@@ -2433,8 +2675,13 @@ mod tests {
         host.enqueue_prompt("op-1".into(), "hello".into(), start);
         let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
         host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
-        host.submit(quiet(start), |_| true);
-        host.verify(quiet(start), ComposerOnScreen::Empty, |_| true);
+        host.submit(quiet(start), ConsentLook::CLEAR, |_| true);
+        host.verify(
+            quiet(start),
+            ConsentLook::CLEAR,
+            ComposerOnScreen::Empty,
+            |_| true,
+        );
         assert_eq!(
             acks(&mut host),
             vec![("op-1".into(), PromptOutcome::Delivered)]
@@ -2457,8 +2704,13 @@ mod tests {
             host.enqueue_prompt(id.into(), "hello".into(), start);
             let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
             host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
-            host.submit(quiet(start), |_| true);
-            host.verify(quiet(start), ComposerOnScreen::Empty, |_| true);
+            host.submit(quiet(start), ConsentLook::CLEAR, |_| true);
+            host.verify(
+                quiet(start),
+                ConsentLook::CLEAR,
+                ComposerOnScreen::Empty,
+                |_| true,
+            );
         }
         assert_eq!(
             acks(&mut host),
@@ -2481,7 +2733,7 @@ mod tests {
         host.enqueue_prompt("op-1".into(), "hello".into(), start);
         let (_, pending) = host.next_prompt_paste(quiet(start), || FREE).expect("paste");
         host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
-        host.submit(quiet(start), |_| true);
+        host.submit(quiet(start), ConsentLook::CLEAR, |_| true);
         assert_eq!(host.operator_input(b"x", quiet(start)), None, "held");
         host.turn_started();
         assert_eq!(
@@ -3038,7 +3290,7 @@ mod tests {
             "never into the notice"
         );
         let mut written = Vec::new();
-        host.submit(quiet(start), |bytes| {
+        host.submit(quiet(start), ConsentLook::CLEAR, |bytes| {
             written.push(bytes.to_vec());
             true
         });
@@ -3532,7 +3784,7 @@ mod tests {
         assert!(host.submit_due().is_some());
         assert_eq!(host.operator_input(b"typed", quiet(start)), None, "held");
         let mut written = Vec::new();
-        host.submit(quiet(start), |bytes| {
+        host.submit(quiet(start), ConsentLook::CLEAR, |bytes| {
             written.push(bytes.to_vec());
             true
         });
@@ -3554,6 +3806,232 @@ mod tests {
         });
         assert!(host.handle_event(event, quiet(later), || FREE).is_none());
         assert_eq!(typed.await, Ok(false), "the composer held operator text");
+    }
+
+    /// A notice whose submit key was withheld from a data-consent dialog is
+    /// given back and not pasted a second time while the first may still be in
+    /// the composer: a screen that cannot say holds it, until the composer reads
+    /// empty or the agent starts a turn. The operator's Enter, held since before
+    /// the dialog, is not written into it.
+    #[tokio::test]
+    async fn a_withheld_notice_is_not_pasted_twice() {
+        let mut host = TuiInjectionHost::default();
+        host.accept(
+            &decision("ses-1", Some(InjectionBoundary::NextTurn)),
+            Some("ses-1"),
+            |session| {
+                Some(InjectionScope {
+                    session_id: session.to_string(),
+                    org_id: "org".to_string(),
+                    database: PathBuf::from("/nonexistent/daemon.sqlite"),
+                    endpoint: None,
+                })
+            },
+        )
+        .expect("armed");
+        let deliver = |host: &mut TuiInjectionHost, now: Instant, composer: ComposerOnScreen| {
+            let (reply, typed) = oneshot::channel();
+            let event = InjectorEvent::Deliver(Delivery {
+                injection_id: "ahevent_x".into(),
+                text: "notice".into(),
+                reply,
+            });
+            let screen = ScreenFacts { composer, ..FREE };
+            (host.handle_event(event, now, || screen), typed)
+        };
+        let start = Instant::now();
+        host.turn_ended(start);
+        let now = quiet(start);
+        let (paste, typed) = deliver(&mut host, now, ComposerOnScreen::Unknown);
+        let (_, pending) = paste.expect("the gate is open");
+        host.paste_outcome(pending, true, tokio::time::Instant::now());
+        assert_eq!(host.operator_input(b"y\r", now), None, "held");
+        let mut written = Vec::new();
+        host.submit(now, ConsentLook::DIALOG, |bytes| {
+            written.push(bytes.to_vec());
+            true
+        });
+        assert!(written.is_empty(), "nothing into the dialog: {written:?}");
+        assert_eq!(typed.await, Ok(false), "the claim is given back");
+        let said = host.status_notice().expect("the operator is told");
+        assert!(said.contains(KEYS_NOT_SENT_NOTICE), "{said}");
+        assert!(said.contains(PASTE_LEFT_NOTICE), "{said}");
+        assert_eq!(
+            host.operator_input(b"\r", now),
+            Some(&b"\r"[..]),
+            "the operator answers the dialog"
+        );
+        assert_eq!(
+            host.status_notice(),
+            Some(said),
+            "the answer to the dialog clears nothing"
+        );
+
+        // The dialog is answered and the agent is at its prompt again.
+        host.turn_ended(now);
+        let later = quiet(now);
+        let (again, _) = deliver(&mut host, later, ComposerOnScreen::Unknown);
+        assert!(again.is_none(), "the first paste may still be there");
+        let (again, _) = deliver(&mut host, later, ComposerOnScreen::Empty);
+        assert!(again.is_some(), "the composer reads empty");
+        // A turn that started took what was in the composer.
+        host.turn_started_at(later);
+        assert_eq!(host.status_notice(), None, "said until a turn starts");
+        host.turn_ended(later);
+        let (again, _) = deliver(&mut host, quiet(later), ComposerOnScreen::Unknown);
+        assert!(again.is_some(), "after a turn start");
+    }
+
+    /// A launch prompt whose submit key was withheld says so on the status row:
+    /// the dialog covers the composer it was pasted into.
+    #[test]
+    fn a_withheld_launch_prompt_leaves_a_notice() {
+        const TOKEN: &str = "token-1";
+        let start = Instant::now();
+        let mut host = TuiInjectionHost::default();
+        host.enqueue_launch_prompt(TOKEN, TOKEN, "/review src/lib.rs".into())
+            .expect("taken");
+        host.launch_prompt_agent_started(TOKEN, TOKEN, start).expect("started");
+        host.turn_started_at(start);
+        host.turn_ended(start);
+        let now = quiet(start);
+        let (_, pending) = host.next_prompt_paste(now, || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.submit(now, ConsentLook::DIALOG, |_| panic!("nothing is written"));
+        assert!(matches!(
+            acks(&mut host).as_slice(),
+            [(_, PromptOutcome::Ambiguous(_))]
+        ));
+        let notice = host.launch_prompt_notice().expect("a notice");
+        assert!(
+            notice.starts_with("launch prompt not submitted")
+                && notice.ends_with("/review src/lib.rs"),
+            "{notice}"
+        );
+        host.operator_input(b"\r", now);
+        assert!(
+            host.launch_prompt_notice().is_some(),
+            "the answer to the dialog keeps it"
+        );
+        host.operator_input(b"/review src/lib.rs\r", now);
+        assert_eq!(host.launch_prompt_notice(), None, "typed again");
+    }
+
+    /// A Ctrl+C held with other keys goes through, in each encoding a terminal
+    /// sends, and the rest is named on the status row; one in a paste is text.
+    /// Text the operator then submits clears the notice.
+    #[test]
+    fn a_held_interrupt_is_sent_and_the_other_keys_are_named() {
+        for (held, sent, told) in [
+            (&b"\x03"[..], &b"\x03"[..], false),
+            (b"\x1b[99;5u", b"\x1b[99;5u", false),
+            (b"\x1b[27;5;99~", b"\x1b[27;5;99~", false),
+            (b"no\r\x03\x03\r", b"\x03\x03", true),
+            (b"\x1b[200~a\x03b\x1b[201~", b"", true),
+            (b"\x1b[I", b"", false),
+            (b"y\r", b"", true),
+        ] {
+            let start = Instant::now();
+            let mut host = TuiInjectionHost::default();
+            host.turn_ended(start);
+            host.enqueue_prompt("op-1".into(), "hello".into(), start);
+            let now = quiet(start);
+            let (_, pending) = host.next_prompt_paste(now, || FREE).expect("paste");
+            host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+            assert_eq!(host.operator_input(held, now), None, "held");
+            let mut written = Vec::new();
+            host.submit(now, ConsentLook::DIALOG, |bytes| {
+                written.extend_from_slice(bytes);
+                true
+            });
+            assert_eq!(written, sent, "{held:?}");
+            let names_keys = |host: &TuiInjectionHost| {
+                host.status_notice().is_some_and(|said| said.contains(KEYS_NOT_SENT_NOTICE))
+            };
+            assert_eq!(names_keys(&host), told, "{held:?}");
+            host.operator_input(b"typed again\r", now);
+            assert!(!names_keys(&host), "{held:?}: typed again");
+        }
+    }
+
+    /// An unsure look puts the submit key and its confirmation off, and a clear
+    /// one lets them through; looks that stay unsure withhold the key.
+    #[test]
+    fn an_unsure_look_puts_the_submit_key_off() {
+        for step in ["submit", "confirm"] {
+            for clears in [true, false] {
+                let start = Instant::now();
+                let mut host = TuiInjectionHost::default();
+                host.turn_ended(start);
+                host.enqueue_prompt("op-1".into(), "hello".into(), start);
+                let now = quiet(start);
+                let (_, pending) = host.next_prompt_paste(now, || FREE).expect("paste");
+                host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+                let written = std::cell::RefCell::new(Vec::new());
+                let write = |bytes: &[u8]| {
+                    written.borrow_mut().extend_from_slice(bytes);
+                    true
+                };
+                if step == "confirm" {
+                    host.submit(now, ConsentLook::CLEAR, write);
+                    written.borrow_mut().clear();
+                }
+                let press = |host: &mut TuiInjectionHost, at: Instant, look: ConsentLook| {
+                    if step == "confirm" {
+                        host.verify(at, look, ComposerOnScreen::Text, write);
+                    } else {
+                        host.submit(at, look, write);
+                    }
+                };
+                press(&mut host, now, ConsentLook::UNSURE);
+                press(
+                    &mut host,
+                    now + UNSURE_LIMIT - Duration::from_millis(1),
+                    ConsentLook::UNSURE,
+                );
+                assert!(written.borrow().is_empty(), "{step}: put off");
+                assert!(acks(&mut host).is_empty(), "{step}: not given up");
+                let look = if clears {
+                    ConsentLook::CLEAR
+                } else {
+                    ConsentLook::UNSURE
+                };
+                press(&mut host, now + UNSURE_LIMIT, look);
+                let expected: &[u8] = if clears { b"\r" } else { b"" };
+                assert_eq!(written.borrow().as_slice(), expected, "{step}, {clears}");
+                assert_eq!(
+                    acks(&mut host).len(),
+                    usize::from(!clears),
+                    "{step}, {clears}"
+                );
+            }
+        }
+    }
+
+    /// A delivered prompt whose confirmation finds a data-consent dialog is
+    /// answered unconfirmed; no submit key is pressed again and the operator's
+    /// held keys are not written.
+    #[test]
+    fn a_confirmation_that_finds_a_consent_dialog_writes_nothing() {
+        let start = Instant::now();
+        let mut host = TuiInjectionHost::default();
+        host.turn_ended(start);
+        host.enqueue_prompt("op-1".into(), "hello".into(), start);
+        let now = quiet(start);
+        let (_, pending) = host.next_prompt_paste(now, || FREE).expect("paste");
+        host.prompt_paste_outcome(pending, true, tokio::time::Instant::now());
+        host.submit(now, ConsentLook::CLEAR, |_| true);
+        assert_eq!(host.operator_input(b"y\r", now), None, "held");
+        host.verify(now, ConsentLook::DIALOG, ComposerOnScreen::Text, |bytes| {
+            panic!("written into the dialog: {bytes:?}")
+        });
+        assert_eq!(
+            acks(&mut host),
+            vec![("op-1".to_string(), PromptOutcome::Unconfirmed)]
+        );
+        assert!(host.verify_due().is_none(), "settled");
+        let said = host.status_notice().expect("the operator is told");
+        assert!(said.contains(KEYS_NOT_SENT_NOTICE), "{said}");
     }
 
     /// A queue in a real, migrated daemon database, for the injector.

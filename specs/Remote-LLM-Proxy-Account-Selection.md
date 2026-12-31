@@ -760,7 +760,9 @@ holding one error;
 
 The reset is the latest of those that lie ahead. A refusal whose `reason` is
 `MODEL_CAPACITY_EXHAUSTED` or `MODEL_CAPACITY_EXCEEDED` states no quota reset.
-A reset stated here takes precedence over `Retry-After`.
+A reset stated here takes precedence over `Retry-After`; without one, a
+`Retry-After` the refusal carries is its stated reset, and the refusal logs
+no warning.
 
 This format is known from Google's published types and the open-source Gemini
 CLI, not from a refusal captured in production. When a `429` classified as a
@@ -780,7 +782,8 @@ types are present) and never a value.
   clear the hold.
 - A refusal of a request with no group holds the whole account for five
   minutes at most, whatever reset it states: the proxy cannot tell what the
-  reset covers.
+  reset covers. The clamp warning is logged only when the 8-day bound
+  shortened a hold, never for this five-minute cap.
 - A request is held back when its account is held as a whole, or its group
   is. A request with no group (`loadCodeAssist`, a quota lookup) is held back
   only by a hold on the whole account.
@@ -803,16 +806,39 @@ the request's group. In addition:
 
 - **All accounts held.** With no alternate for the group, the session stays
   where it is, and no request moves it until an account's group is released.
-- **Accounts held for different groups.** When the alternate is itself held
-  for the other group, the request alone is sent on it (`request_detoured`,
-  reason `model_group_limited`) and the session keeps its account. Re-binding
-  would move a session that uses both groups back and forth.
+- **An alternate held for nothing is preferred.** Among the alternates for
+  the request's group, an account held for no group and not as a whole is
+  chosen before one held for the other group, whatever their scores. The
+  session re-binds to it once, as § Runtime switching and wait-out says, and
+  stays there until it meets a limit of its own there.
+- **Accounts held for different groups.** Only when every alternate is held
+  for the other group is the request alone sent on one of them
+  (`request_detoured`, reason `model_group_limited`) while the session keeps
+  its account. Re-binding would move a session that uses both groups back and
+  forth. Such a detour is no last attempt: its answer is handled as any
+  answer of the account it was sent on, within the roll-over bound. A `429`
+  rolls over to the next alternate by these rules, a suspect `401` is
+  detoured once, and an organization refusal makes the detour's account
+  unhealthy, not the session's own: the request rolls over and the session
+  keeps its account. A further detour among accounts held for the other group
+  is reason `model_group_limited` too. The roll-over of a suspect `401`'s
+  detour that meets a `429`
+  ([§ What each state does](#what-each-state-does)) follows these rules as
+  well: when the account that serves the request is held for another group
+  than the request's (for a request with no group, for any group), the
+  request is detoured there and the session is not switched.
+- **A request with no group.** The same preference applies: an alternate
+  held for nothing is chosen first and the session re-binds to it. When every
+  alternate is held for some group, the request is detoured, not re-bound.
 
 **What the session is told.** When every account the session may use is held
 for the request's group, the `429` names the earliest of those groups'
 resets: in `Retry-After` as for every agent, and in `quotaResetTimeStamp`,
 `quotaResetDelay` and `retryDelay`, each where the answer carries it. Google's
-message text is not changed.
+message text is not changed. A passed-on `429` of a request with no group
+keeps Google's own reset fields, since the proxy cannot say which group they
+describe; its `Retry-After` names the earliest release, as "The last `429`"
+in [§ Runtime switching and wait-out](#runtime-switching-and-wait-out) says.
 
 **What the operator sees.** In the status document an agy account lists its
 held groups in `limited_groups` (`group`, `until_ms`). `limited_until_ms` and
@@ -970,7 +996,9 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   `429` does ([§ Runtime switching and wait-out](#runtime-switching-and-wait-out),
   roll-over bound): as on any roll-over, the session is switched to the
   account that serves the request (`account_switched`, reason
-  `rate_limit`), and the request reaches the agent with a `429` only when
+  `rate_limit`; on an agy account held for another group than the
+  request's, the request is detoured there instead,
+  [§ Model groups](#model-groups)), and the request reaches the agent with a `429` only when
   no permitted account is left untried and unlimited. Any other answer of
   the detour goes to the agent: a request is detoured at most once (a
   detour its organization refuses excepted, § The organization refusal).
@@ -1703,8 +1731,9 @@ The index of every decision is in
   Rationale: the two groups have separate quotas that can stay used up for
   days. A five-minute hold on the whole account expired and was renewed again
   and again, which moved sessions between two spent accounts and withheld the
-  group that still had quota. A request whose alternate is held for the other
-  group is detoured rather than re-bound, because a session that uses both
-  groups would otherwise change accounts on every request. A model outside
+  group that still had quota. An alternate held for no group is preferred and
+  the session moves to it once; a request is detoured rather than re-bound
+  only when every alternate is held for the other group, because a session
+  that uses both groups would otherwise change accounts on every request. A model outside
   both groups keeps the five-minute hold on the whole account: guessing its
   group could withhold a usable group for days.

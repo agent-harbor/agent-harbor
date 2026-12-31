@@ -1114,6 +1114,10 @@ fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) 
 
 stackable_hooks::hook! {
     unsafe fn fork() -> libc::pid_t => my_fork {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!();
+        }
         // A child forked from a multithreaded process has only the forking
         // thread: a lock another thread held at the fork is never released
         // there, and the child keeps every descriptor it inherited (a build
@@ -1195,6 +1199,13 @@ unsafe fn emit_exec_command_start(
     if crate::silence::is_silent() {
         return;
     }
+    // Short-circuit before `extract_command_info` / `get_current_dir` (`getcwd`)
+    // whenever zero-syscall pass-through is active or the shim has no recorder
+    // socket configured (including `node` and `sshd-auth` where state is Disabled).
+    #[cfg(target_os = "linux")]
+    if crate::core::zero_syscall_passthrough() || crate::core::ready_socket_path().is_none() {
+        return;
+    }
     let (executable, args, env, cwd) =
         unsafe { extract_command_info(exec_path, exec_argv, exec_envp) };
     // In exec context the *current* process is the child (post-fork),
@@ -1224,6 +1235,10 @@ fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
 
 stackable_hooks::hook! {
     unsafe fn execve(path: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execve {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(path, argv, envp);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1275,6 +1290,10 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execvp(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execvp {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(file, argv);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1323,6 +1342,10 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn execv(file: *const libc::c_char, argv: *const *mut libc::c_char) -> libc::c_int => my_execv {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(file, argv);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1378,6 +1401,10 @@ stackable_hooks::hook! {
         if !stackable_hooks::real_exists!("execveat") {
             return crate::exec_veto::fail_with(libc::ENOSYS);
         }
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(dirfd, pathname, argv, envp, flags);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1420,6 +1447,10 @@ stackable_hooks::hook! {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn execvpe(file: *const libc::c_char, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_execvpe {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(file, argv, envp);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1467,6 +1498,10 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawn(pid: *mut libc::pid_t, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawn {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1596,6 +1631,10 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn posix_spawnp(pid: *mut libc::pid_t, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_posix_spawnp {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(pid, file, file_actions, attrp, argv, envp);
+        }
         // The exec-time veto, before anything else this hook does: a
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
@@ -1727,6 +1766,10 @@ stackable_hooks::hook! {
 
 stackable_hooks::hook! {
     unsafe fn write(fd: libc::c_int, buf: *const c_void, count: libc::size_t) -> libc::ssize_t => my_write {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(fd, buf, count);
+        }
         let result = stackable_hooks::call_next!(fd, buf, count);
 
         if result > 0 {
@@ -1739,6 +1782,10 @@ stackable_hooks::hook! {
 }
 stackable_hooks::hook! {
     unsafe fn writev(fd: libc::c_int, iov: *const libc::iovec, iovcnt: libc::c_int) -> libc::ssize_t => my_writev {
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(fd, iov, iovcnt);
+        }
         let result = stackable_hooks::call_next!(fd, iov, iovcnt);
 
         if result > 0 && !crate::silence::is_silent() {
@@ -2245,7 +2292,12 @@ fn exit_status(exit_code: i32) -> libc::c_int {
 // This is the most commonly used exit function in C/C++ programs.
 stackable_hooks::hook! {
     unsafe fn exit(status: libc::c_int) -> ! => my_exit {
-        // Send CommandEnd for ourselves before exiting
+        #[cfg(target_os = "linux")]
+        if !crate::core::zero_syscall_passthrough() {
+            // Send CommandEnd for ourselves before exiting
+            send_self_command_end(status);
+        }
+        #[cfg(not(target_os = "linux"))]
         send_self_command_end(status);
 
         // Continue with the real exit
@@ -2265,6 +2317,11 @@ stackable_hooks::hook! {
 // @spec specs/Command-Execution-Tracing.md § "9. Signal-context safety"
 stackable_hooks::hook! {
     unsafe fn _exit(status: libc::c_int) -> ! => my_underscore_exit {
+        #[cfg(target_os = "linux")]
+        if !crate::core::zero_syscall_passthrough() {
+            send_self_end_signal_safe(status);
+        }
+        #[cfg(not(target_os = "linux"))]
         send_self_end_signal_safe(status);
 
         // Continue with the real _exit
@@ -2345,7 +2402,8 @@ fn go_silent_before_filter() {
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
     unsafe fn prctl(option: libc::c_int, arg2: libc::c_ulong, arg3: libc::c_ulong, arg4: libc::c_ulong, arg5: libc::c_ulong) -> libc::c_int => my_prctl {
-        if option != libc::PR_SET_SECCOMP {
+        // A debugger in pass-through reports nothing, so no report ends here.
+        if option != libc::PR_SET_SECCOMP || crate::core::zero_syscall_passthrough() {
             return stackable_hooks::call_next!(option, arg2, arg3, arg4, arg5);
         }
         go_silent_before_filter();
@@ -2472,6 +2530,10 @@ stackable_hooks::hook! {
         if !stackable_hooks::real_exists!("pidfd_spawn") {
             return libc::ENOSYS;
         }
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(pidfd, path, file_actions, attrp, argv, envp);
+        }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
         if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
@@ -2488,6 +2550,10 @@ stackable_hooks::hook! {
         // (`stackable_hooks::ld_preload::real_exists`).
         if !stackable_hooks::real_exists!("pidfd_spawnp") {
             return libc::ENOSYS;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::core::zero_syscall_passthrough() {
+            return stackable_hooks::call_next!(pidfd, file, file_actions, attrp, argv, envp);
         }
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
         if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, crate::exec_veto::Environment::Given(envp), file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
