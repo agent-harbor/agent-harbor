@@ -232,10 +232,10 @@ fn from_local_database(uid: &str) -> Selection {
         move || async move { local_fragments(&uid).await }
     });
     let (outcome, injected) = match read {
-        Ok(fragments) => (
-            DbLayerOutcome::Loaded(fragments.iter().map(|f| f.0.clone()).collect()),
-            injected_layers(fragments),
-        ),
+        Ok(fragments) => {
+            let (names, injected) = merged(fragments);
+            (DbLayerOutcome::Loaded(names), injected)
+        }
         Err(error) => {
             warn_once(&format!(
                 "warning: the DB workspace layer of workspace {uid} could not be read from the \
@@ -326,10 +326,10 @@ fn from_server(
                 .into_iter()
                 .map(|f| (f.fragment_name, f.document, f.enforced))
                 .collect();
-            let names = fragments.iter().map(|f| f.0.clone()).collect();
+            let (names, injected) = merged(fragments);
             Selection {
                 layer: layer(DbLayerOutcome::Loaded(names)),
-                injected: injected_layers(fragments),
+                injected,
                 workspace: changed.then(|| WorkspaceResolution::detect(root)).flatten(),
             }
         }
@@ -376,13 +376,14 @@ fn from_server(
                         .into_iter()
                         .map(|f| (f.name, f.document, f.enforced))
                         .collect();
+                    let (names, injected) = merged(fragments);
                     Selection {
                         layer: layer(DbLayerOutcome::Stale {
-                            fragments: fragments.iter().map(|f| f.0.clone()).collect(),
+                            fragments: names,
                             confirmed_at,
                             reason,
                         }),
-                        injected: injected_layers(fragments),
+                        injected,
                         // The enrollment record already holds what the server
                         // last said; a stale answer must not rewrite it.
                         workspace: None,
@@ -614,12 +615,85 @@ fn fetch(first: &ConfigResult, target: &RestTargetArgs, uid: &str) -> Fetched {
     }
 }
 
+/// The layers of `fragments` ([`injected_layers`]) and the names of the
+/// fragments they merge, which the layer's report lists.
+fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
+    let injected = injected_layers(fragments, &ah_extensions::manage::load_installed_manifest);
+    let names = injected.iter().filter_map(|layer| layer.fragment.clone()).collect();
+    (names, injected)
+}
+
 /// One [`InjectedLayer`] per fragment, so `--explain` names the owning one.
-fn injected_layers(fragments: Vec<Fragment>) -> Vec<InjectedLayer> {
+///
+/// A setup's own fragment (`extension-setup:<extension>`) that holds a key a
+/// setup may not write is left out, and reported
+/// ([`ah_extensions::setup::refused_setup_fragment_key`]). From one that is
+/// kept, the values of options the Extension's manifest, as `installed`
+/// reads it, now declares as `secret-ref` or `json` are left out, and
+/// reported ([`ah_extensions::setup::ignore_unwritable_setup_options`]).
+/// When that manifest is there but does not load, which values those are
+/// cannot be told, so the fragment is left out, and reported. A fragment
+/// whose Extension this client's store does not hold is kept: the
+/// Extension may be installed only where the session runs. The execution
+/// profiles of a setup's fragment are left out of every one kept, and
+/// reported ([`ah_extensions::setup::leave_out_setup_profiles`]); its options
+/// stay.
+fn injected_layers(
+    fragments: Vec<Fragment>,
+    installed: &ah_extensions::manage::InstalledManifestReader<'_>,
+) -> Vec<InjectedLayer> {
     fragments
         .into_iter()
-        .map(|(name, document, enforced)| {
-            InjectedLayer::with_fragment_and_pins(Scope::DbWorkspace, document, name, enforced)
+        .filter(|(name, document, _)| {
+            let refused = ah_extensions::setup::refused_setup_fragment_key(name, document);
+            if let Some(key) = &refused {
+                warn_once(&format!(
+                    "warning: the DB workspace layer's fragment {name} holds `{key}`, which a \
+                     setup may not write; the fragment is left out"
+                ));
+            }
+            refused.is_none()
+        })
+        .filter_map(|(name, mut document, enforced)| {
+            for profile in ah_extensions::setup::leave_out_setup_profiles(&name, &mut document) {
+                warn_once(&format!(
+                    "warning: the DB workspace layer's fragment {name} holds the execution \
+                     profile `{profile}`, which a setup may not create yet; the profile is left \
+                     out"
+                ));
+            }
+            if let Some(extension) = ah_extensions::setup::setup_fragment_extension(&name) {
+                match installed(extension) {
+                    Ok(Some(manifest)) => {
+                        for key in ah_extensions::setup::ignore_unwritable_setup_options(
+                            &name,
+                            &mut document,
+                            &manifest,
+                        ) {
+                            warn_once(&format!(
+                                "warning: the DB workspace layer's fragment {name} holds a value \
+                                 for `{key}`, an option its Extension now declares as secret-ref \
+                                 or json; the value is ignored"
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn_once(&format!(
+                            "warning: the DB workspace layer's fragment {name} belongs to an \
+                             Extension whose installed manifest does not load ({error}); the \
+                             fragment is left out"
+                        ));
+                        return None;
+                    }
+                }
+            }
+            Some(InjectedLayer::with_fragment_and_pins(
+                Scope::DbWorkspace,
+                document,
+                name,
+                enforced,
+            ))
         })
         .collect()
 }
@@ -678,6 +752,193 @@ fn warn_once(message: &str) {
 mod tests {
     use super::*;
     use ah_rest_client::RestClientError;
+
+    /// A setup's fragment holding a key a setup may not write is not merged;
+    /// another setup's fragment of its own options, and a fragment that is not
+    /// a setup's, are.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setup_fragment_holding_a_refused_key_is_not_merged() {
+        let policy =
+            |class: &str| serde_json::json!({"repo": {"llm-policy": {"classification": class}}});
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:toy".to_string(),
+                    policy("open-source"),
+                    Vec::new(),
+                ),
+                (
+                    "extension-setup:kept".to_string(),
+                    serde_json::json!({"extensions": {"kept": {"options": {"room": "kitchen"}}}}),
+                    Vec::new(),
+                ),
+                ("workspace".to_string(), policy("proprietary"), Vec::new()),
+            ],
+            &|_| Ok(None),
+        );
+        let names: Vec<_> =
+            layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
+        assert_eq!(names, ["extension-setup:kept", "workspace"]);
+    }
+
+    /// The execution profiles of a setup's fragment are not merged, whether or
+    /// not its Extension is in this client's store; its options are, and the
+    /// user's own fragment keeps the same profile.
+    #[test]
+    fn a_setup_fragments_profiles_are_not_merged_and_its_options_are() {
+        let options = serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}});
+        let profiles = serde_json::json!({"execution-profiles": {
+            "ext:toy/lesson": {"sudo": {"run-as": "root"}}}});
+        let mut written = options.clone();
+        written["execution-profiles"] = profiles["execution-profiles"].clone();
+        let manifest: ah_extensions::ExtensionManifest = toml::from_str(
+            "name = \"toy\"\nversion = \"1.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n",
+        )
+        .expect("the toy manifest parses");
+        for in_store in [true, false] {
+            let layers = injected_layers(
+                vec![
+                    (
+                        "extension-setup:toy".to_string(),
+                        written.clone(),
+                        Vec::new(),
+                    ),
+                    (
+                        "execution-profiles".to_string(),
+                        profiles.clone(),
+                        Vec::new(),
+                    ),
+                ],
+                &|name| Ok((in_store && name == "toy").then(|| manifest.clone())),
+            );
+            let merged: Vec<_> = layers
+                .iter()
+                .map(|layer| {
+                    (
+                        layer.fragment.clone().unwrap_or_default(),
+                        layer.json.clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                merged,
+                [
+                    ("extension-setup:toy".to_string(), options.clone()),
+                    ("execution-profiles".to_string(), profiles.clone())
+                ],
+                "in the store: {in_store}"
+            );
+        }
+    }
+
+    /// A value a setup wrote for an option that the installed manifest now
+    /// declares as `json` is left out of the setup's layer; its string option
+    /// stays, and the user's own fragment keeps the same value.
+    #[test]
+    fn a_setup_value_for_an_option_now_json_is_not_merged() {
+        let options = serde_json::json!({"extensions": {"toy": {"options": {
+            "room": "kitchen", "folders": "[\"/\"]"}}}});
+        let updated: ah_extensions::ExtensionManifest = toml::from_str(
+            "name = \"toy\"\nversion = \"2.0.0\"\ndescription = \"toy\"\n\n\
+             [[options]]\nkey = \"room\"\ntype = \"string\"\n\n\
+             [[options]]\nkey = \"folders\"\ntype = \"json\"\n",
+        )
+        .expect("the toy manifest parses");
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:toy".to_string(),
+                    options.clone(),
+                    Vec::new(),
+                ),
+                ("extensions".to_string(), options.clone(), Vec::new()),
+            ],
+            &|name| Ok((name == "toy").then(|| updated.clone())),
+        );
+        let json: Vec<_> = layers.iter().map(|layer| layer.json.clone()).collect();
+        assert_eq!(
+            json,
+            [
+                serde_json::json!({"extensions": {"toy": {"options": {"room": "kitchen"}}}}),
+                options
+            ]
+        );
+    }
+
+    /// A setup's fragment whose Extension has an installed manifest that does
+    /// not load is not merged, since which of its values the manifest leaves
+    /// out cannot be told. One whose Extension is not in this client's store
+    /// is merged as it is, and so is the user's own fragment.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setup_fragment_whose_manifest_does_not_load_is_not_merged() {
+        fn options(extension: &str) -> serde_json::Value {
+            serde_json::json!({"extensions": {extension: {"options": {"room": "hall"}}}})
+        }
+        let layers = injected_layers(
+            vec![
+                (
+                    "extension-setup:broken".to_string(),
+                    options("broken"),
+                    Vec::new(),
+                ),
+                (
+                    "extension-setup:elsewhere".to_string(),
+                    options("elsewhere"),
+                    Vec::new(),
+                ),
+                ("extensions".to_string(), options("broken"), Vec::new()),
+            ],
+            &|name| match name {
+                "broken" => Err(ah_extensions::ExtensionError::Validation(
+                    "a manifest that does not load".to_string(),
+                )),
+                _ => Ok(None),
+            },
+        );
+        let merged: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                (
+                    layer.fragment.clone().unwrap_or_default(),
+                    layer.json.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            merged,
+            [
+                (
+                    "extension-setup:elsewhere".to_string(),
+                    options("elsewhere")
+                ),
+                ("extensions".to_string(), options("broken")),
+            ],
+            "only the fragment whose manifest does not load is left out"
+        );
+    }
+
+    /// The layer's report lists the fragments it merges, not one left out.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_layer_report_names_only_the_merged_fragments() {
+        let (names, injected) = merged(vec![
+            (
+                "extension-setup:toy".to_string(),
+                serde_json::json!({"repositories": {"x": {"llm-policy": {}}}}),
+                Vec::new(),
+            ),
+            (
+                "workspace".to_string(),
+                serde_json::json!({"ui": "tui"}),
+                Vec::new(),
+            ),
+        ]);
+        assert_eq!(names, ["workspace"]);
+        assert_eq!(injected.len(), 1);
+    }
 
     fn server_error(status: u16) -> RestClientError {
         RestClientError::ServerError {

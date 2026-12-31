@@ -2325,9 +2325,13 @@ the user starts after installation:
 
 An Extension without `[setup]`, or with a trivial one, is ready once its options are set.
 
-**What a setup session may change:** the configuration keys, bindings, execution profiles and
-state-directory files its approved plan lists. Profiles it creates are named
-`ext:<extension>/<id>` and are always narrower than the install grant. **It may not:** grant
+**What a setup session may change:** the options its Extension declares, bindings, execution
+profiles and state-directory files its approved plan lists. _Approved 2026-12-28 by the Principles
+Council (design choice, reversible)._ Profiles it creates are named
+`ext:<extension>/<id>` and are always narrower than the install grant. Nothing compares a
+profile with the install grant yet, so a setup creates no execution profile for now: a plan that
+holds an `execution_profile` operation is refused (§ "The setup plan and its operations").
+_Pending approval._ **It may not:** grant
 itself capabilities, credentials or network beyond the install grant; change inbound or voice
 authority policies; enroll voices or touch biometric profiles; install anything on a device; or
 touch another Extension's resources. The `extension-setup` profile has no repositories unless the
@@ -2345,14 +2349,36 @@ with its before- and after-values, the self-test result) is kept like any sessio
 
 A setup plan is a list of **typed operations**, each one change with its target and new value:
 
-| Operation           | Target                                                                 | Value               | Reverted by                                        |
-| ------------------- | ---------------------------------------------------------------------- | ------------------- | -------------------------------------------------- |
-| `config_key`        | a configuration key and its scope (`org`, `team`, `workspace`, `repo`) | the TOML value      | removing the key from the setup's fragment         |
-| `execution_profile` | `ext:<extension>/<id>`                                                 | the profile's table | removing the profile from the setup's fragment     |
-| `state_file`        | a path relative to the Extension's state directory                     | the file's contents | restoring the file, or deleting the one it created |
+| Operation           | Target                                                                                                                                                                           | Value               | Reverted by                                        |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------------------------- |
+| `config_key`        | an option `extensions.<extension>.options.<key>` and its scope (`org`, `team`, `workspace`, `repo`) _Approved 2026-12-28 by the Principles Council (design choice, reversible)._ | the option's value  | removing the key from the setup's fragment         |
+| `execution_profile` | `ext:<extension>/<id>`                                                                                                                                                           | the profile's table | removing the profile from the setup's fragment     |
+| `state_file`        | a path relative to the Extension's state directory                                                                                                                               | the file's contents | restoring the file, or deleting the one it created |
 
 Bindings and credential references are not operations yet: a plan that names one is refused
-when it is submitted, and setup asks for them in its report instead.
+when it is submitted, and setup asks for them in its report instead. An `execution_profile`
+operation is refused too, when its plan is submitted and when it is applied, until the hub checks
+that the profile is narrower than the install grant; setup asks for the profile in its report
+instead. _Pending approval._
+
+**The keys a setup may write.** A `config_key` operation writes one option the Extension's
+installed manifest declares: its key is `extensions.<extension>.options.<key>`, every segment
+spelled exactly so, for a `<key>` of its [`[[options]]`](#options--schema-driven-dialogs), and
+its value is a string that option's type accepts, as `ah extensions options --set` stores it.
+The plan is checked against the manifest installed when it is submitted and again when it is
+applied. Any other key is refused, and the refusal names it as the plan writes it. This is a
+list of what a setup may write, not of what it may not: a key added to the configuration later
+is not a setup's to write until this list names it. Outside it are the Extension's own
+enablement, grants and update policy, other Extensions' keys, and every other section, among
+them the LLM policies (`repo.llm-policy`, `repositories.<id>.llm-policy`,
+`manager_agent.llm-policy`,
+[Configuration.md § Repository LLM Provider/Account Policy and Credential Switching](Configuration.md#repository-llm-provideraccount-policy-and-credential-switching)),
+credentials, and every security-critical key
+([Configuration.md § Security-critical keys and the monotonic policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)).
+Two option types are outside it too: a `secret-ref` option, which chooses the vault credential
+the Extension's pieces receive, and a `json` option, which the hub reads from a trusted scope.
+Another spelling of a key (`Extensions`, `extensions.<extension>.Options`) is another key, and
+is refused like any other. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
 
 - **Submitting.** The setup session submits its plan to the hub. The hub checks each operation
   against what a setup may change (above) and refuses the whole plan on the first that it may
@@ -2361,9 +2387,15 @@ when it is submitted, and setup asks for them in its report instead.
   person decides it under the conditions below.
 - **Applying.** The session asks the hub to apply each operation of the approved plan, in the
   plan's order. The hub applies an operation only if it is, byte for byte, the next one of the
-  approved plan not yet applied; any other is refused, and nothing is written. Before writing,
-  the hub reads the target's **before-value** (or that it was absent) and records it with the
-  **after-value**, under the owner key (part kind `setup`).
+  approved plan not yet applied; any other is refused, and nothing is written. The hub checks
+  the whole plan again first, against what a setup may change: a plan that lists an operation a
+  setup may not make fails under the failure rule below, and the failure names that operation.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  When the Extension is not installed in the organization, or its installed manifest declares
+  no `[setup]`, the hub fails the plan under the failure rule, whichever operation is named.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  Before writing, the hub reads the target's **before-value** (or that it was absent) and
+  records it with the **after-value**, under the owner key (part kind `setup`).
 - **Failing.** An operation that fails stops the plan: no later operation is applied, the
   operations already applied are reverted in reverse order as below, and the person who approved
   the plan is told, with each operation left as it was and why.
@@ -2386,6 +2418,26 @@ never touches what the user or another subsystem set:
   scope. No other fragment is written, the user's own included. Fragments in a layer own
   disjoint keys, so an operation whose key another fragment at that scope already holds fails
   when it is applied (the failure rule above), and setup asks for that change in its report.
+  A setup's fragment that holds anything but the Extension's own options and its own execution
+  profiles is left out of the database layers the hub resolves a configuration from and of a
+  client's DB workspace layer, and the first such key is reported.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  An operation that would leave such a key in the setup's fragment fails when it is applied,
+  and the failure names the key. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  A value in a setup's fragment for an option that the Extension's installed manifest now
+  declares as `secret-ref` or `json` is left out of those layers, and its key is reported.
+  _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  A setup's fragment whose Extension has an installed manifest that does not load is left out
+  of those layers, and reported, since which of its values that rule leaves out cannot be
+  told; one whose Extension the store does not hold is kept. _Approved 2026-12-28 by the Principles
+  Council (design choice, reversible)._
+  A relaunch that reads the layers its launch recorded leaves out of them, too, a setup's
+  fragment and a value that these rules leave out, and a setup's fragment whose Extension's
+  installed manifest does not load. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._
+  An execution profile in a setup's fragment, written before a plan could no longer hold one, is
+  left out of all of those layers, the recorded ones included, and reported; the Extension's
+  options in that fragment stay in force. The stored fragment keeps the profile, so reverting the
+  plan still removes it. _Pending approval._
 - **Before- and after-values.** For a fragment key, the before-value recorded is the key's value
   in that scope's assembled layer before the write. Reverting removes the key from the setup's
   fragment, so whatever the lower layers set shows again. The compare-and-swap compares the

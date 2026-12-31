@@ -12,6 +12,9 @@ fn main() {
     // (<https://doc.rust-lang.org/cargo/reference/build-scripts.html#rerun-if-changed>).
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(stackable_hooks_internal_export)");
+    // macOS own-library stripping is gated behind cfg(ah_shim_own_strip_macos);
+    // default builds keep standard macOS behavior.
+    println!("cargo:rustc-check-cfg=cfg(ah_shim_own_strip_macos)");
     let is_windows = std::env::var("CARGO_CFG_WINDOWS").is_ok();
     let is_gnu_linux = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "gnu"
         && std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "linux";

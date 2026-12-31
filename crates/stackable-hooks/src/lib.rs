@@ -82,6 +82,9 @@ pub use exec_image_compat as image_compat;
 #[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 mod propagation_hooks;
 
+#[cfg(all(feature = "propagation-hooks", target_os = "linux"))]
+pub use propagation_hooks::bypass_propagation_hooks_in_process;
+
 // The exported names of exec_wrappers.c (glibc, x86-64 and aarch64)
 #[cfg(feature = "propagation-hooks")]
 #[cfg(all(
