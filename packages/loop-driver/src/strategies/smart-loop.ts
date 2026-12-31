@@ -21,12 +21,12 @@
  * @see specs/Manager-Agent-Invocations.md §Heartbeat decision
  */
 
-import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { PlanningStrategy, type PhaseResult } from './planning.js';
+import { ahLibFileCandidates } from './utils.js';
 import type { StrategyExecutionContext, Milestone, Strategy } from '../types.js';
 import {
   ManagerHeartbeatRunner,
@@ -162,18 +162,12 @@ function createDefaultLlmClient(): HeartbeatLlmClient {
 }
 
 /**
- * Template loader that reads the Manager prompt templates from ah-lib.
- *
- * Searches for the templates relative to the current working directory and the
- * loop driver's own directory (so both repo and installed forms work).
+ * Template loader that reads the Manager prompt templates from this ah's
+ * ah-lib ({@link ahLibFileCandidates}), never from the working directory.
  */
-function createDefaultTemplateLoader(): HeartbeatTemplateLoader {
+export function createDefaultTemplateLoader(): HeartbeatTemplateLoader {
   async function findTemplate(relPath: string): Promise<string> {
-    const candidates = [
-      path.join(process.cwd(), relPath),
-      path.join(import.meta.dirname ?? __dirname, '../../../../', relPath),
-      path.join(import.meta.dirname ?? __dirname, '../../../', relPath),
-    ];
+    const candidates = ahLibFileCandidates(relPath, import.meta.dirname ?? __dirname);
     for (const candidate of candidates) {
       try {
         return await fs.readFile(candidate, 'utf8');

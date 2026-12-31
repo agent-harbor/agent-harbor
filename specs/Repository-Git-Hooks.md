@@ -149,9 +149,11 @@ command. The older listed revisions are 4
 neither rule, and 3
 (`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`), which also
 refuses under `.repro-local`. ✓ It is
-vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge (facet-bridge v1 revision 2) and the superseded stub are
-vendored beside it the same way, each checked against its listed sha256 before
-it is written.
+vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge
+(facet-bridge v1 revision 5,
+`e52cde5c42c37f6267df0953537595d82a65b13a4d471ebade22cf12707696db`) and the
+superseded stub are vendored beside it the same way, each checked against its
+listed sha256 before it is written.
 
 ### Agent Harbor's facet
 
@@ -180,20 +182,20 @@ Serves: RGH-REQ1.
      the facet names its old path), it exits 1 on a blocking event, naming both
      paths and saying to run `scripts/install-git-hooks.sh` there again; on a
      `post-*` event it only reports. ✓ When they differ in a linked worktree
-     (its git directory is not the common one), it warns and exits 0 on every
-     event: the warning names both paths, says that the hooks directory is now
-     shared by several worktrees and that the pinned launcher is not
-     installed, so the facet is not checking that worktree's configuration,
-     and that the installer's report says what applies. The commit or push
-     goes on without Agent Harbor's checks; the main work tree's body is never
-     run for the other worktree. On a `post-*` event it only reports, so
-     `git worktree add` itself always completes. This happens only where the
-     body is still in place: an install in a shared hooks directory replaces
-     it with the pinned launcher wherever the launcher can be installed (see
-     "The pinned launcher"). ☐ Whether such a worktree is refused instead on
-     a blocking event (exit 1, with the same names) unless a variable allows
-     it, is pending the developer's decision. A work tree git runs the hook in
-     that cannot be resolved is refused on a blocking event now.
+     (its git directory is not the common one), it cannot check that
+     worktree's configuration, so it exits 1 on a blocking event, naming both
+     paths and the install to run: `scripts/install-git-hooks.sh` in the
+     recorded work tree (for a nested checkout, in the superproject that holds
+     the installer), with an up-to-date branch checked out. It installs the
+     pinned launcher or says what is missing. The other worktree is not named
+     for it, because an older installer there leaves the body as it is or puts
+     an older hook in its place. The main work tree's body is
+     never run for the other worktree. On a `post-*` event it only reports,
+     so `git worktree add` itself always completes. This happens only where
+     the body is still in place: an install in a shared hooks directory
+     replaces it with the pinned launcher wherever the launcher can be
+     installed (see "The pinned launcher"). ✓ A work tree git runs the hook
+     in that cannot be resolved is refused on a blocking event too.
   3. Outside the dev shell, it enters the shell through the recorded work
      tree's `scripts/nix-env.sh` (for a nested checkout, its superproject's).
      That is a file of the work tree, as every hook the configuration names is.
@@ -211,7 +213,9 @@ Serves: RGH-REQ1.
   that runs the git command again with the dev shell's tools (below). A missing
   or unreadable
   configuration, and a pinned prek that is gone from the store, fail a
-  blocking event by name. A `post-*` event only reports.
+  blocking event by name; for the prek, the launcher names its path and the
+  installer that restores it, and never falls back to a prek on `PATH` or in
+  the work tree. A `post-*` event only reports.
 - **A hooks directory that is no longer shared** (its linked worktrees were
   removed) gets the single-checkout body again on the next install, written
   over the launcher. The garbage-collection root and the copy of the rows
@@ -225,15 +229,13 @@ Serves: RGH-REQ1.
 Serves: RGH-REQ1.
 
 ✓ Implemented: the installer writes it from the template and the rows, as
-below. ☐ Reprobuild's facet composition lists the earlier template and awaits
-the sha256 of the current one. Until a template is listed, `repro health`
-reports a launcher written from it `warn` (closure rows unreadable) or
-`not listed`, never `ok`.
+below. Reprobuild's facet composition lists the current template and the
+earlier one.
 
 - **The template.** Its name is `agent-harbor-prek-v2`, and it is vendored as
   `scripts/hooks/agent-harbor-prek-v2.sh`. It has two per-install lines: line
-  2, `# facet-config: <path>`, and `PREK=<store path>`. Its sha256, the one to
-  be listed, is taken with those lines written as the placeholders
+  2, `# facet-config: <path>`, and `PREK=<store path>`. Its listed
+  sha256 is taken with those lines written as the placeholders
   `# facet-config: -` and `PREK=@PREK@`:
   `0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943`. The
   one configuration path it may declare is `.pre-commit-config.yaml`.
@@ -369,14 +371,68 @@ Harbor's own parts:
   `H/<event>.agent-harbor-v0`, and `50-agent-harbor` is the bridge until its real
   facet is written. T2 applies only when no Reprobuild earlier dispatcher (K1)
   sits at `H/<event>.legacy` or `H/<event>.legacy.<n>`. Older installers left
-  that layout, and there the wrapper runs K1 after its own checks: bridging it
+  that layout, and there the wrapper runs K1 before its own checks: bridging it
   and later removing the bridge would leave nothing that runs K1. In that layout
   the installer changes nothing and reports it.
+- **The facet-dispatcher behind its wrapper.** An older installer, run over the
+  facets, leaves the wrapper in the slot and the dispatcher at `<event>.legacy`.
+  The dispatcher goes back into the slot, and T2 applies to the wrapper. Where
+  something else already runs the configuration, the wrapper is removed instead
+  (T2b), since it would run it a second time.
+- **One dispatcher per event.** Once the slot holds the facet-dispatcher, a
+  listed revision at `<event>.legacy` or `<event>.legacy.<n>` is removed. A
+  framework run from a facet would run it again, and the dispatcher refuses that.
+  An unlisted one is a failure of the install and of the report, and stays.
+- **An adopted hook** loses its group and world write bits, at adoption and on
+  every later install, which the installer says, since the dispatcher refuses a
+  facet others can write to. A hook that another user owns is not adopted: the
+  event is refused.
+- **Reprobuild's repository hook** in the slot is another owner's known shape: it
+  is left and named.
 - **The kept body is re-checked.** On every install and every report, the
   installer checks `H/<event>.agent-harbor-v0` with the exact K5 recogniser.
-  The bridge's own run-time check reads header lines only, so a body that keeps
-  prek's header but no longer matches K5 passes it. Such a body is a failure of
-  the install or the report, named, and the installer leaves it in place.
+  Such a body that no longer matches is a failure of the install or the report,
+  named, and the installer leaves it in place. The bridge checks it at every run
+  too: it runs only a body whose sha256, with the `PREK=` value replaced by a
+  placeholder, is one of the four it lists, the two earlier templates for
+  `pre-commit` and for `pre-push`. A wrapper written for another event is
+  refused there, until an install that serves the event replaces the bridge.
+- **The bridge declares its configuration** on line 4
+  (`# facet-config: .pre-commit-config.yaml`), so no second `50-*` facet runs
+  it. The installer reads the first such line on lines 2 to 4 of every other
+  owner's `50-*` facet. A revision 2 bridge named `50-prek` or `50-pre-commit`
+  declares nothing and counts as running prek's default configuration. Two more
+  hooks count as running a configuration, the one their `--config` names or else
+  `.pre-commit-config.yaml`: a pre-commit or prek shim, or the hook of
+  Reprobuild's repository installer, at `<event>.repro-local` behind
+  Reprobuild's bridge; and an adopted `8x-local` that `exec`s a framework's
+  `hook-impl`. Beside either, `50-agent-harbor` would run the checks twice, so
+  it is not written, and the installer names the hook that runs them. A
+  configuration the installer cannot tell to be this one does not count, nor
+  does a hook that names another directory (`--cd`).
+- **Reprobuild's default facet yields.** `50-prek` is what Reprobuild writes for
+  any repository with a configuration; this repository's own facet replaces it.
+  So a `50-prek` that is no bridge does not count as running the configuration,
+  whatever the bytes of `50-prek` are: `50-agent-harbor` is written beside it.
+  `repro hooks ensure` then removes `50-prek`. Until it has run, and for good
+  where Reprobuild is no longer installed, a configuration both declare runs
+  twice, which the installer says. Where `50-agent-harbor` cannot be written (a
+  shared hooks directory without its launcher), `50-prek` stays the one that
+  runs. A `50-prek` the dispatcher refuses (a link, another user's file,
+  writable by others) is named as what blocks the event.
+- **A facet that is there stays current.** Where `50-agent-harbor` exists and
+  something else runs the configuration too, the installer keeps it up to date
+  and says that the checks run twice, and from where.
+- **No T2 beside another owner's facet.** Where another `50-*` facet, other
+  than a yielding `50-prek`, already runs the configuration, the wrapper stays
+  in the slot (unless the facet-dispatcher sits at `.legacy`, above) and the
+  installer says so: its own facet would not be written, so the wrapper would
+  stay behind the bridge for good, refused if the bridge does not list it and a
+  second run if it does.
+- **A migration is whole or not at all.** When a step of it cannot be prepared,
+  the install fails and the hooks directory stays as it was.
+- **An earlier bridge in a shared hooks directory** stays while the launcher
+  cannot be written there: it still runs its kept wrapper.
 - **T3, its wrapper at `.repro-local` behind Reprobuild's earlier dispatcher:**
   the wrapper stays while the slot holds Reprobuild's earlier dispatcher,
   because there it is the one place Agent Harbor's checks run, and no
@@ -462,6 +518,34 @@ error. It never holds another lock while waiting for it, so it cannot deadlock
 with another installer. The wait is bounded, and on timeout the install fails,
 naming the holder. Its earlier private lock is no longer taken.
 
+- **The record.** The lock names its writer, process, host, process namespace,
+  the process's start time and a nonce, so a reused process number is not taken
+  for the holder. A lock whose holder is known to be gone is broken at once.
+  Where that cannot be known (another host, no record), it is broken only after
+  ten minutes without a renewal; a holder renews it every minute. The holder
+  checks that the lock is still its own before every write, and stops when it
+  is not.
+- **The stage.** An install changes a copy of `H`, `<H>.facet-stage.<pid>.<nonce>`,
+  and never `H` itself, so one that stops while it prepares leaves `H` as it
+  was, and says so. When `H` changed meanwhile (an edit, or an installer that
+  does not take the lock), nothing is written and the run fails, asking for
+  another. Every file is looked at again right before it is replaced or
+  removed; one that somebody changed since stops the install and is kept. Not
+  covered: a change by a program that does not take the lock, in the moment
+  between that look and the rename.
+- **The journal.** When a file differs, every one that does is recorded in
+  `H/.facets.journal` with its old and new sha256 before the first is changed.
+  The files are then renamed into place one at a time: those in `<event>.d`
+  first, then the slots, then removals, so adopted content is in its new place
+  before its old one changes. The journal is removed when every file is in its
+  new state.
+- **An interrupted install.** The next install finishes it from the stage
+  before it starts its own work; so does the command the journal names, from
+  any directory. A file in neither recorded state stops it, naming the file. So
+  does another writer's journal, naming that writer and its
+  resume command: nothing is written. `--report` names an open journal and
+  fails.
+
 ### Config hooks
 
 Serves: RGH-REQ1.
@@ -533,16 +617,36 @@ the real prek or python pre-commit also run in
   then `exit 0` is moved to `.d/.unlisted-dispatcher`, the canonical dispatcher
   is written, and every facet still runs.
 - **The bridge.**
-  - Agent Harbor's kept body (`.agent-harbor-v0`) replaced by content without
-    prek's header is refused by the bridge on `pre-commit` (exit 1, naming it)
-    and reported on `post-commit`.
-  - A replacement that keeps prek's header and then exits 0 is caught by the
-    installer's K5 re-check, on install and in the report.
-  - Every K5 rendering passes both checks.
+  - Agent Harbor's kept body (`.agent-harbor-v0`) replaced by other content is
+    refused by the bridge on `pre-commit` (exit 1, naming it) and reported on
+    `post-commit`.
+  - A replacement that keeps prek's header and then exits 0 is refused by the
+    bridge, and caught by the installer's K5 re-check, on install and in the
+    report.
+  - Every K5 rendering passes both checks: a commit and a push run each check
+    once. The same body with one line appended is refused.
+  - Another owner's bridge that declares the configuration keeps
+    `50-agent-harbor` out, of revision 5 and of revision 2.
+- **Reprobuild's default facet.** With `50-prek` there, each installer run twice
+  in turn, whichever starts, gives the same directory with `50-agent-harbor`
+  alone. After the first run of each, Reprobuild's first, both run and the
+  installer names it. Without a launcher for a shared directory `50-prek` stays;
+  one the dispatcher refuses is named.
 - **T2 and an earlier dispatcher at `.legacy`.** With Agent Harbor's wrapper in
   the slot and Reprobuild's earlier dispatcher at `.legacy` (or `.legacy.<n>`),
   the installer changes nothing. Reprobuild's lock refresh and certificate gate
   still run once.
+- **Older layouts.**
+  - The facet-dispatcher at `.legacy` behind the wrapper: a commit after the
+    install runs the checks once, with or without another facet that runs them.
+  - A second listed copy at `.legacy` or `.legacy.<n>` is removed; other content
+    and other names there stay. An unlisted one fails an install and a report.
+  - A group- or world-writable hook is adopted and runs. Another user's is not
+    adopted.
+  - `50-agent-harbor` stays out beside a framework hook that Reprobuild's bridge
+    runs from `.repro-local`, and beside an adopted wrapper that runs the same
+    configuration. It is written beside one that names another configuration, and
+    beside one that nothing runs.
 - **No facet before the dispatcher.** With Reprobuild's earlier dispatcher in
   the slot, the installer writes no `50-agent-harbor` and leaves the wrapper at
   `.repro-local`. A commit runs Agent Harbor's checks once, and after T1 they
@@ -556,12 +660,15 @@ the real prek or python pre-commit also run in
     configuration from being written.
 - **A later worktree.**
   - `git worktree add` completes.
-  - A commit and a push in the new worktree succeed, with the interim warning
-    on stderr naming both paths and the missing pinned launcher. The main work
-    tree's body is not run for it, and the main work tree's commits are still
-    checked.
-  - The refusal it may become, pending the developer's decision, is kept as
-    a test expected to fail until then.
+  - Until an install has written the pinned launcher, a commit and a push in
+    the new worktree are refused, naming both paths and the installer; a
+    `post-*` event reports and exits 0. The main work tree's body is not run
+    for it, and the main work tree's commits are still checked.
+  - After the installer ran in the main work tree, the new worktree's commit
+    and push run its own checks once, also when its configuration installs
+    fewer events.
+  - In a linked worktree of a nested checkout, the refusal names the
+    superproject's installer.
   - A main checkout moved or copied to another path is refused on a commit,
     naming both paths and the reinstall; after the reinstall it is checked
     again.
@@ -616,6 +723,13 @@ the real prek or python pre-commit also run in
   - The recipe leaves every `core.hooksPath` setting in place.
 - **Config hooks.** A registration in any scope changes nothing, and nothing is
   registered.
+- **The journal.**
+  - An install killed before each single change in `H` is finished by the next
+    install, which leaves the same files and modes as an undisturbed one.
+  - Another writer's open journal stops an install and a report, naming the
+    writer and its command, and no file changes.
+  - A file changed by hand after the interruption, or while an install was
+    prepared or put in place, is kept and the install fails.
 - **The lock.** The shared lock is released after a refusal and after an error.
   Two installers at once leave no file overwritten.
 - **Dev-shell entry** writes nothing and reports every installed event. A

@@ -68,6 +68,7 @@ use ah_rest_api_contract::{
 use crate::config::{DbLayerSelectors, DeploymentMode, resolve_database_configuration};
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use crate::sudo_authority::{LaunchAuthority, judge_launch, unproven_fields};
 
 /// The team key of an organization-level contract.
 const ORG_LEVEL: &str = "";
@@ -139,6 +140,9 @@ pub struct LaunchSpec {
     /// cannot name, so a launch from a named starting point is refused
     /// (`session-accounts-undetermined`, NSP-AREQ12).
     pub brings_llm_credential: bool,
+    /// Who asks for it, which decides whether it may state sudo settings
+    /// ([`crate::sudo_authority`]).
+    pub authority: LaunchAuthority,
 }
 
 /// A child launch: the parent's contract, what the parent used, and what the
@@ -867,6 +871,10 @@ pub async fn admit(
     for diagnostic in early {
         contract.push_diagnostic(diagnostic);
     }
+    let sudo = judge_launch(&state.db, scope, &spec, &contract).await?;
+    for diagnostic in sudo.refusals {
+        contract.push_diagnostic(diagnostic);
+    }
     let body = contract.body();
 
     // The workspace: one of the caller's team, not unenrolled.
@@ -991,8 +999,12 @@ pub async fn admit(
     if let Some(workspace) = &workspace {
         body.workspace = Some(workspace.id.clone());
     }
+    let mut origins = contract.origins();
+    for field in sudo.accepted {
+        origins.entry(field.to_string()).or_default().push(FieldOrigin::Accepted);
+    }
     Ok(Admission::Prepared(Box::new(PreparedLaunch {
-        origins: contract.origins(),
+        origins,
         spec,
         scope: scope.clone(),
         sealed,
@@ -1711,7 +1723,8 @@ async fn task_named_starting_point(
 ///
 /// Checked: the contract still verifies against its digest; its workspace is
 /// still one of its team's and not unenrolled; the launching principal is
-/// still an active member of the team; and a contract resolved from a live
+/// still an active member of the team; the origin of its sudo settings is
+/// proven ([`crate::sudo_authority`]); and a contract resolved from a live
 /// profile still holds every repository, capability and credential reference
 /// that profile grants now (a profile that no longer resolves grants nothing).
 pub async fn reauthorize(
@@ -1729,6 +1742,7 @@ pub async fn reauthorize(
         ));
         return out;
     }
+    out.extend(unproven_fields(db, org_id, admitted).await);
     let team = (!admitted.stored.team_key.is_empty()).then(|| admitted.stored.team_key.clone());
     let scope = AdmissionScope {
         org_id: org_id.to_string(),
@@ -1852,6 +1866,8 @@ pub struct TaskLaunchOrigin {
     /// The binding that started the launch (`schedule:<id>`,
     /// `conversation:<channel-id>`), whose budget ledger counts it.
     pub binding: Option<String>,
+    /// Who asks for it ([`crate::sudo_authority`]).
+    pub authority: LaunchAuthority,
 }
 
 impl TaskLaunchOrigin {
@@ -1865,7 +1881,15 @@ impl TaskLaunchOrigin {
             idempotency_key,
             schedule_timeout_secs: None,
             binding: None,
+            authority: LaunchAuthority::Unattended,
         }
+    }
+
+    /// The same launch, asked for by `authority`.
+    #[must_use]
+    pub fn asked_by(mut self, authority: LaunchAuthority) -> Self {
+        self.authority = authority;
+        self
     }
 }
 
@@ -1984,6 +2008,7 @@ pub async fn admit_task_request(
         configured_accounts: None,
         recorded_parent_session: request.parent_session_id.clone(),
         brings_llm_credential: request.llm_provider.is_some(),
+        authority: origin.authority.clone(),
     };
     let admitted = match boxed_admit(state, scope, spec).await {
         // A request whose own fields are malformed (a non-positive budget, a
@@ -2087,6 +2112,7 @@ impl ah_delegated_agent_session::SessionAdmission for DelegatedAgentAdmission {
             configured_accounts: None,
             recorded_parent_session: None,
             brings_llm_credential: false,
+            authority: LaunchAuthority::Unattended,
         };
         let admitted = match admit(&self.state, &scope, spec).await.map_err(|e| e.to_string())? {
             Admission::Prepared(prepared) => {

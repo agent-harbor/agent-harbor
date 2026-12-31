@@ -34,7 +34,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createRequire } from 'module';
-import { ahLibPath, renderWorkflowTemplate } from '../utils.js';
+import { ahLibBaseRoots, ahLibPath, renderWorkflowTemplate } from '../utils.js';
 import { excludeFromGit } from './artifact.js';
 
 /**
@@ -76,16 +76,7 @@ export interface AuthoringWorkspace {
  * the one configuration that ships.
  */
 export function resolvePackageRoot(name: string): string | null {
-  // Anchors are paths to resolve FROM; they need not exist, because Node walks
-  // the directory chain rather than reading them. They are built off
-  // `ahLibPath('loops')` — a directory that does exist — so an overlay pointing
-  // somewhere without a `loops/` does not send the search off into a chain with
-  // no `node_modules` above it.
-  const anchors = [
-    path.join(ahLibPath('loops'), 'program', 'anchor.js'),
-    ahLibPath('package.json'),
-    path.join(process.cwd(), 'package.json'),
-  ];
+  const anchors = packageAnchors();
   for (const anchor of anchors) {
     try {
       const entry = createRequire(anchor).resolve(name);
@@ -103,6 +94,22 @@ export function resolvePackageRoot(name: string): string | null {
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * The paths {@link resolvePackageRoot} resolves FROM: in each ah-lib base root
+ * ({@link ahLibBaseRoots}), a file in `loops/` and its `package.json`. They need
+ * not exist, because Node walks the directory chain rather than reading them.
+ * Neither an overlay nor the working directory is an anchor: an overlay may lie
+ * in the repository being worked on, and the packages found from here are
+ * installed into the workspace whose program then runs with this run's
+ * credential, so a checkout's `node_modules` must not supply them.
+ */
+export function packageAnchors(): string[] {
+  return ahLibBaseRoots().flatMap(root => [
+    path.join(root, 'loops', 'program', 'anchor.js'),
+    path.join(root, 'package.json'),
+  ]);
 }
 
 /** Walk up from a resolved entry point to the directory holding its manifest. */
@@ -191,13 +198,10 @@ const GUIDES = [
 
 function copyDirectoryIfExists(sourceDir: string, destDir: string): number {
   if (!fs.existsSync(sourceDir)) return 0;
-  // `ahLibCandidates` roots the asset tree at `<cwd>/.ah/program-authoring`
-  // once its `workflows/` exists — which is exactly where this checkout lands
-  // when the loop runs with the campaign workspace as its cwd. A later
-  // checkout of the same tree then resolves its source to its own destination;
-  // deleting it with `rmSync` first makes `cpSync` fail with ENOENT on the
-  // path it just removed. A source that IS the destination is already checked
-  // out; count it instead of copying it onto itself.
+  // A source that IS the destination (an ah-lib overlay named at the
+  // authoring workspace itself) is already checked out: deleting it with
+  // `rmSync` first would make `cpSync` fail with ENOENT on the path it just
+  // removed. Count it instead of copying it onto itself.
   if (path.resolve(sourceDir) === path.resolve(destDir)) return countFiles(destDir);
   fs.rmSync(destDir, { recursive: true, force: true });
   fs.cpSync(sourceDir, destDir, { recursive: true });

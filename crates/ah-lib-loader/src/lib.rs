@@ -122,6 +122,9 @@ pub struct AhLib {
     base_path: Option<PathBuf>,
     /// Overlay on top of the base/embedded ah-lib (`--ah-lib-overlay`).
     overlay_path: Option<PathBuf>,
+    /// Whether the base was given to this loader (`--ah-lib`, `ah-lib.path`)
+    /// rather than found as the packaged copy.
+    base_given: bool,
 }
 
 impl AhLib {
@@ -130,6 +133,7 @@ impl AhLib {
         Self {
             base_path: None,
             overlay_path: None,
+            base_given: false,
         }
     }
 
@@ -157,6 +161,7 @@ impl AhLib {
     /// announcement on every invocation.
     pub fn new_quiet(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
         Self {
+            base_given: base_path.is_some(),
             base_path: base_path.or_else(packaged_ah_lib_from_environment),
             overlay_path,
         }
@@ -172,27 +177,15 @@ impl AhLib {
         self.base_path.as_deref()
     }
 
+    /// Whether [`Self::base_path`] was given (`--ah-lib`, `ah-lib.path`)
+    /// rather than found as the copy packaged with this ah.
+    pub fn base_was_given(&self) -> bool {
+        self.base_given
+    }
+
     /// The configured overlay directory (`--ah-lib-overlay`), if any.
     pub fn overlay_path(&self) -> Option<&Path> {
         self.overlay_path.as_deref()
-    }
-
-    /// Return a loader that uses `overlay_path` only when this loader does not
-    /// already have an explicit overlay and the path exists.
-    ///
-    /// This supports project-local ah-lib conventions without letting them
-    /// override a CLI/config-specified `--ah-lib-overlay`.
-    pub fn with_default_overlay_if_exists(&self, overlay_path: impl AsRef<Path>) -> Self {
-        if self.overlay_path.is_some() {
-            return self.clone();
-        }
-
-        let overlay_path = overlay_path.as_ref();
-        if !overlay_path.exists() {
-            return self.clone();
-        }
-
-        Self::new(self.base_path.clone(), Some(overlay_path.to_path_buf()))
     }
 
     /// Load a review agent prompt by name.
@@ -793,38 +786,6 @@ mod tests {
             Some("compiled into binary"),
             "built-in fallback must survive relocation away from the compile-time source tree; {}",
             failure_hint()
-        );
-    }
-
-    #[test]
-    fn default_overlay_is_used_only_without_explicit_overlay() {
-        let default_dir = tempfile::tempdir().unwrap();
-        let explicit_dir = tempfile::tempdir().unwrap();
-
-        std::fs::create_dir_all(default_dir.path().join("review-agents/fragments")).unwrap();
-        std::fs::write(
-            default_dir.path().join("review-agents/fragments/Project-Instructions.md"),
-            "default project instructions",
-        )
-        .unwrap();
-        std::fs::create_dir_all(explicit_dir.path().join("review-agents/fragments")).unwrap();
-        std::fs::write(
-            explicit_dir.path().join("review-agents/fragments/Project-Instructions.md"),
-            "explicit project instructions",
-        )
-        .unwrap();
-
-        let defaulted = AhLib::embedded().with_default_overlay_if_exists(default_dir.path());
-        assert_eq!(
-            defaulted.review_fragment("Project-Instructions").unwrap(),
-            "default project instructions"
-        );
-
-        let explicit = AhLib::new(None, Some(explicit_dir.path().to_path_buf()))
-            .with_default_overlay_if_exists(default_dir.path());
-        assert_eq!(
-            explicit.review_fragment("Project-Instructions").unwrap(),
-            "explicit project instructions"
         );
     }
 

@@ -486,6 +486,25 @@ impl Ring {
     }
 }
 
+/// Where a recorder handed the task-manager socket `handed` reaches its
+/// daemon, in the order to try: that socket, the transition path of a daemon
+/// that predates `run/` (`task_manager_socket_fallbacks`), and
+/// `daemon_sockets`, where the daemon's successor listens once the socket it
+/// was handed is gone. The control link and native-session discovery both use
+/// it, so neither loses a daemon the other finds.
+pub(crate) fn daemon_addresses(
+    handed: &std::path::Path,
+    daemon_sockets: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut addresses = ah_core::task_manager_wire::task_manager_socket_fallbacks(handed);
+    for socket in daemon_sockets {
+        if !addresses.contains(socket) {
+            addresses.push(socket.clone());
+        }
+    }
+    addresses
+}
+
 /// The link's state across connections.
 struct Link {
     config: LinkConfig,
@@ -679,13 +698,7 @@ impl Link {
     /// registration's verdict is the answer waited for: a `run/` socket that
     /// listens with nobody accepting completes the connect and never answers.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let mut candidates =
-            ah_core::task_manager_wire::task_manager_socket_fallbacks(&self.config.socket);
-        for socket in &self.daemon_sockets {
-            if !candidates.contains(socket) {
-                candidates.push(socket.clone());
-            }
-        }
+        let candidates = daemon_addresses(&self.config.socket, &self.daemon_sockets);
         let (last, earlier) = candidates.split_last().expect("at least the handed socket");
         for candidate in earlier {
             match tokio::time::timeout(

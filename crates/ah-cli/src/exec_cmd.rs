@@ -113,18 +113,16 @@ pub struct ExecArgs {
     #[arg(long)]
     pub no_daemon: bool,
 
-    /// Whether scripts may be resolved from the repository the workflow runs
-    /// in — `<repo>/ah-lib/dist/…`, or a relative path that exists under the
-    /// working directory — ahead of the ah-lib this binary was given or built
-    /// from.
+    /// Whether a RELATIVE script path on the command line (`./x.js`,
+    /// `dir/x.js`) is run, resolved against the working directory.
     ///
     /// True for `ah exec` and the workflows that run in the operator's own
-    /// project, where it is what lets a checkout of Agent Harbor run the loops
-    /// it just compiled. False for a workflow that runs over a tree the
-    /// operator did not write — `ah review`, whose subject is often someone
-    /// else's branch — where that preference would execute whatever the
-    /// reviewed tree put at those paths (`review/dispatch.rs`, "Whose code
-    /// runs").
+    /// project, where such a path is the person's own naming. False for a
+    /// workflow that runs over a tree the operator did not write — `ah review`,
+    /// whose subject is often someone else's branch (`review/dispatch.rs`,
+    /// "Whose code runs"). Workflow names and the scripts a workflow yields to
+    /// never come from the repository either way: they come from this ah's own
+    /// ah-lib (`specs/Graph-Workflows.md` § "Which scripts run").
     #[arg(skip = true)]
     pub scripts_from_repository: bool,
 
@@ -183,9 +181,10 @@ impl ExecArgs {
         }
     }
 
-    /// Resolve this workflow's scripts only from `--ah-lib`, the packaged
-    /// ah-lib and this build's own checkout, never from the repository it runs
-    /// in. See [`ExecArgs::scripts_from_repository`].
+    /// Refuse a relative script path on the command line, which would be
+    /// resolved against the tree this workflow runs over. Workflow names and
+    /// nested scripts never come from that tree in any case. See
+    /// [`ExecArgs::scripts_from_repository`].
     #[must_use]
     pub fn without_repository_scripts(self) -> Self {
         Self {
@@ -280,8 +279,218 @@ impl ChildRestCredential {
     }
 }
 
+/// The root workflow scripts come from (`specs/Graph-Workflows.md` § "Which
+/// scripts run"): the ah-lib this ah was given (`--ah-lib`, `ah-lib.path`) or
+/// ships with (its packaged copy), else, in a development build only, the
+/// checkout it was built from ([`compiled_in_checkout`]). `None`: this ah has
+/// no workflows of its own.
+fn shipped_root(ah_lib: &ah_lib_loader::AhLib) -> Option<ScriptRoot> {
+    if let Some(base) = ah_lib.base_path() {
+        // Absolute, so the `AH_LIB_DIR` a script and the `ah` it starts see
+        // names this directory from any working directory.
+        let base = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
+        let origin = if ah_lib.base_was_given() {
+            format!("from the ah-lib given to this ah, {}", base.display())
+        } else {
+            SHIPPED.to_string()
+        };
+        return Some(ScriptRoot {
+            ah_lib: base,
+            origin,
+        });
+    }
+    compiled_in_checkout(
+        ah_domain_types::BUILD_CHANNEL,
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+    .map(|checkout| ScriptRoot {
+        ah_lib: checkout.join("ah-lib"),
+        origin: SHIPPED.to_string(),
+    })
+}
+
+/// The loop driver of this ah's own installation, which `ah implement` and the
+/// Manager heartbeat run: `packages/loop-driver` beside the ah-lib its scripts
+/// come from ([`shipped_root`]). `None`: this ah has none. Neither the working
+/// directory nor a directory above it is looked at.
+pub(crate) fn shipped_loop_driver(ah_lib: &ah_lib_loader::AhLib) -> Option<PathBuf> {
+    let root = shipped_root(ah_lib)?;
+    Some(root.ah_lib.parent().unwrap_or(&root.ah_lib).join("packages/loop-driver"))
+}
+
+/// This ah's own ah-lib directory, absolute ([`shipped_root`]), for a program
+/// of ours that reads prompts from it (the loop driver). `None`: it has none.
+pub(crate) fn this_ahs_ah_lib(ah_lib: &ah_lib_loader::AhLib) -> Option<PathBuf> {
+    shipped_root(ah_lib).map(|root| root.ah_lib)
+}
+
+/// What the screen says of a script found under the root of this ah's own
+/// ah-lib.
+const SHIPPED: &str = "shipped with this ah";
+
+/// The ah-lib relative script paths resolve in, and what the screen says of a
+/// script found there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptRoot {
+    /// The ah-lib directory itself, absolute, whatever its name.
+    ah_lib: PathBuf,
+    origin: String,
+}
+
+impl ScriptRoot {
+    /// Where the relative script path `spec` lies: `ah-lib/<rest>` is `<rest>`
+    /// in this ah-lib (the routers name their loops that way); any other
+    /// relative path is joined to the directory that holds it.
+    fn join(&self, spec: &Path) -> PathBuf {
+        match spec.strip_prefix("ah-lib") {
+            Ok(rest) => self.ah_lib.join(rest),
+            Err(_) => self.ah_lib.parent().unwrap_or(&self.ah_lib).join(spec),
+        }
+    }
+}
+
+/// The checkout a build was compiled from (`manifest_dir/../..`), counted as
+/// its shipped ah-lib only in a development build and only when that
+/// directory belongs to the person running it. A release build, or any build
+/// whose compiled-in path is somebody else's (a build host's path, created on
+/// this machine by another user), has none.
+fn compiled_in_checkout(
+    channel: ah_domain_types::BuildChannel,
+    manifest_dir: &Path,
+) -> Option<PathBuf> {
+    if channel != ah_domain_types::BuildChannel::Dev {
+        return None;
+    }
+    let root = dunce::canonicalize(manifest_dir.join("../..")).ok()?;
+    owned_by_this_user(&root).then_some(root)
+}
+
+#[cfg(unix)]
+fn owned_by_this_user(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.uid() == nix::unistd::getuid().as_raw())
+}
+
+#[cfg(not(unix))]
+fn owned_by_this_user(path: &Path) -> bool {
+    path.is_dir()
+}
+
+/// Whether the workflow argument names a file rather than a workflow: it is
+/// absolute or has a path separator. A bare name is always a workflow name,
+/// also when a file of that name lies in the working directory.
+fn names_a_path(workflow: &str) -> bool {
+    Path::new(workflow).is_absolute()
+        || workflow.contains('/')
+        || workflow.contains(std::path::MAIN_SEPARATOR)
+}
+
+/// What the screen says of a nested script: an absolute path is the running
+/// script's own choice, a relative one is the shipped copy.
+fn nested_origin<'a>(spec: &str, root: Option<&'a ScriptRoot>) -> &'a str {
+    if Path::new(spec).is_absolute() {
+        "named by the running script"
+    } else {
+        root.map_or("no ah-lib of this ah has it", |root| root.origin.as_str())
+    }
+}
+
+/// The top-level script a run starts, and what the screen says of it.
+#[derive(Debug, PartialEq, Eq)]
+struct ChosenScript {
+    path: PathBuf,
+    /// The lines the screen shows before the run: which file runs, by its full
+    /// path, and a checkout's copy that does not.
+    notes: Vec<String>,
+}
+
+/// The top-level script for `workflow`: a path on the command line (absolute,
+/// or relative when `relative_paths` allows it) runs as the person named it;
+/// a name runs the shipped `ah-lib/dist/workflows/<name>.js` under `shipped`,
+/// never the checkout's copy at `repo_root`, which the notes name.
+///
+/// # Errors
+///
+/// No such path, a relative path where none is allowed, a name with no
+/// shipped workflow, or no shipped root at all.
+fn workflow_script(
+    workflow: &str,
+    shipped: Option<&ScriptRoot>,
+    repo_root: &Path,
+    relative_paths: bool,
+) -> Result<ChosenScript> {
+    if names_a_path(workflow) {
+        let named = Path::new(workflow);
+        if !relative_paths && !named.is_absolute() {
+            anyhow::bail!(
+                "a relative script path is not run here, over a tree this ah did not \
+                 write: {workflow}"
+            );
+        }
+        if !named.is_file() {
+            anyhow::bail!("no such workflow script: {workflow}");
+        }
+        let path = std::path::absolute(named).unwrap_or_else(|_| named.to_path_buf());
+        let notes = vec![format!(
+            "ah exec: running {} (named on the command line)",
+            path.display()
+        )];
+        return Ok(ChosenScript { path, notes });
+    }
+    let file = Path::new("ah-lib/dist/workflows").join(format!("{workflow}.js"));
+    let checkout_copy = Some(repo_root.join(&file)).filter(|copy| copy.is_file());
+    let run_it = |copy: &Path| {
+        format!(
+            "{} is the checkout's own copy: run it with --ah-lib {}",
+            copy.display(),
+            repo_root.join("ah-lib").display()
+        )
+    };
+    let Some(root) = shipped else {
+        anyhow::bail!(
+            "this ah has no workflows of its own (no packaged ah-lib, and no checkout of \
+             its own this build may use), so it runs no workflow named '{workflow}'{}",
+            checkout_copy
+                .as_deref()
+                .map(|copy| format!("; {}", run_it(copy)))
+                .unwrap_or_default()
+        );
+    };
+    let path = root.join(&file);
+    if !path.is_file() {
+        anyhow::bail!(
+            "No workflow named '{workflow}' ships with this ah (none at {}){}\n\nIn a \
+             checkout of Agent Harbor, run `just build-loop-driver` to compile the workflow \
+             scripts.",
+            path.display(),
+            checkout_copy
+                .as_deref()
+                .map(|copy| format!("; {}", run_it(copy)))
+                .unwrap_or_default()
+        );
+    }
+    let same = |a: &Path, b: &Path| match (dunce::canonicalize(a), dunce::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    let mut notes = Vec::new();
+    if let Some(copy) = checkout_copy.filter(|copy| !same(copy.as_path(), path.as_path())) {
+        notes.push(format!(
+            "ah exec: {} is the checkout's own copy and is not run; run it with --ah-lib {}",
+            copy.display(),
+            repo_root.join("ah-lib").display()
+        ));
+    }
+    notes.push(format!(
+        "ah exec: running {} ({})",
+        path.display(),
+        root.origin
+    ));
+    Ok(ChosenScript { path, notes })
+}
+
 /// Everything a spawned script needs: where to find the interpreter, which
-/// server to talk to, and which roots relative script paths resolve against.
+/// server to talk to, and the root relative script paths resolve against.
 struct ExecContext {
     node_path: PathBuf,
     node_env: Vec<(String, String)>,
@@ -300,11 +509,9 @@ struct ExecContext {
     /// The task the workflow run is booked against, so a script that needs the
     /// id without a round-trip through `GET /sdk` has it.
     task_id: String,
-    /// Roots tried, in order, for a relative script path.
-    script_roots: Vec<PathBuf>,
-    /// Whether a relative script path that exists under the working directory
-    /// is used as-is ([`ExecArgs::scripts_from_repository`]).
-    scripts_from_cwd: bool,
+    /// The root a relative script path is resolved under: the shipped one
+    /// ([`shipped_root`]), never the working directory.
+    script_root: Option<ScriptRoot>,
     /// The `ah-lib` directory the compiled workflows were resolved from, passed
     /// to scripts as `AH_LIB_DIR`.
     ah_lib_root: Option<PathBuf>,
@@ -319,26 +526,28 @@ struct ExecContext {
 impl ExecContext {
     /// Resolve a script path emitted by a workflow directive.
     ///
-    /// Absolute paths, and — unless the workflow runs over an untrusted tree
-    /// ([`ExecArgs::scripts_from_repository`]) — paths that exist relative to
-    /// the process CWD, are used as-is; otherwise each root is tried in turn.
-    /// An unresolvable path is returned joined to the first root so the spawn
-    /// failure names a concrete location rather than a bare relative string.
-    fn resolve_script(&self, spec: &str) -> PathBuf {
+    /// An absolute path is the running script's own choice and is used as-is.
+    /// A relative one is resolved under the shipped root only, never under the
+    /// working directory, so a checkout's file of that name is not run
+    /// (`specs/Graph-Workflows.md` § "Which scripts run"). Without a shipped
+    /// root a relative path is refused: handed on as it stands, the
+    /// interpreter would look for it in the working directory. A path the root
+    /// does not hold is returned joined to it, so the spawn failure names a
+    /// concrete location rather than a bare relative string.
+    fn resolve_script(&self, spec: &str) -> Result<PathBuf> {
         let raw = Path::new(spec);
-        if raw.is_absolute() || (self.scripts_from_cwd && raw.exists()) {
-            return raw.to_path_buf();
+        if raw.is_absolute() {
+            return Ok(raw.to_path_buf());
         }
-        for root in &self.script_roots {
-            let candidate = root.join(raw);
-            if candidate.exists() {
-                return candidate;
-            }
+        match &self.script_root {
+            Some(root) => Ok(root.join(raw)),
+            None => anyhow::bail!(
+                "the workflow asked to run {spec}, a relative path, and this ah has no ah-lib \
+                 of its own to find it in (no packaged ah-lib, and no checkout of its own this \
+                 build may use); it is not looked for in the working directory. Name the \
+                 ah-lib with --ah-lib"
+            ),
         }
-        self.script_roots
-            .first()
-            .map(|r| r.join(raw))
-            .unwrap_or_else(|| raw.to_path_buf())
     }
 
     /// Build a `node <script> <args...>` command carrying the server env.
@@ -529,10 +738,14 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
         anyhow::bail!("empty script directive: {directive}");
     };
     let args: Vec<String> = parts.collect();
-    let script_path = ctx.resolve_script(&script);
+    let script_path = ctx.resolve_script(&script)?;
 
     if !wait {
-        println!("--> Spawning concurrent script: {}", script_path.display());
+        println!(
+            "--> Spawning concurrent script: {} ({})",
+            script_path.display(),
+            nested_origin(&script, ctx.script_root.as_ref())
+        );
         ctx.node_command(&script_path, &args).spawn().with_context(|| {
             format!(
                 "Failed to spawn background script {}",
@@ -543,8 +756,9 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
     }
 
     println!(
-        "--> Yielding control to rigid script: {}",
-        script_path.display()
+        "--> Yielding control to rigid script: {} ({})",
+        script_path.display(),
+        nested_origin(&script, ctx.script_root.as_ref())
     );
     let mut child = ctx.spawn_streaming(&script_path, &args)?;
     pump(&mut child, ctx, depth + 1)?;
@@ -581,7 +795,12 @@ fn exec_nested(directive: &str, ctx: &ExecContext, depth: usize) -> Result<()> {
         anyhow::bail!("empty script directive: {directive}");
     };
     let args: Vec<String> = parts.collect();
-    let script_path = ctx.resolve_script(&script);
+    let script_path = ctx.resolve_script(&script)?;
+    eprintln!(
+        "--> Running script: {} ({})",
+        script_path.display(),
+        nested_origin(&script, ctx.script_root.as_ref())
+    );
 
     let mut child = ctx
         .node_command(&script_path, &args)
@@ -1036,48 +1255,24 @@ impl ExecArgs {
         config: &crate::config::Config,
         ah_lib: &ah_lib_loader::AhLib,
     ) -> Result<()> {
-        // Roots a relative script path may live under: an explicit `--ah-lib`
-        // base first, then the caller's repo, then the development checkout
-        // this binary was built from.
-        let dev_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut script_roots = Vec::new();
-        if let Some(base) = ah_lib.base_path() {
-            // `--ah-lib` names the ah-lib directory itself, so its parent is
-            // the root the `ah-lib/...` relative paths are joined to.
-            if let Some(parent) = base.parent() {
-                script_roots.push(parent.to_path_buf());
-            }
+        // The one root scripts come from: the ah-lib this ah was given or
+        // ships with, never the repository the workflow runs in
+        // (`specs/Graph-Workflows.md` § "Which scripts run").
+        let shipped = shipped_root(ah_lib);
+        let chosen = workflow_script(
+            &self.workflow,
+            shipped.as_ref(),
+            repo_root,
+            self.scripts_from_repository,
+        )?;
+        for line in &chosen.notes {
+            eprintln!("{line}");
         }
-        if self.scripts_from_repository {
-            script_roots.push(repo_root.to_path_buf());
-        }
-        script_roots.push(dev_root);
-
-        let mut script_path = PathBuf::new();
-        let mut ah_lib_root = ah_lib.base_path().map(Path::to_path_buf);
-        for root in &script_roots {
-            let candidate =
-                root.join("ah-lib").join("dist/workflows").join(format!("{}.js", self.workflow));
-            if candidate.exists() {
-                script_path = candidate;
-                ah_lib_root.get_or_insert_with(|| root.join("ah-lib"));
-                break;
-            }
-        }
-        if script_path.as_os_str().is_empty() {
-            // Not a known workflow name — treat the argument as a script path,
-            // unless this workflow must not run scripts from the tree it is in
-            // (a relative path would be resolved against that tree).
-            let direct = Path::new(&self.workflow);
-            if !direct.exists() || (!self.scripts_from_repository && !direct.is_absolute()) {
-                anyhow::bail!(
-                    "No workflow named '{}' under ah-lib/dist/workflows and no such script \
-                     path.\n\nRun `just build-loop-driver` to compile the workflow scripts.",
-                    self.workflow
-                );
-            }
-            script_path = direct.to_path_buf();
-        }
+        let script_path = chosen.path;
+        // Passed to scripts as `AH_LIB_DIR`: the absolute directory this ah's
+        // scripts and prompts come from, so a child `ah`, and a loop looking
+        // up a prompt, resolves it from anywhere, whichever script runs.
+        let ah_lib_root = shipped.as_ref().map(|root| root.ah_lib.clone());
 
         // On the blocking pool: the lookup probes each runtime it finds.
         let node_cmd =
@@ -1166,10 +1361,13 @@ impl ExecArgs {
             rest_credential,
             sdk_token,
             task_id,
-            script_roots,
-            scripts_from_cwd: self.scripts_from_repository,
+            script_root: shipped,
             ah_lib_root,
-            ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
+            // `--ah-lib-overlay` as the person typed it, made absolute where
+            // they typed it, so a script that changes directory reads the same.
+            ah_lib_overlay: ah_lib.overlay_path().map(|overlay| {
+                std::path::absolute(overlay).unwrap_or_else(|_| overlay.to_path_buf())
+            }),
             ah_bin: std::env::current_exe().ok(),
         };
 
@@ -1208,6 +1406,279 @@ impl ExecArgs {
 #[cfg(test)]
 mod tests {
     use super::{CompletionProbe, SupervisorLaunch, split_command_line};
+
+    mod which_scripts_run {
+        use std::path::Path;
+
+        use ah_domain_types::BuildChannel;
+
+        #[cfg(unix)]
+        use super::super::owned_by_this_user;
+        use super::super::{
+            ExecContext, ScriptRoot, compiled_in_checkout, exec_nested, names_a_path,
+            nested_origin, run_nested, workflow_script,
+        };
+
+        fn checkout_with(dir: &Path, workflow: &str) -> std::path::PathBuf {
+            let file = dir.join(format!("ah-lib/dist/workflows/{workflow}.js"));
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dirs");
+            std::fs::write(&file, "").expect("write");
+            file
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn only_a_development_build_counts_its_own_checkout_as_shipped() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manifest = dir.path().join("crates/ah-cli");
+            std::fs::create_dir_all(&manifest).expect("manifest dir");
+            let canonical = dunce::canonicalize(dir.path()).expect("canonical");
+
+            assert_eq!(
+                compiled_in_checkout(BuildChannel::Dev, &manifest),
+                Some(canonical)
+            );
+            assert_eq!(compiled_in_checkout(BuildChannel::Release, &manifest), None);
+            assert_eq!(
+                compiled_in_checkout(BuildChannel::Dev, &dir.path().join("gone/crates/ah-cli")),
+                None,
+                "a compiled-in path that is not there"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_compiled_in_checkout_of_another_owner_is_not_shipped() {
+            // `/` belongs to root, as a build host's path somebody else created
+            // on this machine belongs to them. Not meaningful when run as root.
+            if nix::unistd::getuid().is_root() {
+                return;
+            }
+            let own = tempfile::tempdir().expect("tempdir");
+            assert!(
+                owned_by_this_user(own.path()),
+                "the control: our own directory"
+            );
+            assert!(!owned_by_this_user(Path::new("/")));
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_path_is_what_has_a_separator_or_starts_at_the_root() {
+            for path in ["./x.js", "dir/x.js", "/abs/x.js", "../x.js"] {
+                assert!(names_a_path(path), "{path}");
+            }
+            for name in ["loop", "x.js", "implement", ".js"] {
+                assert!(!names_a_path(name), "{name}");
+            }
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_release_build_without_its_package_runs_no_workflow() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let copy = checkout_with(dir.path(), "implement");
+            let error = workflow_script("implement", None, dir.path(), true)
+                .expect_err("no shipped root runs nothing");
+            let message = error.to_string();
+            assert!(
+                message.contains("this ah has no workflows of its own"),
+                "{message}"
+            );
+            assert!(message.contains(&copy.display().to_string()), "{message}");
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_name_runs_the_shipped_workflow_and_names_the_checkouts_copy() {
+            let shipped = tempfile::tempdir().expect("shipped");
+            let checkout = tempfile::tempdir().expect("checkout");
+            let shipped_file = checkout_with(shipped.path(), "implement");
+            let copy = checkout_with(checkout.path(), "implement");
+            let root = ScriptRoot {
+                ah_lib: shipped.path().join("ah-lib"),
+                origin: "shipped with this ah".to_string(),
+            };
+
+            let chosen = workflow_script("implement", Some(&root), checkout.path(), true)
+                .expect("the shipped workflow");
+
+            assert_eq!(chosen.path, shipped_file);
+            assert_eq!(
+                chosen.notes,
+                vec![
+                    format!(
+                        "ah exec: {} is the checkout's own copy and is not run; run it with \
+                         --ah-lib {}",
+                        copy.display(),
+                        checkout.path().join("ah-lib").display()
+                    ),
+                    format!(
+                        "ah exec: running {} (shipped with this ah)",
+                        shipped_file.display()
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_relative_path_is_refused_where_the_tree_is_not_the_persons() {
+            // `Cargo.toml` exists from the unit tests' working directory (the
+            // crate root), so only the rule refuses it.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = ScriptRoot {
+                ah_lib: dir.path().join("ah-lib"),
+                origin: "shipped with this ah".to_string(),
+            };
+            let relative = "./Cargo.toml";
+            assert!(
+                Path::new(relative).is_file(),
+                "the test runs from the crate root"
+            );
+
+            let error = workflow_script(relative, Some(&root), dir.path(), false)
+                .expect_err("refused over a tree this ah did not write");
+            assert!(
+                error.to_string().contains("a relative script path is not run here"),
+                "{error}"
+            );
+            assert!(workflow_script(relative, Some(&root), dir.path(), true).is_ok());
+            let absolute = std::path::absolute(relative).expect("absolute");
+            let absolute = absolute.to_str().expect("utf-8 path");
+            assert!(workflow_script(absolute, Some(&root), dir.path(), false).is_ok());
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_base_of_any_name_is_where_the_scripts_are_found() {
+            let root = ScriptRoot {
+                ah_lib: "/opt/my-lib".into(),
+                origin: "shipped with this ah".to_string(),
+            };
+            assert_eq!(
+                root.join(Path::new("ah-lib/dist/loops/rigid/plan.js")),
+                Path::new("/opt/my-lib/dist/loops/rigid/plan.js")
+            );
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_nested_script_says_whose_choice_it_is() {
+            let root = ScriptRoot {
+                ah_lib: "/shipped/ah-lib".into(),
+                origin: "shipped with this ah".to_string(),
+            };
+            let absolute = std::env::temp_dir().join("task-loop.mjs");
+            let absolute = absolute.to_str().expect("utf-8 path");
+            assert_eq!(
+                nested_origin("ah-lib/dist/loops/x.js", Some(&root)),
+                "shipped with this ah"
+            );
+            assert_eq!(
+                nested_origin(absolute, Some(&root)),
+                "named by the running script"
+            );
+            assert_eq!(
+                nested_origin("ah-lib/dist/loops/x.js", None),
+                "no ah-lib of this ah has it"
+            );
+        }
+
+        /// An ah with no ah-lib of its own (a release build without its
+        /// package) refuses a relative script a workflow yields to: handed
+        /// on as it stands, the interpreter would find the checkout's file of
+        /// that name in the working directory. Planted: a checkout whose
+        /// `ah-lib/dist/loops/implement.js` records that it ran, entered as the
+        /// working directory. Control: the same file named by its absolute
+        /// path (the running script's own choice) does run, so the planted
+        /// script and the interpreter work.
+        #[test]
+        #[serial_test::serial(env)]
+        fn without_a_root_a_relative_script_is_refused_not_found_in_the_working_directory() {
+            let node = std::process::Command::new("node")
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            assert!(
+                node.as_ref().is_ok_and(|status| status.success()),
+                "this test runs scripts with `node`, which must be on PATH (the dev shell \
+                 provides it): {node:?}"
+            );
+            // Declared before the snapshot, so they are removed after the
+            // working directory is put back.
+            let checkout = tempfile::tempdir().expect("checkout");
+            let markers = tempfile::tempdir().expect("markers");
+            let _env = crate::test_env::EnvSnapshot::take();
+            let planted = checkout.path().join("ah-lib/dist/loops/implement.js");
+            std::fs::create_dir_all(planted.parent().expect("parent")).expect("dirs");
+            std::fs::write(
+                &planted,
+                "require('fs').writeFileSync(process.argv[2], 'ran');\n",
+            )
+            .expect("plant the checkout's loop");
+            std::env::set_current_dir(checkout.path()).expect("enter the checkout");
+            let ctx = ExecContext {
+                node_path: "node".into(),
+                node_env: Vec::new(),
+                api_url: String::new(),
+                sdk_url: String::new(),
+                rest_credential: None,
+                sdk_token: String::new(),
+                task_id: String::new(),
+                script_root: None,
+                ah_lib_root: None,
+                ah_lib_overlay: None,
+                ah_bin: None,
+            };
+            type Run = fn(&str, &ExecContext) -> anyhow::Result<()>;
+            let ways: [(&str, Run); 3] = [
+                ("@run-script", |d, ctx| run_nested(d, ctx, 0, true)),
+                ("@spawn-script", |d, ctx| run_nested(d, ctx, 0, false)),
+                ("@exec-script", |d, ctx| exec_nested(d, ctx, 0)),
+            ];
+            let mut tried = Vec::new();
+            let mut not_refused = Vec::new();
+            for (directive, run) in ways {
+                for spec in [
+                    "ah-lib/dist/loops/implement.js",
+                    "./ah-lib/dist/loops/implement.js",
+                ] {
+                    let marker = markers.path().join(format!("{}-{}", &directive[1..], spec.len()));
+                    let line = format!("{spec} {}", marker.display());
+                    let refused =
+                        run(&line, &ctx).map_or_else(|e| format!("{e:#}"), |()| String::new());
+                    if !refused.contains("it is not looked for in the working directory") {
+                        not_refused.push(format!("{directive} {spec}: {refused:?}"));
+                    }
+                    tried.push((format!("{directive} {spec}"), marker));
+                }
+            }
+            // A spawned script runs in the background: give it time to start.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let ran: Vec<&String> = tried
+                .iter()
+                .filter(|(_, marker)| marker.exists())
+                .map(|(what, _)| what)
+                .collect();
+            assert!(
+                ran.is_empty(),
+                "a relative script ran from the working directory: {ran:?}"
+            );
+            assert!(not_refused.is_empty(), "not refused: {not_refused:?}");
+            let marker = markers.path().join("absolute");
+            run_nested(
+                &format!("{} {}", planted.display(), marker.display()),
+                &ctx,
+                0,
+                true,
+            )
+            .expect("an absolute script runs");
+            assert!(marker.exists(), "control: the absolute script did not run");
+        }
+    }
 
     /// The `@launch-supervisor` request is a cross-language contract: an ah-lib
     /// loop writes it and this side acts on it. A field silently defaulting the
@@ -1540,8 +2011,7 @@ mod tests {
             rest_credential: None,
             sdk_token: "sdk-token".to_string(),
             task_id: "task-1".to_string(),
-            script_roots: Vec::new(),
-            scripts_from_cwd: false,
+            script_root: None,
             ah_lib_root: None,
             ah_lib_overlay: None,
             ah_bin: None,

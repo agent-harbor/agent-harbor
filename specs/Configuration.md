@@ -3998,6 +3998,36 @@ Overrides for the built-in Agent Harbor library assets
 correspond to the `ah-lib://` file-reference scheme's overlay chain (see
 [File references and virtual files](#file-references-and-virtual-files)).
 
+An untrusted layer — a repository's own layers (`repo`, `repo-user`), or the
+workspace file at a revision other than the enrolled one — does not set
+`ah-lib.overlay-path`. The overlay replaces the prompts and playbooks ah's loops
+give their agents, so a checkout does not choose it. Set by such a layer, the
+value is not used, and every command says so once, naming the value and the
+layer; the value of the highest trusted layer that set the key is used instead,
+if one did. A value whose layer the resolution does not record is treated the
+same way. A configured value counts only as an absolute path, from a trusted
+layer too: a relative one would name a directory in whichever checkout ah runs
+in, so it is not used and every command says so; it is never resolved against
+the working directory. `--ah-lib-overlay` may be relative to the working
+directory the person typed it in, and ah passes it on as an absolute path. The
+person names a checkout's overlay with `--ah-lib-overlay <dir>`, or sets it in
+their user configuration by its absolute path.
+
+`ah-lib.path` chooses the ah-lib whose workflow scripts, loop driver and
+prompts this ah uses ([Graph-Workflows.md § "Which scripts run"](Graph-Workflows.md#which-scripts-run)),
+so only the person's own settings set it: `--ah-lib` on the command line, or
+the key in the user's file, the machine or managed file, the organization or
+team database layer, the environment or `--config`. A repository's own layers
+(`repo`, `repo-user`), the workspace file at any revision (the enrolled one
+included), and the workspace and repository database layers do not; nor does a
+value whose layer the resolution does not record. A configured value counts
+only as an absolute path, because a relative one would name a directory in
+whichever checkout ah runs in; `--ah-lib` may be relative to the working
+directory the person typed it in. A value that does not count is not used,
+every command says so once, naming the value and the layer, and the highest
+layer that may set the key gives the value instead, if one did. No directory
+above the working directory is searched for an ah-lib.
+
 ### `[prompts]` Section
 
 Governs how system instructions, operational boundaries, and role personas are delivered to underlying third-party agents (`claude-code`, `aider`, `codex`, `gemini`, etc.).
@@ -6182,9 +6212,11 @@ profile it would replace another layer's. The rest of the layer loads. `ah` warn
 with the key and the layer, never the value, and `ah config --explain-security` shows
 the values and pins that were ignored. When a server loads the configuration for a
 launch, the warning goes to the server's standard error and the caller does not see
-it. The `sudo` settings of a REST request are the caller's own and count.
+it. Whether the `sudo` settings of a REST request or of a published execution profile
+count is decided at admission
+([The origin of sudo settings](Execution-Profiles.md#the-origin-of-sudo-settings)).
 
-Only `ah agent start` takes `[sudo]` from the configuration. The direct launchers
+Only `ah agent start` takes `[sudo]` from the configuration, unless a server started it. The direct launchers
 (`ah claude`, for example) take the flags and the `AH_SUDO_*` variables.
 
 ### `[ui_broker]` Section

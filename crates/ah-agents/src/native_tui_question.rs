@@ -147,6 +147,22 @@ pub fn recognize_safety_prompt_from_bytes(
     recognize_claude_safety_prompt(parser.screen())
 }
 
+/// Recognize a first-run data-consent dialog on the settled screen emulated
+/// from `bytes` (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs). Any agent:
+/// the screen decides, not the agent's name, because no automation may answer
+/// such a dialog whoever draws it. `input_line` reads the screen's text and
+/// says how it shows the agent's input line, which rules the dialog out; the
+/// caller knows how the agent draws it.
+pub fn recognize_data_consent_dialog_from_bytes(
+    bytes: &[u8],
+    size: ScreenSize,
+    input_line: impl FnOnce(&str) -> ah_scenario_format::agent_question::tui::InputLine,
+) -> Option<ah_scenario_format::agent_question::tui::DataConsentDialog> {
+    let parser = screen_from_bytes(bytes, size);
+    let text = parser.screen().contents();
+    ah_scenario_format::agent_question::tui::recognize_data_consent_text(&text, input_line(&text))
+}
+
 /// Map a [`RecognizedQuestion`] onto the contract question `kind` + option list
 /// carried by [`SessionEvent::AgentQuestion`](ah_rest_api_contract::SessionEvent).
 ///

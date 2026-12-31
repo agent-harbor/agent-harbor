@@ -688,7 +688,10 @@ DESCRIPTION
   `--milestone-strategy backlog` (Axis B's curated-backlog sub-agent loop,
   including `auto` resolving to it from a `:complexity: large` milestone), and
   `--mode transparent`, whose contract is to copy that driver's source into a
-  per-task workspace so it can be edited for the run. `--loop agentic` is never
+  per-task workspace so it can be edited for the run. The workspace is a new
+  directory in the person's local data directory, never in the checkout, and
+  the copy uses the packages beside the driver it was copied from
+  ([Graph-Workflows.md § "Which scripts run"](../Graph-Workflows.md#which-scripts-run)). `--loop agentic` is never
   affected by either: it launches a supervising agent and never used the loop
   driver.
 
@@ -735,7 +738,8 @@ OPTIONS
   --model <NAME>        Model override passed to the launched agent sessions.
   --mode <MODE>         `opaque` (default) uses the installed loop driver;
                         `transparent` copies that driver's source into a per-task
-                        workspace so it can be edited for the run. `transparent` is
+                        workspace in the person's local data directory (printed
+                        at the start) so it can be edited for the run. `transparent` is
                         one of the two argument combinations that keep the native
                         `packages/loop-driver` path (see DESCRIPTION).
   --no-sandbox          Disable the sandbox (enabled by default). Threaded

@@ -113,11 +113,10 @@ async fn merge_review_run_report(
     } else {
         None
     };
-    let review_ah_lib = review_ah_lib_for_repo(ah_lib, repo_root);
     let resolver_loop = match resolver.as_ref() {
         None => None,
         Some(resolver) => {
-            match review_ah_lib.load_path(super::conflict::REVIEW_CONFLICT_TEMPLATE_PATH) {
+            match ah_lib.load_path(super::conflict::REVIEW_CONFLICT_TEMPLATE_PATH) {
                 Ok(template) => Some(ReviewConflictLoop {
                     mode: loop_mode,
                     agent: resolver,

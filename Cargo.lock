@@ -984,6 +984,7 @@ dependencies = [
  "aes-gcm",
  "agent-client-protocol",
  "ah-acp-bridge",
+ "ah-agent-activity",
  "ah-analytics",
  "ah-background-proc",
  "ah-cmdtrace-allowlist",

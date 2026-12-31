@@ -98,12 +98,14 @@ What the installer and the report print, and what to do:
 
   With no launcher written, a `50-agent-harbor` an install wrote before the
   worktrees existed still names one work tree. A commit or push in another
-  worktree then prints a warning naming both work trees and saying that
-  Agent Harbor's pinned launcher is not installed, and goes on **without
-  Agent Harbor's checks**; run them yourself there
-  (`prek run --hook-stage pre-commit`). (A main checkout that was moved,
-  renamed or copied is not a linked worktree: its commits and pushes are
-  refused, naming the old and new path, until you run
+  worktree is then **refused**, naming both work trees: run
+  `scripts/install-git-hooks.sh` in the work tree the message names (the main
+  checkout; for a worktree of a submodule, its parent checkout), with an
+  up-to-date branch checked out there. Don't run it in the
+  refused worktree: an older branch there has an older installer. It writes
+  the launcher, or says why it cannot. (A main
+  checkout that was moved, renamed or copied is not a linked worktree: its
+  commits and pushes are refused, naming the old and new path, until you run
   `scripts/install-git-hooks.sh` in it.)
 
 - **An install from an older branch** leaves your copy of the rows as it is
@@ -151,7 +153,18 @@ another owner's facet or file, and it never removes a garbage-collection root,
 its own included. Installs take turns on the shared lock
 `.git/hooks/.facets.lock`; one that waits more than 60 s
 (`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the holder, and a lock left by a
-process that no longer runs is taken over after 10 minutes.
+process that no longer runs is taken over.
+
+An install that was killed halfway leaves `.git/hooks/.facets.journal`. Until it
+is finished, an event whose slot already holds the current dispatcher refuses
+its commit or push. Run
+`scripts/install-git-hooks.sh` again: it finishes the interrupted install
+first. When it says that a file is in neither recorded state, somebody changed
+that file since. Keep a copy of the change, then put the old or the new content
+back: the new one is in the folder `.git/hooks.facet-stage.*` the message names,
+and the journal lists every file with its old and new sha256. An install also stops, and names the file, when a
+file in `.git/hooks` cannot be read. When the journal belongs to another tool, run the
+command it names.
 
 The `platform` submodule has its own `.pre-commit-config.yaml` and its own
 hooks directory; the installer (and the report) runs there too, and its facet

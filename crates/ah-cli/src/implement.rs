@@ -386,7 +386,7 @@ impl ImplementArgs {
             return self.run_via_engine(&path, repo_root, config, ah_lib).await;
         }
 
-        self.run_native_loop_driver(&path, repo_root, &all_milestones, config)
+        self.run_native_loop_driver(&path, &all_milestones, config, ah_lib)
     }
 
     /// Whether this invocation keeps the native `packages/loop-driver` path
@@ -534,9 +534,9 @@ impl ImplementArgs {
     fn run_native_loop_driver(
         self,
         path: &Path,
-        repo_root: &Path,
         all_milestones: &[Milestone],
         config: &crate::config::Config,
+        ah_lib: &ah_lib_loader::AhLib,
     ) -> anyhow::Result<()> {
         // 2. Determine which milestones to run (validates the selector)
         let selected = select_milestones(all_milestones, self.milestones.as_deref())?;
@@ -595,6 +595,7 @@ impl ImplementArgs {
 
         let result = match self.mode.as_str() {
             "opaque" => self.invoke_loop_driver(
+                ah_lib,
                 path,
                 self.milestones.as_deref(),
                 &api_url,
@@ -604,13 +605,14 @@ impl ImplementArgs {
                 &milestone_requires,
             ),
             "transparent" => {
-                let workspace_dir = self.setup_transparent_workspace(repo_root)?;
+                let workspace_dir = self.setup_transparent_workspace(ah_lib)?;
                 println!(
                     "Transparent mode: driver copied to {}",
                     workspace_dir.display()
                 );
                 self.invoke_loop_driver_from(
                     &workspace_dir,
+                    ah_lib,
                     path,
                     self.milestones.as_deref(),
                     &api_url,
@@ -643,10 +645,12 @@ impl ImplementArgs {
     // `launch_agentic_supervisor`, the same two functions the native campaign
     // called and the same two `ah spec refine --loop agentic` shares.
 
-    /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
+    /// Invoke this ah's own loop driver ([`loop_driver_dir`]) in place (opaque
+    /// mode).
     #[allow(clippy::too_many_arguments)]
     fn invoke_loop_driver(
         &self,
+        ah_lib: &ah_lib_loader::AhLib,
         milestones_path: &Path,
         selected_milestones: Option<&str>,
         api_url: &str,
@@ -655,9 +659,10 @@ impl ImplementArgs {
         milestone_tier: Option<&str>,
         milestone_requires: &[String],
     ) -> anyhow::Result<()> {
-        let driver_path = Self::resolve_driver_path()?;
+        let driver_path = loop_driver_dir(ah_lib)?;
         self.invoke_loop_driver_from(
             &driver_path,
+            ah_lib,
             milestones_path,
             selected_milestones,
             api_url,
@@ -673,6 +678,7 @@ impl ImplementArgs {
     fn invoke_loop_driver_from(
         &self,
         driver_dir: &Path,
+        ah_lib: &ah_lib_loader::AhLib,
         milestones_path: &Path,
         selected_milestones: Option<&str>,
         api_url: &str,
@@ -740,6 +746,11 @@ impl ImplementArgs {
         if let Ok(bin) = std::env::current_exe() {
             cmd.env("AH_BIN", bin);
         }
+        // The driver reads its Manager prompts from this ah's ah-lib, which it
+        // cannot find from its own location once transparent mode copied it.
+        if let Some(dir) = crate::exec_cmd::this_ahs_ah_lib(ah_lib) {
+            cmd.env("AH_LIB_DIR", dir);
+        }
 
         println!("Running loop driver: node {}", cli_js.display());
         let status =
@@ -754,36 +765,27 @@ impl ImplementArgs {
         Ok(())
     }
 
-    /// Resolve the loop driver installation path.
+    /// Pure resolution core for [`loop_driver_dir`], parameterized on the
+    /// person's `AH_LOOP_DRIVER_DIR` and this ah's own driver directory so it is
+    /// testable without the process environment.
     ///
-    /// Looks for the driver in the following order:
-    /// 1. `AH_LOOP_DRIVER_DIR` env override (points at the `packages/loop-driver`
-    ///    directory that contains `dist/cli.js`) — for dev/test and packaged
-    ///    layouts that place the driver outside the CWD.
-    /// 2. `packages/loop-driver/` relative to the current directory (development).
-    /// 3. `packages/loop-driver/` in any ANCESTOR of the current directory. This
-    ///    is what lets `ah implement` run from inside a nested checkout (e.g. the
-    ///    `platform` git submodule) while the loop driver lives in the parent
-    ///    monorepo at `<monorepo>/packages/loop-driver`. The driver's own
-    ///    `--workspace` is `.` (the CWD), so the workspace stays correct even
-    ///    though the driver binary is resolved from an ancestor.
-    /// 4. Bail with a helpful error message.
-    fn resolve_driver_path() -> anyhow::Result<PathBuf> {
-        let env_override = std::env::var(LOOP_DRIVER_DIR_ENV).ok().map(PathBuf::from);
-        let start = std::env::current_dir().ok();
-        Self::resolve_driver_path_impl(env_override.as_deref(), start.as_deref())
-    }
-
-    /// Pure resolution core for [`Self::resolve_driver_path`], parameterized on the
-    /// env override and the starting directory so it is testable without mutating
-    /// the process-global CWD or environment (both of which are shared across the
-    /// whole test binary running in parallel).
+    /// 1. `AH_LOOP_DRIVER_DIR`, from the person's own environment;
+    /// 2. this ah's own loop driver ([`crate::exec_cmd::shipped_loop_driver`]).
+    ///
+    /// Neither the working directory nor a directory above it counts: a
+    /// checkout's `packages/loop-driver` runs only when the person names it.
     fn resolve_driver_path_impl(
         env_override: Option<&Path>,
-        start: Option<&Path>,
+        installed: Option<&Path>,
     ) -> anyhow::Result<PathBuf> {
-        // (1) Explicit env override wins (dev/test / non-standard install layouts).
         if let Some(dir) = env_override {
+            if !dir.is_absolute() {
+                anyhow::bail!(
+                    "{LOOP_DRIVER_DIR_ENV} must name a directory by its absolute path, not {}: \
+                     a relative one would be found in whatever directory ah runs in",
+                    dir.display()
+                );
+            }
             if dir.join("dist/cli.js").exists() {
                 return Ok(dir.to_path_buf());
             }
@@ -792,40 +794,41 @@ impl ImplementArgs {
                 dir.display()
             );
         }
-
-        // (2) Walk up the starting directory and its ancestors so a nested checkout
-        // (e.g. the `platform` git submodule) finds the driver in the enclosing
-        // monorepo at `<monorepo>/packages/loop-driver`. `Path::ancestors` yields
-        // the starting directory itself first, so this also covers the common
-        // "run from the monorepo root" case.
-        if let Some(start) = start {
-            for ancestor in start.ancestors() {
-                let candidate = ancestor.join("packages/loop-driver");
-                if candidate.join("dist/cli.js").exists() {
-                    return Ok(candidate);
-                }
-            }
+        let Some(dir) = installed else {
+            anyhow::bail!(
+                "this ah has no loop driver of its own (no packaged ah-lib, and no checkout of \
+                 its own this build may use); one in the working directory or a directory \
+                 above it is not run. Point {LOOP_DRIVER_DIR_ENV} at a loop-driver directory, \
+                 or name the ah-lib of the checkout that holds it with --ah-lib"
+            );
+        };
+        if dir.join("dist/cli.js").exists() {
+            return Ok(dir.to_path_buf());
         }
-
         anyhow::bail!(
-            "Loop driver not found. Expected packages/loop-driver/dist/cli.js in the \
-             current directory or an ancestor, or {LOOP_DRIVER_DIR_ENV} pointing at the \
-             loop-driver directory"
+            "this ah's loop driver is not built: no dist/cli.js in {}. In a checkout of Agent \
+             Harbor, run `just build-loop-driver`; or point {LOOP_DRIVER_DIR_ENV} at a \
+             loop-driver directory",
+            dir.display()
         )
     }
 
-    /// Copy the loop driver to a task-specific workspace directory (transparent mode).
-    ///
-    /// This allows the user (or an agent) to inspect and modify the driver code
-    /// for a specific run without affecting the shared installation.
-    fn setup_transparent_workspace(&self, repo_root: &Path) -> anyhow::Result<PathBuf> {
-        let task_id = format!("task-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
-        let workspace_dir = PathBuf::from(".ah/workspace-driver").join(&task_id);
-
-        let source = Self::resolve_driver_source(repo_root)?;
-        copy_dir_recursive(&source, &workspace_dir)?;
-
-        Ok(workspace_dir)
+    /// Copy this ah's loop driver to a directory of the run's own (transparent
+    /// mode), so the person can read and change the driver for one run without
+    /// changing the installation.
+    fn setup_transparent_workspace(
+        &self,
+        ah_lib: &ah_lib_loader::AhLib,
+    ) -> anyhow::Result<PathBuf> {
+        let source = loop_driver_dir(ah_lib)?;
+        let parent = ah_core::user_home::resolve_effective_local_data_dir()
+            .context(
+                "transparent mode copies the loop driver into this user's local data \
+                 directory, and there is none",
+            )?
+            .join("agent-harbor")
+            .join("workspace-driver");
+        transparent_driver_copy(&source, &parent)
     }
 
     /// Ensure a REST API server is available, auto-starting one if needed.
@@ -889,41 +892,41 @@ impl ImplementArgs {
         println!("Auto-started local REST API server at {url}");
         Ok((url, Some(child)))
     }
+}
 
-    /// Resolve the source directory for the loop driver (used for transparent-mode copying).
-    fn resolve_driver_source(repo_root: &Path) -> anyhow::Result<PathBuf> {
-        let source = repo_root.join("packages/loop-driver");
-        if source.join("dist/cli.js").exists() {
-            return Ok(source);
-        }
-        // Also try CWD-relative
-        let cwd_source = PathBuf::from("packages/loop-driver");
-        if cwd_source.join("dist/cli.js").exists() {
-            return Ok(cwd_source);
-        }
-        anyhow::bail!(
-            "Loop driver source not found at {} or packages/loop-driver/",
-            source.display()
-        )
-    }
+/// The loop driver `ah implement` and the Manager heartbeat run: the directory
+/// `AH_LOOP_DRIVER_DIR` names in the person's own environment, else this ah's
+/// own (`packages/loop-driver` beside the ah-lib its workflows come from,
+/// [`crate::exec_cmd::shipped_loop_driver`]). Neither the working directory nor
+/// a directory above it counts (`specs/Graph-Workflows.md` § "Which scripts
+/// run").
+pub(crate) fn loop_driver_dir(ah_lib: &ah_lib_loader::AhLib) -> anyhow::Result<PathBuf> {
+    let env_override = std::env::var_os(LOOP_DRIVER_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let installed = crate::exec_cmd::shipped_loop_driver(ah_lib);
+    let dir =
+        ImplementArgs::resolve_driver_path_impl(env_override.as_deref(), installed.as_deref())?;
+    // Absolute, so `node` runs it from any working directory and the screen
+    // names the file that runs.
+    Ok(std::path::absolute(&dir).unwrap_or(dir))
 }
 
 // ---------------------------------------------------------------------------
 // Port discovery
 // ---------------------------------------------------------------------------
 
+/// The person's own choice of loop-driver directory (the `packages/loop-driver`
+/// folder that contains `dist/cli.js`, by its absolute path), read from the
+/// process environment only; empty counts as unset. When set it comes before
+/// this ah's own driver ([`loop_driver_dir`]).
+const LOOP_DRIVER_DIR_ENV: &str = "AH_LOOP_DRIVER_DIR";
+
 /// The environment variable an outer loop (e.g. the agentic supervisor) exports
 /// to point every inner `ah` command at one shared campaign REST server. It
 /// mirrors the `AH_REMOTE_SERVER` variable already honored by `ah session` /
 /// `ah task` via `rest_cli::configured_base_url`, so a single export makes the
 /// whole `ah` surface — implement, session, task — agree on the server.
-/// Optional override for the loop-driver directory (the `packages/loop-driver`
-/// folder that contains `dist/cli.js`). When set and valid it short-circuits the
-/// CWD/ancestor search in [`ImplementArgs::resolve_driver_path`], so an operator
-/// can run `ah implement` from anywhere (or a packaged install can point at its
-/// bundled driver) without relying on a `packages/loop-driver` sibling of the CWD.
-const LOOP_DRIVER_DIR_ENV: &str = "AH_LOOP_DRIVER_DIR";
-
 const CAMPAIGN_SERVER_ENV: &str = "AH_REMOTE_SERVER";
 
 /// Fallback campaign-server env var (also honored by `rest_cli`).
@@ -1300,6 +1303,60 @@ fn looks_like_milestone_file(token: &str, repo_root: &Path) -> bool {
 // Directory copy helper
 // ---------------------------------------------------------------------------
 
+/// Copy the loop driver at `source` into a new directory below `parent`, and
+/// give the copy the packages the driver at `source` uses.
+///
+/// Not in the working directory: the copy imports packages by name, and Node
+/// looks for them in every directory above the copy, so a copy inside the
+/// checkout would load the checkout's `node_modules`. The new directory is the
+/// run's own (fresh, with a random name, readable by this user only), and its
+/// `node_modules` is a link to the nearest one at or above `source`, which
+/// Node consults first.
+fn transparent_driver_copy(source: &Path, parent: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let prefix = format!("task-{}-", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+    let mut directory = tempfile::Builder::new();
+    directory.prefix(&prefix);
+    // Asked for by name: without it the directory gets the umask's permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        directory.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let workspace = directory
+        .tempdir_in(parent)
+        .with_context(|| format!("failed to create a directory in {}", parent.display()))?
+        .keep();
+    copy_dir_recursive(source, &workspace)?;
+    // Beside the driver, or at most two levels up (`packages/`, and the
+    // installation or workspace root that holds it): never further, where a
+    // directory another user made could be reached.
+    let packages = source
+        .ancestors()
+        .take(3)
+        .map(|dir| dir.join("node_modules"))
+        .find(|dir| dir.is_dir());
+    if let Some(packages) = packages {
+        let packages = std::fs::canonicalize(&packages).unwrap_or(packages);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&packages, workspace.join("node_modules"))
+            .with_context(|| format!("failed to link {}", packages.display()))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&packages, workspace.join("node_modules")).with_context(
+            || {
+                format!(
+                    "failed to link {}: transparent mode links its copy of the loop driver to \
+                     the driver's packages, which needs Developer Mode or the right to create \
+                     symbolic links; the default (opaque) mode needs neither",
+                    packages.display()
+                )
+            },
+        )?;
+    }
+    Ok(workspace)
+}
+
 /// Recursively copy a directory tree from `src` to `dst`.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dst)?;
@@ -1578,16 +1635,13 @@ fn print_dry_run(
 /// somewhere the compiler could not see the difference.
 #[allow(dead_code)]
 fn render_agentic_driver_prompt(
-    repo_root: &Path,
+    ah_lib: &ah_lib_loader::AhLib,
     milestone_file_path: &Path,
     workspace: &Path,
     agent: &str,
     pin_agent: bool,
 ) -> anyhow::Result<String> {
-    let raw = load_workflow_content(
-        repo_root,
-        "ah-lib/workflows/subagent-milestone-execution.md",
-    )?;
+    let raw = load_workflow_content(ah_lib, "ah-lib/workflows/subagent-milestone-execution.md")?;
     let body = extract_fenced_prompt(&raw).ok_or_else(|| {
         anyhow::anyhow!(
             "agentic driver workflow subagent-milestone-execution.md has no fenced ``` prompt \
@@ -1606,37 +1660,22 @@ fn render_agentic_driver_prompt(
     ))
 }
 
-/// Load an agentic driver workflow's markdown content.
+/// Load an agentic driver workflow's markdown content (`rel` is its path in
+/// an ah-lib, `ah-lib/` prefix allowed) from this ah's own ah-lib: the one it
+/// was given (`--ah-lib`, the person's `ah-lib.path`, the packaged copy) under
+/// the overlay the person named, else the copy embedded in the binary.
 ///
-/// Resolution order:
-/// 1. A filesystem copy under the target repo root, or CWD-relative — so a repo
-///    can vendor or patch its own driver prompt for local iteration.
-/// 2. The workflow EMBEDDED in the `ah` binary via `ah-lib-loader` (the
-///    canonical bundled asset, always present).
-///
-/// This lets `ah implement` and `ah spec refine --loop agentic` run in ANY
-/// repository: the driver workflow is a bundled part of `ah`, not something the
-/// target repo must vendor. (Previously this only looked under the target repo
-/// root + CWD, so running inside a submodule/sub-repo that has specs but no
-/// `ah-lib/` — e.g. the `platform` submodule — failed with "workflow not found".)
+/// The repository being worked on and the working directory are not looked
+/// in: the driver prompt directs a supervising agent, and a checkout's copy
+/// would be the repository's choice of it (`specs/Graph-Workflows.md` § "Which
+/// scripts run"). A checkout's copy is used by naming its ah-lib with
+/// `--ah-lib`.
 ///
 /// Reused by other agentic campaigns (e.g. `ah spec refine --loop agentic`).
-pub fn load_workflow_content(repo_root: &Path, rel: &str) -> anyhow::Result<String> {
-    for candidate in [repo_root.join(rel), PathBuf::from(rel)] {
-        if candidate.exists() {
-            return std::fs::read_to_string(&candidate).with_context(|| {
-                format!("failed to read driver workflow at {}", candidate.display())
-            });
-        }
-    }
-    // Fall back to the embedded ah-lib. Workflows are keyed by filename.
-    let name = Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel);
-    ah_lib_loader::AhLib::embedded().workflow(name).map_err(|e| {
-        anyhow::anyhow!(
-            "agentic driver workflow {rel:?} not found under repo root {} or CWD, and not in the \
-             embedded ah-lib: {e}",
-            repo_root.display()
-        )
+pub fn load_workflow_content(ah_lib: &ah_lib_loader::AhLib, rel: &str) -> anyhow::Result<String> {
+    let relative = rel.strip_prefix("ah-lib/").unwrap_or(rel);
+    ah_lib.load_path(relative).map_err(|e| {
+        anyhow::anyhow!("agentic driver workflow {rel:?} is not in this ah's ah-lib: {e}")
     })
 }
 
@@ -2789,30 +2828,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[serial_test::parallel(env)]
-    fn test_resolve_driver_path_finds_packages() {
-        // This test only works in the development repo where the driver is built.
-        let repo_path = PathBuf::from("packages/loop-driver");
-        if !repo_path.join("dist/cli.js").exists() {
-            eprintln!(
-                "Skipping test_resolve_driver_path_finds_packages: \
-                 packages/loop-driver/dist/cli.js not found (not in dev repo or not built)"
-            );
-            return;
-        }
-        let result = ImplementArgs::resolve_driver_path();
-        assert!(
-            result.is_ok(),
-            "resolve_driver_path should succeed in dev repo"
-        );
-        let path = result.unwrap();
-        assert!(
-            path.join("dist/cli.js").exists(),
-            "resolved path should contain dist/cli.js"
-        );
-    }
-
     /// Build a throwaway directory tree under the system temp dir with a
     /// process-unique name, returning its root. The caller populates it and is
     /// responsible for removing it. No global CWD/env mutation is involved.
@@ -2826,7 +2841,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_resolve_driver_path_env_override() {
-        // A valid AH_LOOP_DRIVER_DIR override short-circuits the ancestor search:
+        // A valid AH_LOOP_DRIVER_DIR override comes before this ah's own driver:
         // build a fake driver dir with a dist/cli.js and pass it as the override.
         // This proves an operator can run `ah implement` from anywhere.
         let tmp = unique_tmp_root("env");
@@ -2845,7 +2860,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn test_resolve_driver_path_env_override_missing_cli_errors() {
         // An override that lacks dist/cli.js is a hard error (not a silent fall
-        // through to the ancestor walk) so a misconfiguration is surfaced loudly.
+        // through to this ah's own driver) so a misconfiguration is surfaced loudly.
         let tmp = unique_tmp_root("env-bad");
         std::fs::create_dir_all(&tmp).unwrap();
         let err = ImplementArgs::resolve_driver_path_impl(Some(&tmp), None)
@@ -2854,63 +2869,103 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
+    /// A relative `AH_LOOP_DRIVER_DIR` would be found in whatever directory ah
+    /// runs in, the checkout included, so it is refused even where it exists.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_resolve_driver_path_walks_ancestors() {
-        // Simulate a nested checkout: <root>/packages/loop-driver/dist/cli.js with
-        // the starting directory a DEEP subdirectory (the analogue of running from
-        // the `platform` submodule). Resolution must climb to the monorepo root.
-        // This is the regression: `ah implement` run from a submodule previously
-        // failed with "Loop driver not found" because only the CWD was checked.
-        let root = unique_tmp_root("anc");
-        let driver_dist = root.join("packages/loop-driver/dist");
-        std::fs::create_dir_all(&driver_dist).unwrap();
-        std::fs::write(driver_dist.join("cli.js"), b"// fake").unwrap();
-        let nested = root.join("submodule/crates/deep");
-        std::fs::create_dir_all(&nested).unwrap();
-
-        let resolved = ImplementArgs::resolve_driver_path_impl(None, Some(&nested))
-            .expect("ancestor search should resolve from a nested start dir");
-        assert!(
-            resolved.join("dist/cli.js").exists(),
-            "resolved ancestor path must contain dist/cli.js"
-        );
-        // And a start dir with no driver anywhere above it fails cleanly.
-        let orphan = unique_tmp_root("orphan");
-        std::fs::create_dir_all(&orphan).unwrap();
-        assert!(ImplementArgs::resolve_driver_path_impl(None, Some(&orphan)).is_err());
-        std::fs::remove_dir_all(&root).ok();
-        std::fs::remove_dir_all(&orphan).ok();
+    fn test_resolve_driver_path_refuses_a_relative_override() {
+        // The same driver by its relative path: up from the working directory
+        // to the root, then down to it.
+        #[cfg(unix)]
+        {
+            let tmp = unique_tmp_root("env-relative");
+            std::fs::create_dir_all(tmp.join("dist")).unwrap();
+            std::fs::write(tmp.join("dist/cli.js"), b"// fake").unwrap();
+            let cwd = std::env::current_dir().unwrap();
+            let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+            let relative = up.join(tmp.strip_prefix("/").unwrap());
+            assert!(relative.is_relative() && relative.join("dist/cli.js").exists());
+            let err = ImplementArgs::resolve_driver_path_impl(Some(&relative), None)
+                .expect_err("a relative override must error");
+            assert!(err.to_string().contains("absolute path"), "{err}");
+            std::fs::remove_dir_all(&tmp).ok();
+        }
+        // One that is not there is refused for the same reason.
+        let err = ImplementArgs::resolve_driver_path_impl(Some(Path::new("dist/..")), None)
+            .expect_err("a missing relative override must error");
+        assert!(err.to_string().contains("absolute path"), "{err}");
     }
 
+    /// Only this ah's own driver resolves: a `packages/loop-driver` in a
+    /// directory that is not this ah's is never looked at, and an ah without
+    /// a driver of its own says so instead of searching.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_transparent_mode_workspace_path() {
-        // setup_transparent_workspace produces paths under .ah/workspace-driver/task-<timestamp>
-        // We test the path structure without actually copying files (which requires
-        // the driver source to exist).
-        let task_id = format!("task-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
-        let workspace_dir = PathBuf::from(".ah/workspace-driver").join(&task_id);
+    fn test_resolve_driver_path_takes_only_this_ahs_own_driver() {
+        let installed = unique_tmp_root("installed");
+        let dist = installed.join("packages/loop-driver/dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("cli.js"), b"// fake").unwrap();
+        let driver = installed.join("packages/loop-driver");
 
-        // Verify the path structure
-        assert!(workspace_dir.starts_with(".ah/workspace-driver"));
-        let dir_name = workspace_dir.file_name().unwrap().to_str().unwrap();
+        let resolved = ImplementArgs::resolve_driver_path_impl(None, Some(&driver))
+            .expect("this ah's own driver resolves");
+        assert_eq!(resolved, driver);
+
+        let error = ImplementArgs::resolve_driver_path_impl(None, None)
+            .expect_err("no driver of its own resolves nothing")
+            .to_string();
         assert!(
-            dir_name.starts_with("task-"),
-            "workspace directory should start with 'task-', got: {dir_name}"
+            error.contains("in the working directory or a directory above it is not run"),
+            "{error}"
         );
-        // Verify the timestamp portion has the expected YYYYMMDD-HHMMSS form
-        let timestamp_part = dir_name.strip_prefix("task-").unwrap();
+
+        let unbuilt = unique_tmp_root("unbuilt");
+        std::fs::create_dir_all(&unbuilt).unwrap();
+        let error = ImplementArgs::resolve_driver_path_impl(None, Some(&unbuilt))
+            .expect_err("an unbuilt driver is not run")
+            .to_string();
+        assert!(error.contains("is not built"), "{error}");
+        std::fs::remove_dir_all(&installed).ok();
+        std::fs::remove_dir_all(&unbuilt).ok();
+    }
+
+    /// Transparent mode's copy is a new private directory below the given
+    /// parent, never in the working directory, and its packages are the ones
+    /// beside this ah's own driver.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_transparent_driver_copy_is_private_and_uses_the_drivers_own_packages() {
+        let installation = tempfile::tempdir().unwrap();
+        let source = installation.path().join("packages/loop-driver");
+        std::fs::create_dir_all(source.join("dist")).unwrap();
+        std::fs::write(source.join("dist/cli.js"), "// driver\n").unwrap();
+        // Hoisted above the driver, as in a workspace checkout.
+        let packages = installation.path().join("node_modules");
+        std::fs::create_dir_all(packages.join("commander")).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let parent = state.path().join("workspace-driver");
+
+        let copy = transparent_driver_copy(&source, &parent).unwrap();
+        let again = transparent_driver_copy(&source, &parent).unwrap();
+
+        assert_eq!(copy.parent(), Some(parent.as_path()));
+        assert_ne!(copy, again, "two runs share one copy");
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("task-"), "{name}");
         assert_eq!(
-            timestamp_part.len(),
-            "20260425-123456".len(),
-            "timestamp should be YYYYMMDD-HHMMSS format, got: {timestamp_part}"
+            std::fs::read_to_string(copy.join("dist/cli.js")).unwrap(),
+            "// driver\n"
         );
         assert_eq!(
-            timestamp_part.chars().nth(8),
-            Some('-'),
-            "timestamp should have a dash separator"
+            std::fs::canonicalize(copy.join("node_modules")).unwrap(),
+            std::fs::canonicalize(&packages).unwrap(),
+            "the copy's packages are not the driver's own"
         );
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "the copy is readable by others: {mode:o}");
     }
 
     #[test]
@@ -3439,8 +3494,14 @@ mod tests {
             return;
         }
         let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
-        let prompt =
-            render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
+        let prompt = render_agentic_driver_prompt(
+            &ah_lib_loader::AhLib::embedded(),
+            &ms,
+            &repo_root,
+            "codex",
+            false,
+        )
+        .unwrap();
         assert!(
             prompt.contains(&ms.display().to_string()),
             "prompt must be pointed at the milestone file"
@@ -3459,37 +3520,39 @@ mod tests {
         assert!(prompt.contains("ah review"));
     }
 
-    // Regression: `ah implement` must run in ANY repo, including one that does
-    // NOT vendor `ah-lib/` (e.g. the `platform` submodule). The driver workflow
-    // resolves from the embedded ah-lib when absent from the repo, and a
-    // filesystem copy under the repo root wins for local iteration.
+    // The driver workflow comes from this ah's own ah-lib: the embedded copy
+    // when it was given none, and a checkout's copy only when the checkout's
+    // ah-lib is the one it was given (`--ah-lib`).
     #[test]
     #[serial_test::parallel(env)]
-    fn test_load_workflow_content_falls_back_to_embedded() {
+    fn test_load_workflow_content_reads_this_ahs_ah_lib() {
         let rel = "ah-lib/workflows/subagent-milestone-execution.md";
 
-        // A repo with no ah-lib/ still resolves the driver workflow (embedded).
-        let empty = tempfile::tempdir().unwrap();
-        let embedded = load_workflow_content(empty.path(), rel).unwrap();
+        let embedded = load_workflow_content(&ah_lib_loader::AhLib::embedded(), rel).unwrap();
         assert!(
             embedded.contains("## Prompt"),
             "embedded driver workflow must carry the `## Prompt` block"
         );
         assert!(embedded.contains("ah implement") && embedded.contains("ah review"));
 
-        // A filesystem copy under the repo root takes precedence over embedded.
-        let repo = tempfile::tempdir().unwrap();
-        let wf = repo.path().join(rel);
+        let checkout = tempfile::tempdir().unwrap();
+        let wf = checkout.path().join(rel);
         std::fs::create_dir_all(wf.parent().unwrap()).unwrap();
-        std::fs::write(&wf, "## Prompt\n```\nLOCAL OVERRIDE MARKER\n```\n").unwrap();
-        let overridden = load_workflow_content(repo.path(), rel).unwrap();
+        std::fs::write(&wf, "## Prompt\n```\nGIVEN AH-LIB MARKER\n```\n").unwrap();
+        let given = ah_lib_loader::AhLib::new_quiet(Some(checkout.path().join("ah-lib")), None);
         assert!(
-            overridden.contains("LOCAL OVERRIDE MARKER"),
-            "a repo-vendored workflow copy must win over the embedded asset"
+            load_workflow_content(&given, rel).unwrap().contains("GIVEN AH-LIB MARKER"),
+            "the ah-lib this ah was given is not read"
         );
 
         // An unknown workflow name is a clear error, not a silent empty prompt.
-        assert!(load_workflow_content(empty.path(), "ah-lib/workflows/does-not-exist.md").is_err());
+        assert!(
+            load_workflow_content(
+                &ah_lib_loader::AhLib::embedded(),
+                "ah-lib/workflows/does-not-exist.md"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3653,8 +3716,14 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if repo_root.join("ah-lib/workflows/subagent-milestone-execution.md").exists() {
             let ms = repo_root.join("milestones/Adaptive-Execution-Loops.milestones.org");
-            let prompt =
-                render_agentic_driver_prompt(&repo_root, &ms, &repo_root, "codex", false).unwrap();
+            let prompt = render_agentic_driver_prompt(
+                &ah_lib_loader::AhLib::embedded(),
+                &ms,
+                &repo_root,
+                "codex",
+                false,
+            )
+            .unwrap();
             assert!(prompt.contains(&ms.display().to_string()));
             assert!(prompt.contains("ah implement"));
             assert!(prompt.contains("ah review"));

@@ -5,6 +5,29 @@
  * Shared utilities for execution strategies.
  */
 
+import * as path from 'node:path';
+
+/**
+ * Where a file of ah-lib (`relPath`, `ah-lib/…`) is looked for: in the ah-lib
+ * `ah` names in `AH_LIB_DIR` (absolute), then in the ah-lib installed beside
+ * this driver (`baseDir` is the calling module's directory, in `dist/strategies`
+ * or `src/strategies`). Never in the working directory: that is the repository
+ * being worked on, and a prompt found there would be the repository's choice
+ * of the Manager's instructions.
+ */
+export function ahLibFileCandidates(relPath: string, baseDir: string): string[] {
+  const candidates: string[] = [];
+  const given = process.env['AH_LIB_DIR'];
+  if (given && path.isAbsolute(given)) {
+    candidates.push(path.join(given, relPath.replace(/^ah-lib\//, '')));
+  }
+  candidates.push(
+    path.join(baseDir, '../../../../', relPath),
+    path.join(baseDir, '../../../', relPath),
+  );
+  return candidates;
+}
+
 /**
  * Parse a shell-style ACP agent command string into binary + args.
  *

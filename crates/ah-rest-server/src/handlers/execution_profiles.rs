@@ -318,7 +318,7 @@ fn unprocessable(diagnostics: &[FieldDiagnostic]) -> ServerError {
     responses(
         (status = 201, description = "A new revision was stored", body = ExecutionProfileRevision),
         (status = 200, description = "An identical revision already existed", body = ExecutionProfileRevision),
-        (status = 403, description = "The caller may not manage the team's resources"),
+        (status = 403, description = "The caller may not manage the team's resources, or is a session and the profile allows sudo commands"),
         (status = 404, description = "The named workspace is not one of the caller's team"),
         (status = 422, description = "The profile does not resolve to a launchable contract")
     ),
@@ -327,8 +327,10 @@ fn unprocessable(diagnostics: &[FieldDiagnostic]) -> ServerError {
 pub async fn publish_execution_profile(
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    manager: Option<Extension<crate::manager_consent::ManagerCaller>>,
     State(state): State<AppState>,
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<PublishExecutionProfileRequest>,
 ) -> ServerResult<(StatusCode, Json<ExecutionProfileRevision>)> {
     let (caller, resolved) =
@@ -372,6 +374,15 @@ pub async fn publish_execution_profile(
         resolution.sandbox.as_ref(),
     )
     .map_err(|diagnostics| unprocessable(&diagnostics))?;
+    crate::sudo_authority::LaunchAuthority::of_request(
+        &state,
+        &team_ctx,
+        &principal,
+        manager.as_deref(),
+        &headers,
+    )
+    .await?
+    .check_publication(&normalized.document)?;
     let (row, created) = publish(
         &state.db,
         &caller.org_id,

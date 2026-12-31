@@ -454,6 +454,9 @@ pub use session_watchers::{
 };
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
+pub use session_watchers::discovery_report::{
+    DiscoveryWatchBy, DiscoveryWatchLog, DiscoveryWatchReport, NATIVE_DISCOVERY_WATCH_EVENT,
+};
 pub use session_watchers::recorder_ingest::{
     LaunchFork, LaunchResume, MostRecentSessions, NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS,
     NativeSessionApiProjector, NativeSessionFileMetadata, NativeSessionWatchPlan,

@@ -870,6 +870,106 @@ answer; plus an answer given at the terminal first, after which the route answer
 `webui/app/src/components/task-details/cards/__tests__/AgentPromptCard.test.tsx` and
 `webui/app/src/stand-ins/__tests__/agent-prompts.test.ts`.
 
+<a id="data-consent-dialogs"></a>
+
+## Data-Consent Dialogs
+
+An agent's first-run dialog can ask for data-sharing consent with the choice already set to
+"yes". agy (Google Antigravity CLI) does: a session whose profile has empty onboarding state
+opens on "Terms of Service & Data Use" with a checkbox, `[ ] Yes, I agree to help improve
+Antigravity CLI`, which may be drawn already ticked, and Enter there toggles or confirms it. The
+choice is the operator's alone.
+
+While a data-consent dialog is on the agent's screen:
+
+- **The terminal recorder holds its own input back when it finds the dialog**, in a recording
+  that has the native-TUI question pipe. That covers the notification injection's notices, delivered
+  prompts and launch prompt, with their submit key
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)); the overload resume prompt
+  ([Halt-Discovery.md HD-REQ6](Halt-Discovery.md)); the `--initial-input` replay; and the
+  question pipe's answers, auto-answer and the Manager's alike. A notice waits for
+  the next prompt boundary, and a delivered prompt waits for one as long as it does for any
+  question. Before the recorder writes a held or replayed frame, pastes a notice or a prompt, or
+  presses a submit key, it looks at the screen with the output the agent has already sent taken
+  in. The question pipe reads its own screen.
+- **Held input goes out in order, once the dialog is gone.** The recorder looks on each of its
+  ticks, every 500 ms while it holds something. A frame goes out at the second of two looks in a
+  row that find no dialog, no question, approval or safety prompt, and no blank screen (the pause
+  between two pages), when one of these also holds at both: the agent has written nothing since
+  before the first look and had been quiet for 150 ms then, or its composer is read, empty for a
+  text, empty or holding the text for the submit key after it. So an agent that never stops
+  drawing gets its input when its composer can be read. Two frames are at least the submit delay
+  (`--initial-input-submit-delay-ms`) apart, so an agent does not read the submit key as a pasted
+  line break. Text waits while the composer shows a draft of the operator's. A held overload
+  resume prompt is dropped when its episode closes.
+- **A submit key is withheld when the dialog came up after the paste.** A notice is given back to
+  the queue, and a delivered prompt or launch prompt is answered as ambiguous. When the dialog
+  comes up before the submit is confirmed, the submit key is not pressed again and the prompt is
+  answered as unconfirmed. An agent's safety prompt
+  ([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)) that comes up after the paste gets no
+  submit key either, and no frame of the recorder's own. Nothing more is pasted until the
+  composer reads empty or the agent starts a turn, so the text is not there twice. On a safety
+  prompt, on a screen that is blank after a dialog, or while the dialog is being replaced, the
+  key waits for a later look, for two seconds at most, and is then withheld. A blank screen
+  counts so only until the agent has shown its composer or started a turn.
+- **The operator is told what was not sent.** The keys they typed while a paste and its
+  confirmation were pending (a few seconds at most) were meant for the composer, and an Enter
+  among them would confirm the dialog: they are not sent, except Ctrl+C, which confirms nothing
+  and goes through. The status row says that input was not sent, without quoting it, that a pasted
+  message may still be in the agent's input, and that the launch prompt was not submitted. These
+  notices stay while the operator answers the dialog, until the agent starts a turn; the first and
+  the last also end when the operator submits text of their own.
+- **The dialog waits for the operator.** The question pipe parks it as Input-Required
+  (`SessionAwaitingInput`, kind `question_pending`), so the session shows that it waits for a
+  person, and every answer sent through the pipe is refused as `not_permitted` with a message
+  that names the dialog: the Manager's, `--native-tui-auto-answer`'s, and a person's from the
+  browser too, since the operator answers it at the agent's terminal. No `agent_question` card goes
+  with the park, because a card would offer answers that are always refused.
+- **A person can still answer it**, at the agent's terminal.
+
+**Recognizing the dialog.** The agent's composer comes first: while the screen shows it, the agent
+takes a message, and nothing above it is a dialog. The composer is read by the agent's
+declaration, as a live upgrade's safe checkpoint reads it
+([Live-Upgrades.md](Live-Upgrades.md)), and by its rows below the row in question: a prompt mark
+with an edge above and below it, or a mark alone. A composer in its frame is one whatever text it
+holds. Where the agent draws nothing around it (Codex), a pointer on a checkbox, a button, an
+answer or a numbered option, with the dialog's text directly above it or another choice directly
+below, is the dialog's own focus, not a composer.
+
+A dialog has up to three parts: a short row of its own that names data use, data usage, data
+sharing or data collection as whole words (agy's "Terms of Service & Data Use"); a checkbox row
+at most eight rows below it that asks, in whole words, to agree, consent, share, improve the
+product, or for telemetry, analytics, diagnostics, crash reports, usage data or training; and the
+dialog's navigation footer (`Navigate` or `Toggle`). A frame drawn around rows (`│ … │`) and a
+focus pointer before the box are skipped. When unsure, the recorder waits for the person. Each of
+these is a dialog:
+
+- **A heading and a checkbox**, with or without the footer. Above a numbered menu, the label has to
+  be a consent phrase as below, or say that the person agrees.
+- **A heading and the footer**, the checkbox not read.
+- **A checkbox alone** when its label is a consent phrase: it asks to share or send the person's
+  data, or agrees to. With the footer, or with "help improve", "I agree" is enough. A label that
+  only names telemetry is an option of some question.
+- **A yes/no menu or `[y/N]` prompt** whose question or answers ask for the person's data:
+  numbered from 1, or two unnumbered answers with a pointer on one.
+
+A round mark (`●`, `◉`, `○`) without a heading is a transcript's bullet, not a box, and a checkbox
+without a heading above a numbered menu belongs to the agent's output.
+
+A box with any mark in it (`[x]`, `[✔︎]`) reads as ticked, as do `☑`, `☒`, `◼`, `◉`, `●` and
+`(•)`; `[ ]`, `☐`, `◻`, `○` and `( )` read as unticked. The recognizer is
+`recognize_data_consent_dialog` (`crates/ah-scenario-format/src/agent_question/tui.rs`). The
+question recognizer declines such a screen, so it never reaches the path that selects the focused
+option. A safety prompt takes precedence, whatever the command it shows or the output above it
+names.
+
+Observed by: `an_agy_data_consent_dialog_gets_no_keys_and_waits_for_the_operator`
+(`crates/ah-tui/src/native_tui_question_pipe.rs`), the tests of
+`crates/ah-tui/src/record/own_input.rs`, `the_initial_input_waits_for_a_data_consent_dialog_to_go`
+(`crates/ah-cli/tests/recorder_initial_input_waits_for_the_prompt.rs`, the recorder itself), and
+`agy_data_consent_dialog_is_recognized` with the `data_consent` tests beside it
+(`crates/ah-scenario-format/tests/agent_question_tui.rs`).
+
 ## Question Taxonomy (grounded in the agents' real tools)
 
 A survey of the supported agents' actual question tools (captured request fixtures + the

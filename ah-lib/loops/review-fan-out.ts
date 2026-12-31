@@ -60,11 +60,12 @@
  * ## Overriding it
  *
  * A project replaces this loop by putting `loops/review-fan-out.mjs` in an
- * ah-lib overlay: the one the operator names with `--ah-lib-overlay`, or the
- * repository's own `.ah/ah-lib-overlay` once the operator has said to trust it
- * (`AH_REVIEW_TRUST_PROJECT_LOOP=1`) — a repository is untrusted input and its
- * loop runs on the host, so the dispatcher refuses one it was not told to run
- * (`crates/ah-cli/src/review/dispatch.rs`, "Whose code runs"). The dispatcher
+ * ah-lib overlay the operator chose: one named with `--ah-lib-overlay` runs,
+ * and one their own configuration names runs once they have said to trust it
+ * (`AH_REVIEW_TRUST_PROJECT_LOOP=1`). The repository under review never
+ * chooses: its own `.ah/ah-lib-overlay` is used only when named with
+ * `--ah-lib-overlay` (`crates/ah-cli/src/review/dispatch.rs`, "Whose code
+ * runs"). The dispatcher
  * names the loop it allowed with `--project-loop`, and {@link main} runs it
  * instead of this one, handing it this module so it can change only the part
  * it means to — e.g.
@@ -1116,6 +1117,26 @@ function printDryRun(state: RunState, plans: ReviewerPlan[], shape: 'direct' | '
 }
 
 /**
+ * Make the overlay `ah review` handed over the first place this loop's prompts
+ * come from ({@link ahLibCandidates}): the overlay the person named, or their
+ * trusted configuration names. `ah review` gives it as an argument rather than
+ * through `ah exec`, where it could also supply the loop's own script. Only an
+ * absolute path counts; a relative one would name a directory in the checkout.
+ * With none handed over, an `AH_LIB_OVERLAY_DIR` this process inherited is not
+ * used either: `ah review` decided there is no overlay. `dropInherited` is false
+ * for a later call with an argument vector a project loop built, which may
+ * leave the flag out without meaning to drop the overlay.
+ */
+export function useHandedOverOverlay(argv: string[], dropInherited = true): void {
+  const overlay = argv
+    .filter(arg => flagName(arg) === 'ah-lib-overlay')
+    .map(arg => flagValue(arg))
+    .find(value => value !== undefined && path.isAbsolute(value));
+  if (overlay) process.env.AH_LIB_OVERLAY_DIR = overlay;
+  else if (dropInherited) delete process.env.AH_LIB_OVERLAY_DIR;
+}
+
+/**
  * Run one review, returning the exit status: 0 when every reviewer passed and
  * every phase the run owns succeeded, 1 otherwise.
  */
@@ -1123,6 +1144,8 @@ export async function runReviewFanOut(
   argv: string[],
   options: ReviewFanOutOptions = {},
 ): Promise<number> {
+  // main() decided already; a project loop's own call may omit the flag.
+  useHandedOverOverlay(argv, false);
   const invocation = parseReviewInvocation(argv);
   const policy: ReviewFanOutPolicy = { ...defaultReviewFanOutPolicy, ...(options.policy ?? {}) };
   const dryRun = commonBool(invocation.commonFlags, 'dry-run');
@@ -1311,7 +1334,16 @@ function runMerge(
 ): MergeReport {
   const flags = state.invocation.commonFlags;
   writeRunManifest(state.plan.runDir, manifestEntries(plans, loopMode));
-  const args = ['review', 'merge', state.plan.runDir, '--json', `--loop=${loopMode}`];
+  // The ah-lib `ah review` handed over, so the merge reads its conflict
+  // template from the same place the reviewers' prompts came from.
+  const ahLib: string[] = [];
+  if (state.invocation.ahLibBase) ahLib.push(`--ah-lib=${state.invocation.ahLibBase}`);
+  if (state.invocation.ahLibOverlay) {
+    ahLib.push(`--ah-lib-overlay=${state.invocation.ahLibOverlay}`);
+  }
+  // After the subcommand: both flags are global, and callers match the
+  // command by its first words.
+  const args = ['review', 'merge', state.plan.runDir, '--json', `--loop=${loopMode}`, ...ahLib];
   const check = commonFlag(flags, 'resolution-check');
   if (check) args.push(`--resolution-check=${check}`);
   if (complete) {
@@ -1647,6 +1679,7 @@ export type ProjectReviewLoop = (
  */
 export async function main(handedOver: string[]): Promise<number> {
   const argv = decodeInvocation(handedOver);
+  useHandedOverOverlay(argv);
   const projectArg = argv.find(arg => flagName(arg) === 'project-loop');
   if (projectArg) {
     const project = flagValue(projectArg) ?? '';

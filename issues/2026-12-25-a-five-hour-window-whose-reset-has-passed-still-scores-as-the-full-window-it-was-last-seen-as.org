@@ -1,0 +1,84 @@
+#+TITLE: A 5-hour window whose reset has passed still scores as the full window it was last seen as
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor =ee1b05e836= (=origin/agents=); seen on a deployment, then confirmed by reading
+  :area: =crates/ah-credentials/src/selection.rs= (=five_hour_risk_score=, =weekly_pressure_score=, =new_window_bonus_score=, =overdue_boost=, =weekly_expiry=); =crates/llm-api-proxy/src/remote/selection.rs= (=binding_headroom=)
+  :severity: high
+  :kind: bug
+  :END:
+
+* Observed
+
+  - =five_hour_risk_score= takes =remaining_fraction= of the stored
+    =rolling_5h= reading and never asks whether that window's reset has
+    passed. A window last seen at 100 % used gives a headroom of =EPS=
+    (1e-6), so a penalty of about 3e12 at the default =w_risk= of 3. The
+    overdue boost is at most =B= (2500).
+  - Such an account is chosen only when no other account is left. Since it
+    gets no request, it gets no new reading, so the state lasts until
+    something else reads the window again.
+  - Measured on a deployment: one account with a 5-hour limit spent about
+    84 of the previous 168 hours in this state, with weekly allowance left.
+  - The same stale read is in every other term that reads a window's used
+    share:
+    - =weekly_pressure_score=: a passed weekly reset with quota left scores
+      the top of the clamp (=+5 × w_pressure=), and a spent one the floor.
+    - =new_window_bonus_score=: no bonus for the fresh window, because the
+      window is dated from the passed reset.
+    - =overdue_boost=: the cap =B= while the stale unspent share is above
+      the boost's floor, because the time past the target is capped at a
+      reset that is already behind.
+    - =weekly_expiry=: the stale unspent share. The served form
+      (=ah_account_limits::weekly_expiry=) reads the presumed 0 %.
+    - =binding_headroom=, the =highest-limit= strategy of the proxy host:
+      the stale share.
+  - The weekly window does the same in use. On a proxy of version 0.6.24,
+    three accounts had a fresh week. One of them took every opening that
+    named no account. Another, whose week had reset an hour later, got none
+    of them for three and a half hours. One opening that named it brought a
+    new reading, and the next opening that named no account chose it.
+  - An answer can bring a new weekly reading and no 5-hour one. On the same
+    proxy, a 5-hour row of 94 % read five days earlier stayed after such an
+    answer.
+  - That proxy predates =13d89bb060=, which lets a newer reading of the same
+    window end or shorten its hold. That does not help here: no newer
+    reading of the passed window arrives until the account is chosen.
+  - =AccountLimits::limited_until= already holds nothing once the reset
+    has passed. The weekly gate reads a passed weekly reset as a fresh
+    window (specs/Credentials-Management.md § Weekly-window admission). The
+    5-hour gate (=admission::window_state=) reads a passed reset as a
+    closed window with the full capacity. Only the selection's scoring and
+    ordering inputs read the stale reading.
+
+* Expected
+
+  The window inputs (specs/Credentials-Management.md § Current Policy,
+  "Window inputs", which does not yet say so) treat a window whose reset is
+  at or before =now= as rolled over. Every component that reads its used
+  share reads it as the fresh window that opened at that reset: nothing used, and its next reset the first whole window length after
+  the passed one that is ahead of =now= (unknown without a window length).
+  A reading with no reset time is read as stored, and the policy stays a
+  pure function of =now=.
+
+* Evidence
+
+  - The sources at =ee1b05e836=, as listed under =:area:=.
+  - =StoreLimitSnapshots::window= returns the latest stored row of each
+    window unchanged (=rate_limit_info_from_window=), with no presumed
+    reset.
+  - The deployment's figure comes from its own limit history. It is not
+    reproduced here.
+  - The issue is confirmed by reading the sources. No test has run against
+    it yet.
+
+* Related
+
+  - specs/Account-Limits-Dashboard.md § Staleness and presumed resets: the
+    served form's presumed 0 % for a rolled-over window.
+  - Other choices read the stored reading as last seen too: the
+    banked-reset planner (=plan_reset_spend=), the load fallback's tie-break
+    (=counted_weekly_reset=) and the local =highest-limit= strategy
+    (=compute_remaining_quota=). They are outside this issue.

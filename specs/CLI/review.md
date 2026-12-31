@@ -323,15 +323,20 @@ THE LOOP IS AN AH-LIB WORKFLOW
 
   - in the overlay named on the command line (`--ah-lib-overlay DIR`), it is
     the operator's own and runs;
-  - in the repository's `.ah/ah-lib-overlay`, or in an overlay a configuration
-    file names (`[ah-lib] overlay-path`), it runs only when
-    `AH_REVIEW_TRUST_PROJECT_LOOP=1` is set. Without that the run is refused
-    before anything else happens, naming the file and both ways to run it;
-    it is never skipped in silence, which would run the review under a policy
-    nobody chose.
+  - in an overlay the operator's own configuration names (`[ah-lib]
+    overlay-path` in a layer a repository does not write; see
+    [Configuration.md § "`[ah-lib]` Section"](../Configuration.md#ah-lib-section)),
+    it runs only when `AH_REVIEW_TRUST_PROJECT_LOOP=1` is set. Without that
+    the run is refused before anything else happens, naming the file and both
+    ways to run it; it is never skipped in silence, which would run the review
+    under a policy nobody chose.
 
-  Prompts from the same overlays are honoured as they always were: a prompt
-  is text a sandboxed reviewer reads. For the same reason the loop's own
+  The repository's own `.ah/ah-lib-overlay` is not used unless it is the
+  overlay named on the command line (`--ah-lib-overlay .ah/ah-lib-overlay`):
+  neither its loop nor its prompts, since the repository under review does not
+  choose what its reviewers are told. The run says so on the screen, naming
+  the directory and the flag that uses it, and goes on with the overlay the
+  operator chose, if any. For the same reason the loop's own
   scripts are never looked up in the reviewed tree: where the engine's other
   workflows prefer `<repo>/ah-lib/dist/…` (so a checkout of Agent Harbor runs
   the loops it just compiled), `ah review` runs the ones from `--ah-lib`, the
@@ -475,7 +480,10 @@ PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
   Built-in review templates must be project-agnostic. They must not mention
   repository-specific commands, directory names, products, services, or local
   workflow rules. Project-specific review guidance belongs in an ah-lib overlay,
-  preferably in `review-agents/fragments/Project-Instructions.md`. When that
+  preferably in `review-agents/fragments/Project-Instructions.md`. A repository
+  that keeps one at `.ah/ah-lib-overlay` has it used when the operator names it
+  (`--ah-lib-overlay .ah/ah-lib-overlay`, or in their own configuration), as
+  described with the project loop above. When that
   fragment exists, `ah review` appends it to each generated reviewer prompt
   after the invocation context and before the reviewer role prompt.
 

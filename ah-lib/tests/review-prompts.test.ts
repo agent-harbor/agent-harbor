@@ -7,12 +7,12 @@
  * These cells are the Rust unit tests that pinned the composer in
  * `crates/ah-cli/src/review/machinery.rs`, moved here with it; each names the
  * Rust test it replaces. The Rust cells built prompts from `AhLib::embedded()`,
- * i.e. the shipped `ah-lib/` tree and nothing else. The TypeScript resolution
- * (`ahLibCandidates`) also consults `process.cwd()` — including this
- * repository's own `.ah/ah-lib-overlay/`, which ships a real
- * `Project-Instructions.md` — so every cell runs from a fresh temporary
- * directory with `AH_LIB_DIR` pointed at the checkout's `ah-lib/` and
- * `AH_LIB_OVERLAY_DIR` cleared, which is the same isolation `embedded()` gave.
+ * i.e. the shipped `ah-lib/` tree and nothing else. Every cell runs from a
+ * fresh temporary directory with `AH_LIB_DIR` pointed at the checkout's
+ * `ah-lib/` and `AH_LIB_OVERLAY_DIR` cleared, which is the same isolation
+ * `embedded()` gave (the resolution, `ahLibCandidates`, does not consult the
+ * working directory, where this repository's own `.ah/ah-lib-overlay/` ships
+ * a real `Project-Instructions.md`).
  * Overlay cells then opt in to exactly the overlay they are about.
  */
 
@@ -270,8 +270,8 @@ describe('project instructions and overlays', () => {
     expect(prompt).toContain('Defensive security work only');
   });
 
-  it('uses the repo-local ah-lib overlay by convention', () => {
-    // Replaces Rust `codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention`.
+  it('does not use an ah-lib overlay found in the working directory', () => {
+    // The working directory is the repository under review.
     const overlay = path.join(scratch, '.ah', 'ah-lib-overlay');
     fs.mkdirSync(path.join(overlay, 'review-agents', 'fragments'), { recursive: true });
     fs.writeFileSync(
@@ -280,8 +280,8 @@ describe('project instructions and overlays', () => {
     );
 
     const prompt = buildPrompt('security', subject, commonOptions({ paths: ['services/api'] }));
-    expect(prompt).toContain('# PROJECT-SPECIFIC REVIEW INSTRUCTIONS');
-    expect(prompt).toContain('Repo-local reviewers must run `just test-rust-single');
+    expect(prompt).not.toContain('# PROJECT-SPECIFIC REVIEW INSTRUCTIONS');
+    expect(prompt).not.toContain('Repo-local reviewers must run `just test-rust-single');
   });
 
   it('treats an absent or blank fragment as no section, and trims a present one', () => {

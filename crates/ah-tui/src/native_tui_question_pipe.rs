@@ -79,8 +79,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ah_agents::native_tui_question::{
-    ScreenSize, answer_to_question_spec, recognize_from_bytes, recognize_safety_prompt_from_bytes,
-    recognized_to_contract, screen_from_bytes, target_focus_index,
+    ScreenSize, answer_to_question_spec, recognize_data_consent_dialog_from_bytes,
+    recognize_from_bytes, recognize_safety_prompt_from_bytes, recognized_to_contract,
+    screen_from_bytes, target_focus_index,
 };
 use ah_notification_routing::agent_session_safety_prompt::{
     GateRefusal as NoticeRefusal, ParkedSafetyPrompt, SafetyPromptNotifier,
@@ -88,11 +89,13 @@ use ah_notification_routing::agent_session_safety_prompt::{
 use ah_recorder::safety_prompt_gate::{
     GateDecision, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
 };
+use ah_recorder::{PtyEvent, RecordingSession};
 use ah_rest_api_contract::types::{
     SessionAgentQuestionKind, SessionAgentQuestionOption, SessionDeliverer, SessionEvent,
 };
 use ah_scenario_format::QuestionSpec;
 use ah_scenario_format::agent_question::QuestionAgent;
+use ah_scenario_format::agent_question::tui::{InputLine, recognize_data_consent_text};
 use ah_scenario_format::agent_question::tui::{
     Keystroke, QuestionDriver, RecognizedKind, RecognizedQuestion, RecognizedSafetyPrompt,
     SafetyPromptAnswer, drive, keystrokes_to_bytes, recognize_claude_safety_prompt,
@@ -206,6 +209,12 @@ enum PipeState {
     /// ticks and the focus can move), so a remembered one could only ever go
     /// stale and tempt someone into acting on it.
     ParkedSafety { request: String },
+    /// A data-consent dialog (`specs/Agent-Question-Automation.md`
+    /// § Data-Consent Dialogs), parked as Input-Required for the operator. Nothing is ever
+    /// typed from this state and every answer through the pipe is refused:
+    /// the operator answers it at the agent's terminal. It retires when the
+    /// dialog leaves the screen.
+    ParkedConsent { request: String },
     /// The accepting keystrokes for a gated safety prompt were injected;
     /// awaiting the re-read screen to confirm the selection landed.
     ConfirmingSafety {
@@ -271,6 +280,169 @@ pub struct RecorderQuestionPipe {
     changed_since_settle: bool,
     /// How many settles actually ran recognition or a state step.
     settle_runs: u64,
+    /// Whether a data-consent dialog was parked and the agent has neither shown
+    /// its input line nor started a turn since: its onboarding may have another
+    /// page, drawn after a blank screen.
+    consent_dialog_seen: bool,
+}
+
+/// One look at the agent's screen for a data-consent dialog
+/// (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs), made right
+/// before the recorder types something of its own. The functions that write a
+/// frame or a submit key ask for one, and only [`ConsentLook::take`] makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentLook {
+    seen: Seen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// No dialog.
+    Clear,
+    /// Not now: the screen is blank after a dialog, as between two pages, its
+    /// sources disagree, or it shows a safety prompt. A later look decides.
+    Unsure,
+    /// The dialog.
+    Dialog,
+}
+
+impl ConsentLook {
+    /// Look now, at the screen as it will be once the output `session` has
+    /// already queued is taken in. The pipe's window is bounded and is emptied
+    /// when a question ends, so the session's own terminal is read as well: a
+    /// dialog only one of them shows, or one the pipe has parked and not yet
+    /// seen gone, is not settled either way. A safety prompt is none, but a key
+    /// typed now would answer it, and its default is `Yes`: the look is unsure
+    /// until the pipe's gate or a person has answered it.
+    pub(crate) fn take(
+        question_pipe: Option<&RecorderQuestionPipe>,
+        session: &mut RecordingSession,
+    ) -> Self {
+        let Some(pipe) = question_pipe else {
+            return Self { seen: Seen::Clear };
+        };
+        let text = session.visible_text();
+        let next = pipe.screen_after(session.queued_events());
+        let seen = if next.data_consent_dialog().is_some() {
+            Seen::Dialog
+        } else if next.safety_prompt_shown()
+            || recognize_data_consent_text(&text, input_line(pipe.agent, &text)).is_some()
+            || matches!(pipe.state, PipeState::ParkedConsent { .. })
+            || (pipe.consent_dialog_seen && text.trim().is_empty())
+        {
+            Seen::Unsure
+        } else {
+            Seen::Clear
+        };
+        Self { seen }
+    }
+
+    /// Whether nothing speaks against typing.
+    pub(crate) fn is_clear(self) -> bool {
+        self.seen == Seen::Clear
+    }
+
+    /// Whether another look a moment later has to decide.
+    pub(crate) fn is_unsure(self) -> bool {
+        self.seen == Seen::Unsure
+    }
+
+    /// Looks with a known answer, for a test that has no terminal.
+    #[cfg(test)]
+    pub(crate) const CLEAR: Self = Self { seen: Seen::Clear };
+    #[cfg(test)]
+    pub(crate) const UNSURE: Self = Self { seen: Seen::Unsure };
+    #[cfg(test)]
+    pub(crate) const DIALOG: Self = Self { seen: Seen::Dialog };
+}
+
+/// Whether the recorded terminal shows nothing at all, as between two pages of
+/// a dialog.
+pub(crate) fn screen_is_blank(session: &RecordingSession) -> bool {
+    session.visible_text().trim().is_empty()
+}
+
+/// The agent's screen, as the terminal output `bytes` draws it.
+struct AgentScreen<'a> {
+    agent: QuestionAgent,
+    bytes: std::borrow::Cow<'a, [u8]>,
+    size: ScreenSize,
+}
+
+impl AgentScreen<'_> {
+    /// A question, a safety prompt or a data-consent dialog.
+    fn asks_something(&self) -> bool {
+        recognize_from_bytes(self.agent, &self.bytes, self.size).is_some()
+            // A safety prompt counts too, and counts most: a keystroke typed
+            // while Claude Code's critical-path removal confirmation is on
+            // screen would answer it, and its default option is `Yes`. The
+            // question recognizer declines this screen by design, so without
+            // this arm an injected notification could approve a destructive
+            // command that no gate ever looked at.
+            || self.safety_prompt_shown()
+            // A data-consent dialog counts too (§ Data-Consent Dialogs): its
+            // box may be drawn already ticked, and any key typed into it
+            // decides the operator's data sharing for them.
+            || self.data_consent_dialog().is_some()
+    }
+
+    fn safety_prompt_shown(&self) -> bool {
+        recognize_safety_prompt_from_bytes(self.agent, &self.bytes, self.size).is_some()
+    }
+
+    /// The data-consent dialog, if one is shown. A safety prompt is a safety
+    /// prompt, whatever the screen around it or the command it shows names.
+    fn data_consent_dialog(
+        &self,
+    ) -> Option<ah_scenario_format::agent_question::tui::DataConsentDialog> {
+        let dialog = recognize_data_consent_dialog_from_bytes(&self.bytes, self.size, |text| {
+            input_line(self.agent, text)
+        })?;
+        (!self.safety_prompt_shown()).then_some(dialog)
+    }
+
+    /// Whether the agent's input line is read on it.
+    fn shows_input_line(&self) -> bool {
+        let parser = screen_from_bytes(&self.bytes, self.size);
+        input_line(self.agent, &parser.screen().contents()) != InputLine::NotRead
+    }
+}
+
+/// How `text`, a whole screen, shows the input line `agent` takes its next
+/// message in, read by the agent's declaration as a live upgrade's checkpoint
+/// reads it. Not read for an agent whose input line nobody has measured.
+fn input_line(agent: QuestionAgent, text: &str) -> InputLine {
+    let declared = match agent {
+        QuestionAgent::Claude => "claude-code",
+        QuestionAgent::Codex => "codex",
+        QuestionAgent::Grok => "grok",
+        QuestionAgent::OpenCode => "opencode",
+        QuestionAgent::Cursor => "cursor-cli",
+        QuestionAgent::AntiGravity => "agy",
+        QuestionAgent::Amp => "amp",
+        QuestionAgent::Gemini
+        | QuestionAgent::Goose
+        | QuestionAgent::Copilot
+        | QuestionAgent::Qwen
+        | QuestionAgent::Zcode
+        | QuestionAgent::MinimaxCode => return InputLine::NotRead,
+    };
+    let Some(declaration) = ah_agent_activity::declaration_for(declared) else {
+        return InputLine::NotRead;
+    };
+    let ui = ah_agent_activity::classify_screen(
+        text,
+        declaration.idle_prompt,
+        declaration.prompt_frame,
+        false,
+    );
+    match (ui, declaration.prompt_frame) {
+        (ah_agent_activity::Ui::IdlePrompt, ah_agent_activity::PromptFrame::Bare) => {
+            InputLine::Unframed
+        }
+        (ah_agent_activity::Ui::IdlePrompt, _) => InputLine::Framed,
+        _ => InputLine::NotRead,
+    }
 }
 
 /// Why the pipe refused to drive an answer.
@@ -346,6 +518,7 @@ impl RecorderQuestionPipe {
             safety: None,
             changed_since_settle: false,
             settle_runs: 0,
+            consent_dialog_seen: false,
         }
     }
 
@@ -428,15 +601,53 @@ impl RecorderQuestionPipe {
     /// question that has just been painted may not be parked yet; this closes
     /// that window.
     pub fn question_on_screen(&self) -> bool {
-        self.is_parked()
-            || recognize_from_bytes(self.agent, &self.buffer, self.size).is_some()
-            // A safety prompt counts too, and counts most: a keystroke typed
-            // while Claude Code's critical-path removal confirmation is on
-            // screen would answer it, and its default option is `Yes`. The
-            // question recognizer declines this screen by design, so without
-            // this arm an injected notification could approve a destructive
-            // command that no gate ever looked at.
-            || recognize_safety_prompt_from_bytes(self.agent, &self.buffer, self.size).is_some()
+        self.is_parked() || self.screen().asks_something()
+    }
+
+    /// [`Self::question_on_screen`] once the output `queued` for this pipe is
+    /// taken in. The queue is only read: its events are still observed when the
+    /// recorder takes them.
+    pub fn question_on_screen_after<'a>(&self, queued: impl Iterator<Item = &'a PtyEvent>) -> bool {
+        self.is_parked() || self.screen_after(queued).asks_something()
+    }
+
+    /// The screen the rolling window draws.
+    fn screen(&self) -> AgentScreen<'_> {
+        AgentScreen {
+            agent: self.agent,
+            bytes: std::borrow::Cow::Borrowed(&self.buffer),
+            size: self.size,
+        }
+    }
+
+    /// The screen the rolling window and then the events in `queued` draw.
+    fn screen_after<'a>(&self, queued: impl Iterator<Item = &'a PtyEvent>) -> AgentScreen<'_> {
+        let mut screen = self.screen();
+        for event in queued {
+            match event {
+                PtyEvent::Data(data) => screen.bytes.to_mut().extend_from_slice(data),
+                PtyEvent::Resize { cols, rows }
+                    if ah_recorder::validate_terminal_dimensions(*cols, *rows).is_ok() =>
+                {
+                    screen.size = ScreenSize::new(*cols, *rows);
+                }
+                _ => {}
+            }
+        }
+        // The window's bound, as `observe` keeps it.
+        if screen.bytes.len() > ROLLING_WINDOW_BYTES {
+            let overflow = screen.bytes.len() - ROLLING_WINDOW_BYTES;
+            screen.bytes.to_mut().drain(..overflow);
+        }
+        screen
+    }
+
+    /// Whether the agent's current screen shows a data-consent dialog
+    /// (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs), read now
+    /// from the rolling window. While it is true, no automation may type into
+    /// the agent; the recorder's own input asks [`ConsentLook`].
+    pub fn data_consent_dialog_on_screen(&self) -> bool {
+        self.screen().data_consent_dialog().is_some()
     }
 
     /// Feed a chunk of the agent's terminal output into the rolling window.
@@ -472,8 +683,49 @@ impl RecorderQuestionPipe {
     /// answer — `SessionResumed`). Injection into the PTY happens as a side
     /// effect through the shared writer.
     fn on_settled_at(&mut self, now: u64) -> Vec<SessionEvent> {
+        let events = self.settle(now);
+        if self.consent_dialog_seen
+            && !matches!(self.state, PipeState::ParkedConsent { .. })
+            && self.screen().shows_input_line()
+        {
+            self.consent_dialog_seen = false;
+        }
+        events
+    }
+
+    /// The agent reported a turn start: its onboarding is over.
+    pub fn observe_turn_started(&mut self) {
+        self.consent_dialog_seen = false;
+    }
+
+    /// One step of the state machine on the settled screen.
+    fn settle(&mut self, now: u64) -> Vec<SessionEvent> {
         self.changed_since_settle = false;
         self.settle_runs += 1;
+        // A data-consent dialog that replaced what was on screen: end that and
+        // park the dialog. The states below would take it for a vanished
+        // question and forget the screen, and the dialog is not drawn again.
+        if !matches!(
+            self.state,
+            PipeState::Idle | PipeState::ParkedConsent { .. }
+        ) && self.data_consent_dialog_on_screen()
+        {
+            let mut events = match std::mem::replace(&mut self.state, PipeState::Idle) {
+                PipeState::Confirming { deliverer, .. }
+                | PipeState::ConfirmingSafetyAnswer { deliverer, .. } => {
+                    answered_question_resume(deliverer, now)
+                }
+                PipeState::ConfirmingSafety { .. } => {
+                    vec![SessionEvent::session_resumed(SessionDeliverer::System, now)]
+                }
+                _ => vec![SessionEvent::session_resumed(
+                    SessionDeliverer::Unknown,
+                    now,
+                )],
+            };
+            events.extend(self.settle_idle(now));
+            return events;
+        }
         match std::mem::replace(&mut self.state, PipeState::Idle) {
             PipeState::Idle => self.settle_idle(now),
             PipeState::Parked { request, .. } => self.settle_parked(request, now),
@@ -484,6 +736,7 @@ impl RecorderQuestionPipe {
                 deadline,
             } => self.settle_confirming(recognized, spec, deliverer, deadline, now),
             PipeState::ParkedSafety { request } => self.settle_parked_safety(request, now),
+            PipeState::ParkedConsent { request } => self.settle_parked_consent(request, now),
             PipeState::ConfirmingSafety {
                 request,
                 prompt,
@@ -500,6 +753,12 @@ impl RecorderQuestionPipe {
     /// Idle-state settle: detect a question and, if found, park it (and, in
     /// auto-answer mode, immediately drive the resolved answer).
     fn settle_idle(&mut self, now: u64) -> Vec<SessionEvent> {
+        // A data-consent dialog comes before everything (§ Data-Consent Dialogs): no
+        // automation answers it, so it is never offered to the question or
+        // safety-prompt paths, which can type.
+        if let Some(dialog) = self.screen().data_consent_dialog() {
+            return self.park_data_consent(dialog, now);
+        }
         // A safety prompt is checked first, and is never treated as an
         // ordinary question. The two recognizers are disjoint (the question
         // one declines this screen), so the order is not a tie-break; it is
@@ -821,6 +1080,56 @@ impl RecorderQuestionPipe {
         self.write_pty(&keystrokes_to_bytes(&keys))
     }
 
+    /// Park a data-consent dialog for the operator (§ Data-Consent Dialogs): report it as
+    /// Input-Required and type nothing. No `AgentQuestion` card goes with it:
+    /// a card would offer answers the pipe refuses, since the operator answers
+    /// this dialog only at the agent's terminal.
+    fn park_data_consent(
+        &mut self,
+        dialog: ah_scenario_format::agent_question::tui::DataConsentDialog,
+        now: u64,
+    ) -> Vec<SessionEvent> {
+        self.request_seq += 1;
+        let request = format!("{}:data-consent:{}", self.session_id, self.request_seq);
+        warn!(
+            request = %request,
+            heading = %dialog.heading,
+            ticked = dialog.ticked,
+            "the agent shows a data-consent dialog; Agent Harbor types nothing into it and \
+             waits for the operator to answer it at the agent's terminal"
+        );
+        self.consent_dialog_seen = true;
+        self.state = PipeState::ParkedConsent {
+            request: request.clone(),
+        };
+        vec![
+            SessionEvent::session_awaiting_input(request.clone(), now),
+            SessionEvent::session_awaiting_input_kind(
+                request,
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+                now,
+            ),
+        ]
+    }
+
+    /// A parked data-consent dialog stays parked while it is on screen and
+    /// retires, with no deliverer Agent Harbor can name, once it is gone.
+    fn settle_parked_consent(&mut self, request: String, now: u64) -> Vec<SessionEvent> {
+        if self.data_consent_dialog_on_screen() {
+            self.state = PipeState::ParkedConsent { request };
+            return Vec::new();
+        }
+        debug!(request = %request, "the data-consent dialog left the screen");
+        self.state = PipeState::Idle;
+        let mut events = vec![SessionEvent::session_resumed(
+            SessionDeliverer::Unknown,
+            now,
+        )];
+        // What replaced it may be a question, drawn once.
+        events.extend(self.settle_idle(now));
+        events
+    }
+
     /// Parked-safety settle: the gate refused, so this state exists only to
     /// keep the park accurate. It never injects.
     ///
@@ -1050,9 +1359,9 @@ impl RecorderQuestionPipe {
     /// being confirmed.
     pub fn parked_request(&self) -> Option<&str> {
         match &self.state {
-            PipeState::Parked { request, .. } | PipeState::ParkedSafety { request } => {
-                Some(request)
-            }
+            PipeState::Parked { request, .. }
+            | PipeState::ParkedSafety { request }
+            | PipeState::ParkedConsent { request } => Some(request),
             _ => None,
         }
     }
@@ -1078,6 +1387,24 @@ impl RecorderQuestionPipe {
             return Err(QuestionAnswerRefusal {
                 reason: QuestionAnswerRefusalReason::QuestionNotHeld,
                 message: format!("{request} is not the question waiting for an answer"),
+            });
+        }
+        // Read from the screen as well: the dialog may have replaced the parked
+        // question since the last settle.
+        if matches!(self.state, PipeState::ParkedConsent { .. })
+            || self.data_consent_dialog_on_screen()
+        {
+            warn!(
+                request = %request,
+                ?deliverer,
+                "refused an answer to a data-consent dialog; only the operator answers it, at \
+                 the agent's terminal"
+            );
+            return Err(QuestionAnswerRefusal {
+                reason: QuestionAnswerRefusalReason::NotPermitted,
+                message: "this is the agent's data-consent dialog: Agent Harbor does not answer \
+                          it, and the operator answers it at the agent's terminal"
+                    .to_string(),
             });
         }
         if matches!(self.state, PipeState::ParkedSafety { .. }) {
@@ -2228,6 +2555,286 @@ mod tests {
         // The unattended Manager answered it (Session-Analytics M7 D2).
         assert_manager_answered(&events);
         assert_eq!(sink.lock().unwrap().as_slice(), b"\r\r");
+    }
+
+    /// agy's first-run "Terms of Service & Data Use" dialog as terminal
+    /// bytes, with its data-sharing checkbox drawn `ticked` or not. The rows
+    /// are the ones `crates/ah-agent-activity/tests/idle_prompts.rs` holds
+    /// from agy's screen; Enter there toggles or confirms the choice.
+    fn agy_consent_frame(ticked: bool) -> Vec<u8> {
+        let mark = if ticked { "x" } else { " " };
+        format!(
+            "\x1b[2J\x1b[HTerms of Service & Data Use\r\n\
+             ------------------------------------------------\r\n\
+             \x20 > [{mark}] Yes, I agree to help improve Antigravity CLI\r\n\
+             \x20   [Previous]      [Done]\r\n\
+             \x20 ↑/↓ Navigate · enter Toggle\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// `specs/Agent-Question-Automation.md` § Data-Consent Dialogs: agy's data-consent dialog
+    /// is recognized, and input is held back from it. The notification
+    /// injection holds (it asks `question_on_screen` before it types), the
+    /// question pipe in auto-answer mode writes nothing and parks the dialog
+    /// as Input-Required so the operator is asked, and the Manager's answer
+    /// is refused. Both a pre-ticked box and an empty one. Control: a blank
+    /// screen asks nothing.
+    #[test]
+    fn an_agy_data_consent_dialog_gets_no_keys_and_waits_for_the_operator() {
+        for ticked in [true, false] {
+            let (writer, sink) = shared_writer();
+            let mut pipe = RecorderQuestionPipe::new(
+                QuestionAgent::AntiGravity,
+                writer,
+                true,
+                "sess-agy-consent".to_string(),
+                ScreenSize::default(),
+            );
+            assert!(
+                !pipe.question_on_screen(),
+                "control: a blank screen asks nothing"
+            );
+            pipe.observe(&agy_consent_frame(ticked));
+            assert!(
+                pipe.question_on_screen(),
+                "ticked={ticked}: the consent dialog must hold notification injection"
+            );
+            let events = pipe.on_settled_at(1000);
+            assert!(
+                sink.lock().unwrap().is_empty(),
+                "ticked={ticked}: NOTHING may be typed into the consent dialog, got {:?}",
+                sink.lock().unwrap()
+            );
+            assert!(
+                events.iter().any(|e| matches!(e, SessionEvent::SessionAwaitingInput(_))),
+                "ticked={ticked}: the dialog is reported as waiting for the operator: {events:?}"
+            );
+            assert!(pipe.is_parked(), "ticked={ticked}: parked for the operator");
+            let request = pipe.parked_request().expect("parked").to_string();
+            let refusal = pipe
+                .deliver_answer_for(&request, "\r", SessionDeliverer::Manager)
+                .expect_err("the Manager may not answer the consent dialog");
+            assert_eq!(
+                refusal.reason,
+                QuestionAnswerRefusalReason::NotPermitted,
+                "ticked={ticked}: refused because only the operator answers it"
+            );
+            assert!(
+                events.iter().all(|e| !matches!(e, SessionEvent::AgentQuestion(_))),
+                "ticked={ticked}: no answerable card for a dialog only the operator answers"
+            );
+            assert!(
+                sink.lock().unwrap().is_empty(),
+                "ticked={ticked}: the refused answer wrote nothing"
+            );
+            // A later settle with the dialog still up types nothing either.
+            pipe.observe(&agy_consent_frame(ticked));
+            pipe.on_settled_at(2000);
+            assert!(
+                sink.lock().unwrap().is_empty(),
+                "ticked={ticked}: still nothing"
+            );
+        }
+    }
+
+    /// The dialog that takes the place of an answer still to be confirmed is
+    /// parked, whichever kind of answer that was, and the screen is kept.
+    #[test]
+    fn a_consent_dialog_that_replaces_an_unconfirmed_answer_is_parked() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let safety_prompt = || {
+            recognize_safety_prompt_from_bytes(
+                QuestionAgent::Claude,
+                &claude_safety_frame(),
+                ScreenSize::default(),
+            )
+            .expect("the captured safety prompt")
+        };
+        for state in [
+            PipeState::ParkedSafety {
+                request: "before".to_string(),
+            },
+            PipeState::ConfirmingSafety {
+                request: "before".to_string(),
+                prompt: Box::new(safety_prompt()),
+                deadline,
+            },
+            PipeState::ConfirmingSafetyAnswer {
+                request: "before".to_string(),
+                deliverer: SessionDeliverer::Human,
+                deadline,
+            },
+        ] {
+            let (writer, sink) = shared_writer();
+            let mut pipe = RecorderQuestionPipe::new(
+                QuestionAgent::AntiGravity,
+                writer,
+                true,
+                "sess-consent-after-answer",
+                ScreenSize::default(),
+            );
+            pipe.state = state;
+            pipe.observe(&agy_consent_frame(true));
+            let events = pipe.on_settled_at(1000);
+            assert!(
+                matches!(pipe.state, PipeState::ParkedConsent { .. }),
+                "the dialog is parked: {events:?}"
+            );
+            assert!(pipe.data_consent_dialog_on_screen(), "the screen is kept");
+            assert!(sink.lock().unwrap().is_empty(), "nothing is typed");
+        }
+    }
+
+    /// A question drawn once in the dialog's place is parked as the question it
+    /// is, not lost with the dialog.
+    #[test]
+    fn a_question_that_follows_the_consent_dialog_is_parked() {
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            false,
+            "sess-question-after-consent",
+            ScreenSize::default(),
+        );
+        pipe.observe(&agy_consent_frame(true));
+        pipe.on_settled_at(1000);
+        assert!(matches!(pipe.state, PipeState::ParkedConsent { .. }));
+        pipe.observe(b"\x1b[2J\x1b[H");
+        pipe.observe(&claude_safety_frame());
+        pipe.on_settled_at(2000);
+        assert!(
+            matches!(pipe.state, PipeState::ParkedSafety { .. }),
+            "what replaced the dialog is parked"
+        );
+    }
+
+    /// A safety prompt stays one when the command it shows asks, by its words,
+    /// for data, and when the agent's output above it has a heading and a
+    /// checkbox that do: it goes to the safety path, not to the consent park.
+    /// Control: the same screen's text does read as a request for data.
+    #[test]
+    fn a_safety_prompt_that_names_data_is_still_a_safety_prompt() {
+        for (captured_rows, rows) in [
+            (
+                "critical path: /\r\n\r\n Do",
+                "critical path: /send your usage data\r\n Do",
+            ),
+            (
+                "\u{25cf} Running the catalogue candidate.\r\n",
+                "Data usage\r\n  \u{2610} Share your usage data\r\n",
+            ),
+        ] {
+            a_safety_prompt_with_these_rows_is_parked_as_one(captured_rows, rows);
+        }
+    }
+
+    fn a_safety_prompt_with_these_rows_is_parked_as_one(captured_rows: &str, rows: &str) {
+        let captured = String::from_utf8(claude_safety_frame()).expect("text");
+        let frame = captured.replace(captured_rows, rows);
+        assert_ne!(frame, captured, "the captured screen carries that row");
+        assert!(
+            recognize_data_consent_text(&frame, InputLine::NotRead).is_some(),
+            "control: the words alone ask for data"
+        );
+        let (writer, _sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Claude,
+            writer,
+            false,
+            "sess-safety-names-data",
+            ScreenSize::default(),
+        );
+        pipe.observe(frame.as_bytes());
+        assert!(!pipe.data_consent_dialog_on_screen());
+        pipe.on_settled_at(1000);
+        assert!(matches!(pipe.state, PipeState::ParkedSafety { .. }));
+    }
+
+    /// An agent at its own input line shows no dialog, whatever its output
+    /// above it says, also where that line has no pointer of its own to tell:
+    /// opencode's block and Cursor's arrow. Control: the same row without the
+    /// input line is one.
+    #[test]
+    fn an_idle_composer_of_a_declared_agent_is_no_consent_dialog() {
+        const ROW: &str = "  [ ] Share usage data with the developers\n";
+        for (agent, idle) in [
+            (
+                QuestionAgent::OpenCode,
+                include_str!(
+                    "../../ah-agent-activity/tests/fixtures/idle-prompts/opencode-idle.screen"
+                ),
+            ),
+            (
+                QuestionAgent::Cursor,
+                include_str!(
+                    "../../ah-agent-activity/tests/fixtures/idle-prompts/cursor-after-turn.screen"
+                ),
+            ),
+        ] {
+            let shows = |screen: &str| {
+                let (writer, _sink) = shared_writer();
+                let mut pipe = RecorderQuestionPipe::new(
+                    agent,
+                    writer,
+                    false,
+                    "sess-idle-composer",
+                    ScreenSize::new(160, 60),
+                );
+                pipe.observe(screen.replace('\n', "\r\n").as_bytes());
+                pipe.data_consent_dialog_on_screen()
+            };
+            assert!(shows(ROW), "{agent:?}: control");
+            assert!(!shows(&format!("{ROW}{idle}")), "{agent:?}: at its prompt");
+        }
+    }
+
+    /// A consent dialog drawn over a parked question is not lost: the dialog is
+    /// drawn once, so forgetting the screen would let the recorder type into
+    /// it. An answer to the question that arrives before the next settle is
+    /// refused, the settle parks the dialog, and only its leaving ends that.
+    #[test]
+    fn a_consent_dialog_that_replaces_a_question_is_parked() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::AntiGravity,
+            writer,
+            false,
+            "sess-agy-replaced".to_string(),
+            ScreenSize::default(),
+        );
+        pipe.state = PipeState::Parked {
+            request: "the-question".to_string(),
+            recognized: RecognizedQuestion {
+                agent: QuestionAgent::AntiGravity,
+                prompt: "Which one?".to_string(),
+                kind: RecognizedKind::FreeForm,
+                gate: false,
+                review_step: false,
+                context: Default::default(),
+            },
+        };
+        pipe.observe(&agy_consent_frame(true));
+        let refusal = pipe
+            .deliver_answer_for("the-question", "1", SessionDeliverer::Human)
+            .expect_err("the dialog took the question's place");
+        assert_eq!(refusal.reason, QuestionAnswerRefusalReason::NotPermitted);
+        assert!(sink.lock().unwrap().is_empty(), "nothing is typed");
+
+        let events = pipe.on_settled_at(1000);
+        assert!(
+            pipe.parked_request().is_some_and(|r| r.contains("data-consent")),
+            "the dialog is parked in its place: {events:?}"
+        );
+        assert!(
+            pipe.data_consent_dialog_on_screen(),
+            "the screen is not forgotten"
+        );
+        pipe.observe(b"\x1b[2J\x1b[H> ");
+        pipe.on_settled_at(2000);
+        assert!(!pipe.is_parked(), "it ends when the dialog leaves");
+        assert!(sink.lock().unwrap().is_empty());
     }
 
     #[test]

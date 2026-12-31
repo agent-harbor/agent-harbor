@@ -146,10 +146,14 @@ impl SupervisedLaunchService {
                     idempotency_key: Some(idempotency_key(control_command_id)),
                     schedule_timeout_secs: None,
                     binding: None,
+                    // The control socket names no person.
+                    authority: crate::sudo_authority::LaunchAuthority::Unidentified,
                 },
             ),
             SupervisedLaunchCaller::SandboxedProcess { pid } => {
                 let parent = self.parent_authority(pid, &mut task).await?;
+                let authority =
+                    crate::sudo_authority::LaunchAuthority::session(parent.session_id.clone());
                 (
                     parent.tenant,
                     TaskLaunchOrigin {
@@ -160,6 +164,7 @@ impl SupervisedLaunchService {
                         idempotency_key: Some(idempotency_key(control_command_id)),
                         schedule_timeout_secs: None,
                         binding: None,
+                        authority,
                     },
                 )
             }

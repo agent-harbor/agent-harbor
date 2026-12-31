@@ -141,6 +141,14 @@ mod tests {
     }
 }
 
+/// Whether `/proc/self/exe` names a recognised Linux ptrace or
+/// binary-instrumentation debugger (`specs/Command-Execution-Tracing.md` § 10a).
+fn current_executable_is_ptrace_debugger() -> bool {
+    current_executable_basename().is_some_and(|name| {
+        stackable_hooks::auto_propagation::is_ptrace_debugger_basename(name.as_bytes())
+    })
+}
+
 /// Initialize the shim on library load.
 ///
 /// Mirrors the macOS init flow so the three modes (full tracing, connect
@@ -167,6 +175,22 @@ fn initialize_shim() {
     crate::exec_veto::latch();
     crate::net_redirect::latch_config();
     stackable_hooks::declare_overridable(&[core::ENV_SOCKET]);
+
+    // Trace-only debugger pass-through (`specs/Command-Execution-Tracing.md` § 10a):
+    // only when this session's recorded policy has NO exec veto armed
+    // AND `/proc/self/exe` names a recognised ptrace/instrumentation debugger.
+    // Pass-through follows recorded session policy only; child environment
+    // variables are not consulted. Remove ONLY this shim's own entry from
+    // `LD_PRELOAD` (preserving any co-loaded isolation shim) so the debugger's
+    // recorded tracees do not load the command-trace shim either.
+    if crate::exec_veto::config().is_none() && current_executable_is_ptrace_debugger() {
+        remove_own_shim_from_ld_preload_env();
+        core::enable_zero_syscall_passthrough();
+        core::install_shim_state(ShimState::Disabled);
+        disable_auto_propagation();
+        stackable_hooks::bypass_propagation_hooks_in_process();
+        return;
+    }
 
     let is_node = current_executable_is_node();
     let is_sandboxed = current_executable_is_seccomp_sandboxed();
@@ -239,12 +263,53 @@ fn initialize_shim() {
     hide_preload_env_if_requested(decisions);
 }
 
-/// Remove `LD_PRELOAD` from this process's environment when the wrapper-chain
-/// skip count has reached zero. Matches the macOS `DYLD_INSERT_LIBRARIES`
-/// hide path so transparent capture launches behave consistently. The shim
-/// remains mapped in this process (the env removal only affects how the
-/// kernel propagates the variable to descendants spawned via execve from
-/// here forward).
+/// Remove ONLY this shim's own entry from `LD_PRELOAD` (preserving every
+/// other preloaded library such as an isolation shim). The shim remains
+/// mapped in this process; the environment update affects only descendants
+/// spawned via `exec*` from here forward.
+pub(crate) fn remove_own_shim_from_ld_preload_env() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(current) = std::env::var_os("LD_PRELOAD") else {
+        return;
+    };
+    let Some(own_path) = stackable_hooks::auto_propagation::own_library_path_bytes() else {
+        return;
+    };
+    let own_id = std::fs::metadata(std::ffi::OsStr::from_bytes(own_path))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    let kept: Vec<&[u8]> = current
+        .as_bytes()
+        .split(|&b| b == b':' || b == b' ')
+        .filter(|part| !part.is_empty())
+        .filter(|part| {
+            if *part == own_path {
+                return false;
+            }
+            if let (Some(own), Ok(meta)) =
+                (own_id, std::fs::metadata(std::ffi::OsStr::from_bytes(part)))
+            {
+                return (meta.dev(), meta.ino()) != own;
+            }
+            true
+        })
+        .collect();
+    if kept.is_empty() {
+        std::env::remove_var("LD_PRELOAD");
+    } else {
+        let mut joined = Vec::new();
+        for (i, part) in kept.iter().enumerate() {
+            if i > 0 {
+                joined.push(b':');
+            }
+            joined.extend_from_slice(part);
+        }
+        std::env::set_var("LD_PRELOAD", std::ffi::OsString::from_vec(joined));
+    }
+}
+
 fn hide_preload_env_if_requested(decisions: core::InitDecisions) {
     if std::env::var_os(core::ENV_HIDE_PRELOAD).is_none() {
         return;
@@ -257,7 +322,7 @@ fn hide_preload_env_if_requested(decisions: core::InitDecisions) {
         return;
     }
     if decisions.hide_preload {
-        std::env::remove_var("LD_PRELOAD");
+        remove_own_shim_from_ld_preload_env();
         std::env::remove_var(core::ENV_HIDE_PRELOAD_SKIP_COUNT);
     }
 }

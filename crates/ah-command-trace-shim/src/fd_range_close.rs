@@ -87,9 +87,13 @@ pub(crate) fn closefrom_fallback(lowfd: libc::c_int) {
 
 /// Close every descriptor at or above `low` that `/proc/self/fd` lists.
 /// `false` when the directory cannot be read (no `/proc`).
+///
+/// Uses a bounded 256 B stack buffer (each `/proc/self/fd` dirent is at most
+/// ~32 B) so `closefrom` stays well within a small thread stack budget.
+#[inline(never)]
 pub(crate) fn close_listed_descriptors_from(low: libc::c_int) -> bool {
-    // SAFETY: raw system calls on a stack buffer and on a descriptor this
-    // function opens and closes itself.
+    // SAFETY: raw system calls on a small stack buffer and on a descriptor
+    // this function opens and closes itself.
     unsafe {
         let dir = libc::syscall(
             libc::SYS_openat,
@@ -104,7 +108,7 @@ pub(crate) fn close_listed_descriptors_from(low: libc::c_int) -> bool {
         // again from the start until a pass closes nothing.
         loop {
             let mut closed_any = false;
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 256];
             loop {
                 let n = libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len());
                 if n <= 0 {

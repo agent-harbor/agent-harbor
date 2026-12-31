@@ -222,6 +222,11 @@ pub fn keystrokes_to_bytes(keystrokes: &[Keystroke]) -> Vec<u8> {
 /// settled screen (so detection is never faked — a screen without the agent's
 /// question UI yields no match).
 pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQuestion> {
+    // A data-consent dialog is never a question (§ Data-Consent Dialogs): its focused
+    // option may be a pre-ticked "yes", which no automation may select.
+    if recognize_data_consent_dialog(screen, InputLine::NotRead).is_some() {
+        return None;
+    }
     let lines = screen_lines(screen);
     match agent {
         // Codex's sign-in menu is a numbered list under a `>` cursor, not a
@@ -3726,6 +3731,618 @@ pub fn safety_prompt_keystrokes(
     let mut keys = vec![step; count];
     keys.push(Keystroke::Enter);
     keys
+}
+
+/// A first-run **data-consent dialog** (`specs/Agent-Question-Automation.md`
+/// § Data-Consent Dialogs): a dialog of the agent's own that asks the person to
+/// share data with its maker. agy (Google Antigravity CLI) shows one on a
+/// profile with empty onboarding state, "Terms of Service & Data Use": a short
+/// heading, a checkbox row a few rows below it, and a navigation footer
+/// (`Navigate` / `Toggle`). Its box may be drawn already ticked, with Enter
+/// toggling or confirming it.
+///
+/// No automation may answer it: Agent Harbor holds its own input when it finds
+/// this screen and parks it for the operator. [`recognize`] declines this screen, so
+/// it never reaches a path that selects the focused option; a caller that also
+/// reads safety prompts gives those precedence over a dialog without a
+/// heading. It reads the screen structurally so an ordinary screen that merely
+/// mentions data use is not taken for it, and it fails closed on the box: any
+/// mark inside it reads as ticked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataConsentDialog {
+    /// The heading row, as drawn, without a frame border; empty when the
+    /// dialog was held without one (see [`recognize_data_consent_text`]).
+    pub heading: String,
+    /// The checkbox row, or the first option of a consent menu, or the row
+    /// of a yes/no prompt, as drawn, without a frame border or focus pointer;
+    /// empty when the dialog was held without one.
+    pub consent_row: String,
+    /// Whether the box is drawn with any mark in it (`false` with no box).
+    pub ticked: bool,
+}
+
+/// Phrases a data-consent dialog's heading names, matched as whole words.
+const DATA_CONSENT_HEADINGS: &[&str] = &[
+    "data use",
+    "data usage",
+    "usage data",
+    "data sharing",
+    "data collection",
+];
+
+/// Words a checkbox row below such a heading uses to ask for consent,
+/// matched as whole words.
+const DATA_CONSENT_ASKS: &[&str] = &[
+    "agree",
+    "consent",
+    "share",
+    "sharing",
+    "improve",
+    "telemetry",
+    "usage data",
+    "data usage",
+    "usage statistics",
+    "analytics",
+    "diagnostics",
+    "crash reports",
+    "train",
+    "training",
+];
+
+/// Footer words of the dialog's own navigation line.
+const DATA_CONSENT_FOOTERS: &[&str] = &["navigate", "toggle"];
+
+/// How far below its heading the checkbox row may be.
+const DATA_CONSENT_ROW_REACH: usize = 8;
+
+/// The longest row read as a heading: a heading is a short row of its own.
+const DATA_CONSENT_HEADING_MAX_CHARS: usize = 60;
+
+/// Checkbox glyphs drawn without brackets, and which of them are not ticked.
+const BOX_GLYPHS: &[char] = &[
+    '\u{2610}', '\u{2611}', '\u{2612}', '\u{25fb}', '\u{25fc}', '\u{25cb}', '\u{25c9}', '\u{25cf}',
+];
+const BOX_GLYPHS_UNTICKED: &[char] = &['\u{2610}', '\u{25fb}', '\u{25cb}'];
+
+/// Marks that are a box only under a heading: agents also draw the round ones
+/// as bullets, and a radio button (`(•)`) is an option of a question.
+const ROUND_MARKS: &[char] = &['\u{25cb}', '\u{25c9}', '\u{25cf}', '('];
+
+/// The marks a radio button (`(•)`, `( )`) may hold besides a blank. Any other
+/// text in parentheses is text.
+const RADIO_MARKS: &[&str] = &[
+    "x", "X", "*", "\u{2022}", "\u{25cf}", "\u{2713}", "\u{2714}",
+];
+
+/// Pointers an agent draws before the focused row or in its input line.
+const POINTERS: &[char] = &['\u{276f}', '\u{203a}', '>', '\u{2192}', '\u{25b8}'];
+
+/// What the empty input line of an agent that prompts with `>` says (Gemini
+/// CLI and Qwen Code, "Type your message or @path/to/file").
+const COMPOSER_PLACEHOLDERS: &[&str] = &["type your message"];
+
+/// What a dialog's button or a yes/no option is called. A row that points at
+/// one of these is no input line.
+const DIALOG_ANSWERS: &[&str] = &[
+    "accept",
+    "agree",
+    "allow",
+    "back",
+    "cancel",
+    "confirm",
+    "continue",
+    "decline",
+    "deny",
+    "disagree",
+    "done",
+    "i agree",
+    "maybe later",
+    "next",
+    "no",
+    "no thanks",
+    "not now",
+    "ok",
+    "opt in",
+    "opt out",
+    "previous",
+    "save",
+    "skip",
+    "submit",
+    "yes",
+];
+
+/// The data a dialog asks to be given.
+const SHARED_DATA: &[&str] = &[
+    "usage data",
+    "data usage",
+    "usage statistics",
+    "telemetry",
+    "analytics",
+    "diagnostics",
+    "diagnostic data",
+    "crash reports",
+    "crash data",
+];
+
+/// Conversations, which a dialog asks for by whose they are.
+const SHARED_CONVERSATIONS: &[&str] = &[
+    "chats",
+    "conversations",
+    "coding sessions",
+    "interactions",
+    "prompts",
+];
+
+/// [`DataConsentDialog`] on the settled `screen`, if one is shown.
+/// `input_line` as for [`recognize_data_consent_text`].
+pub fn recognize_data_consent_dialog(
+    screen: &Screen,
+    input_line: InputLine,
+) -> Option<DataConsentDialog> {
+    recognize_data_consent_text(&screen.contents(), input_line)
+}
+
+/// What the caller read of the input line the agent takes the next message in,
+/// by the way that agent draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputLine {
+    /// None on screen, or nobody has measured how the agent draws it.
+    NotRead,
+    /// A row with the agent's prompt mark and nothing drawn around it (codex).
+    /// A dialog's focused row can look the same.
+    Unframed,
+    /// The input line between its rules, in its box or in its block. No dialog
+    /// looks like that, whatever text the line holds.
+    Framed,
+}
+
+/// [`recognize_data_consent_dialog`] over a screen's text, one row per line.
+///
+/// The agent's composer decides first: a screen that shows the input line for
+/// the next message is no dialog, and what it says about data is the agent's
+/// own output. `input_line` is the caller's reading of it by the agent's
+/// measured input line; the input lines that can be told by their rows alone
+/// ([`is_composer_row`]) are read here as well. A dialog may draw its focus
+/// with the glyph of an input line, so where nothing is drawn around the line,
+/// a pointer inside a dialog is no composer ([`focus_on_dialog`]).
+///
+/// Without a composer it fails closed (§ Data-Consent Dialogs, "hold when
+/// unsure"):
+///
+/// - heading and checkbox, with or without the footer; above a numbered menu
+///   the checkbox has to ask for the data or for consent;
+/// - heading and footer, the checkbox not read;
+/// - a checkbox alone whose label asks for the data ([`asks_to_share`]), and
+///   with the footer also one that says "I agree";
+/// - a yes/no menu or prompt whose question asks for the person's data
+///   ([`consent_menu`]).
+///
+/// A heading alone is none of these: an agent's output can mention data
+/// sharing. Neither is a checkbox that only names telemetry: it may be an
+/// option of a question the agent asks.
+pub fn recognize_data_consent_text(text: &str, input_line: InputLine) -> Option<DataConsentDialog> {
+    let rows: Vec<String> = text.lines().map(strip_frame).collect();
+    let composer = match input_line {
+        InputLine::Framed => true,
+        InputLine::Unframed => !focus_on_dialog(&rows),
+        InputLine::NotRead => false,
+    };
+    if composer {
+        return None;
+    }
+    let has_footer = rows.iter().any(|row| contains_any(&row.to_lowercase(), DATA_CONSENT_FOOTERS));
+    let headings: Vec<usize> = (0..rows.len())
+        .filter(|&at| {
+            rows[at].chars().count() <= DATA_CONSENT_HEADING_MAX_CHARS
+                && contains_any(&rows[at].to_lowercase(), DATA_CONSENT_HEADINGS)
+        })
+        .collect();
+    // Every checkbox row with no composer below it.
+    let boxes: Vec<ConsentBox> = rows
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !composer_below(&rows, *at))
+        .filter_map(|(at, row)| {
+            let (ticked, label, drawn) = checkbox_row(row)?;
+            Some(ConsentBox {
+                at,
+                ticked,
+                label: label.to_lowercase(),
+                drawn,
+            })
+        })
+        .collect();
+    let dialog = |heading: Option<usize>, consent: Option<&ConsentBox>| DataConsentDialog {
+        heading: heading.map(|at| rows[at].clone()).unwrap_or_default(),
+        consent_row: consent.map(|found| found.drawn.clone()).unwrap_or_default(),
+        ticked: consent.is_some_and(|found| found.ticked),
+    };
+    // Every heading is tried: the agent may name data sharing above the dialog.
+    for &heading in &headings {
+        let consent = boxes.iter().find(|found| {
+            found.at > heading
+                && found.at <= heading + DATA_CONSENT_ROW_REACH
+                && contains_any(&found.label, DATA_CONSENT_ASKS)
+                // With a numbered menu below, the heading and the box may be the
+                // agent's output above a question of its own.
+                && (!numbered_below(&rows, found.at)
+                    || asks_to_share(&found.label)
+                    || agrees(&found.label))
+        });
+        if consent.is_some() {
+            // A checkbox that names the data can be found as the heading itself. The dialog is
+            // then told by that first box, not by the next one.
+            let first =
+                boxes.iter().find(|found| found.at == heading && asks_to_share(&found.label));
+            return Some(dialog(Some(heading), first.or(consent)));
+        }
+    }
+    if has_footer {
+        let below = |&&at: &&usize| !composer_below(&rows, at) && !numbered_below(&rows, at);
+        if let Some(&heading) = headings.iter().find(below) {
+            return Some(dialog(Some(heading), None));
+        }
+    }
+    let alone = boxes.iter().find(|found| {
+        !found.drawn.starts_with(ROUND_MARKS)
+            && !numbered_below(&rows, found.at)
+            && (asks_to_share(&found.label)
+                || (agrees(&found.label)
+                    && (has_footer || contains_word(&found.label, "help improve"))))
+    });
+    if alone.is_some() {
+        return Some(dialog(None, alone));
+    }
+    consent_menu(&rows).map(|consent_row| DataConsentDialog {
+        heading: String::new(),
+        consent_row,
+        ticked: false,
+    })
+}
+
+/// A checkbox row of the screen.
+struct ConsentBox {
+    at: usize,
+    ticked: bool,
+    /// The label after the box, in lower case.
+    label: String,
+    /// The row from its box on.
+    drawn: String,
+}
+
+/// Whether `label` (lower case) says that the person agrees to something.
+fn agrees(label: &str) -> bool {
+    contains_any(
+        label,
+        &["i agree", "agree to", "i consent", "consent to", "i accept"],
+    )
+}
+
+/// Whether `text` (lower case) says whose the data is.
+fn says_whose(text: &str) -> bool {
+    contains_any(text, &["your", "my", "anonymous", "anonymized"])
+}
+
+/// Whether `text` (lower case) names data about the person's use: by its kind
+/// ([`SHARED_DATA`]), or by the plain word when `theirs` says it is the
+/// person's. "Send data to the bucket" is a step of a task.
+fn names_shared_data(text: &str, theirs: bool) -> bool {
+    contains_any(text, SHARED_DATA)
+        || (theirs && contains_any(text, &["data", "usage", "statistics"]))
+}
+
+/// Whether `label` (lower case), of a checkbox or a `[y/N]` prompt, asks for
+/// data about the person's use: a verb that gives it away ("share", "send"), or
+/// consent, and the data.
+fn asks_to_share(label: &str) -> bool {
+    let theirs = says_whose(label) || agrees(label) || contains_word(label, "improve");
+    names_shared_data(label, theirs)
+        && (agrees(label)
+            || contains_any(
+                label,
+                &["share", "sharing", "send", "sending", "consent", "opt in"],
+            ))
+}
+
+/// Whether `text` (lower case), the question of a yes/no menu, asks for the
+/// person's data. Agents ask yes/no questions about any feature, so this is
+/// stricter than [`asks_to_share`]: it says whose the data is ("share your
+/// usage data"), or that it helps to improve the product, or that
+/// conversations train a model.
+fn asks_for_my_data(text: &str) -> bool {
+    let whose = says_whose(text);
+    let data = names_shared_data(text, whose);
+    let conversations = contains_any(text, SHARED_CONVERSATIONS);
+    let gives = contains_any(
+        text,
+        &[
+            "share", "sharing", "send", "sending", "collect", "allow", "opt in",
+        ],
+    );
+    let improves = contains_any(text, &["help improve", "help us improve"]);
+    (whose && gives && (contains_any(text, SHARED_DATA) || conversations))
+        || (improves && (data || conversations))
+        || (whose && conversations && contains_any(text, &["train", "training"]))
+}
+
+/// The consent row of a **yes/no menu** or prompt that asks for the person's
+/// data: the first option, or the prompt's row. Three forms, each with no
+/// composer below it:
+///
+/// - a numbered menu (`❯ 1. Yes`, `2. No`) whose first option is an answer
+///   ([`starts_with_answer`]);
+/// - two such options without numbers, one of them focused;
+/// - a last row that ends with `[y/N]` or the like.
+///
+/// The question is the paragraph directly above, or the options themselves. A
+/// paragraph that shows a command (`$ …`) is the agent's request to run it, and
+/// an option that offers not to ask again quotes that command: neither asks
+/// for data.
+fn consent_menu(rows: &[String]) -> Option<String> {
+    let last = rows.iter().rposition(|row| has_text(row))?;
+    if ends_with_yes_no(&rows[last]) {
+        return asks_to_share(&paragraph_ending_at(rows, last)).then(|| rows[last].clone());
+    }
+    let numbered = (0..rows.len()).rev().find(|&at| {
+        option_number(&rows[at]) == Some(1)
+            && rows[at + 1..].iter().any(|row| option_number(row) == Some(2))
+    });
+    let (first, options) = match numbered {
+        Some(first) => {
+            let options = rows[first..].iter().filter(|row| option_number(row).is_some());
+            (first, options.collect::<Vec<_>>())
+        }
+        None => {
+            let focused = rows.iter().rposition(|row| points_at_answer(row))?;
+            let answer = |at: usize| rows.get(at).is_some_and(|row| starts_with_answer(row));
+            let first = match focused.checked_sub(1) {
+                Some(above) if answer(above) => above,
+                _ if answer(focused + 1) => focused,
+                _ => return None,
+            };
+            (first, vec![&rows[first], &rows[first + 1]])
+        }
+    };
+    if !starts_with_answer(&rows[first]) || composer_below(rows, first) {
+        return None;
+    }
+    let question = rows[..first]
+        .iter()
+        .rposition(|row| has_text(row))
+        .map(|end| paragraph_ending_at(rows, end))
+        .unwrap_or_default();
+    let options = options.iter().map(|row| row.to_lowercase());
+    let asked = asks_for_my_data(&question)
+        || options
+            .filter(|option| !option.contains("ask again"))
+            .any(|option| asks_for_my_data(&option));
+    asked.then(|| option_label(&rows[first]).to_string())
+}
+
+/// The rows of the paragraph that ends at `end`, joined, in lower case; empty
+/// when one of them shows a command (`$ …`). At most
+/// [`DATA_CONSENT_ROW_REACH`] rows.
+fn paragraph_ending_at(rows: &[String], end: usize) -> String {
+    let paragraph: Vec<&String> = rows[..=end]
+        .iter()
+        .rev()
+        .take(DATA_CONSENT_ROW_REACH)
+        .take_while(|row| has_text(row))
+        .collect();
+    if paragraph.iter().any(|row| row.starts_with('$')) {
+        return String::new();
+    }
+    let rows: Vec<&str> = paragraph.iter().rev().map(|row| row.as_str()).collect();
+    rows.join(" ").to_lowercase()
+}
+
+/// Whether a row says anything: not blank, and no rule or edge.
+fn has_text(row: &str) -> bool {
+    row.chars().any(char::is_alphanumeric)
+}
+
+/// Whether a row ends by asking for `y` or `n` (`[y/N]`, `(yes/no)`).
+fn ends_with_yes_no(row: &str) -> bool {
+    let row = row.to_lowercase();
+    let row = row.trim_end_matches([' ', ':', '?', '>']);
+    ["(y/n)", "[y/n]", "(yes/no)", "[yes/no]"]
+        .iter()
+        .any(|choice| row.ends_with(choice))
+}
+
+/// A row without the pointer drawn before it.
+fn without_pointer(row: &str) -> &str {
+    row.trim_start_matches(POINTERS).trim_start()
+}
+
+/// The number of a menu's option row (`❯ 1. Yes`, `2) No`); `None` for any
+/// other row.
+fn option_number(row: &str) -> Option<u32> {
+    let label = without_pointer(row);
+    let digits = label.chars().take_while(char::is_ascii_digit).count();
+    label[digits..].starts_with(['.', ')']).then(|| label[..digits].parse().ok())?
+}
+
+/// An option row's label, without its pointer and number.
+fn option_label(row: &str) -> &str {
+    let label = without_pointer(row);
+    if option_number(row).is_none() {
+        return label;
+    }
+    label.trim_start_matches(|c: char| c.is_ascii_digit())[1..].trim_start()
+}
+
+/// Whether an option row starts with a dialog's answer ("Yes, share it",
+/// "Accept terms"), which is what tells a consent menu from a list.
+fn starts_with_answer(row: &str) -> bool {
+    let label = option_label(row).to_lowercase();
+    DIALOG_ANSWERS.iter().any(|answer| {
+        label
+            .strip_prefix(answer)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    })
+}
+
+/// Whether a focused row's whole label is a dialog's answer, or it starts "Yes,"
+/// or "No,".
+fn points_at_answer(row: &str) -> bool {
+    let label = without_pointer(row).to_lowercase();
+    row.starts_with(POINTERS)
+        && (DIALOG_ANSWERS.contains(&label.trim_end_matches(['.', '!']))
+            || label.starts_with("yes,")
+            || label.starts_with("no,"))
+}
+
+/// Whether the last row with a pointer shows the focus inside a dialog: at a
+/// checkbox, a button (`[Done]`, `Continue`), an answer or a numbered option,
+/// with the dialog's text directly above it or another choice directly below.
+/// An unframed input line that holds the same words ("continue") stands alone
+/// between blank rows.
+fn focus_on_dialog(rows: &[String]) -> bool {
+    let Some(at) = rows.iter().rposition(|row| row.starts_with(POINTERS)) else {
+        return false;
+    };
+    (in_dialog(&rows[at]) || option_number(&rows[at]).is_some())
+        && (at.checked_sub(1).is_some_and(|above| has_text(&rows[above]))
+            || choice_at(rows, at + 1))
+}
+
+/// Whether a row that starts with a pointer is a row of a dialog.
+fn in_dialog(row: &str) -> bool {
+    checkbox_row(row).is_some() || is_button(without_pointer(row)) || points_at_answer(row)
+}
+
+/// Whether a label is a button in brackets (`[Done]`, `[Not now]`): letters
+/// alone. An input line starts with a bracket too when it holds a collapsed
+/// paste (`[Pasted text #1 +20 lines]`) or a message that opens with one.
+fn is_button(label: &str) -> bool {
+    label
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(name, _)| {
+            name.contains(char::is_alphabetic)
+                && name.chars().all(|c| c.is_alphabetic() || c == ' ')
+        })
+}
+
+/// Whether row `at` is a choice of a dialog: a checkbox, a button, a numbered
+/// option or an answer.
+fn choice_at(rows: &[String], at: usize) -> bool {
+    rows.get(at).is_some_and(|row| {
+        checkbox_row(row).is_some()
+            || is_button(without_pointer(row))
+            || option_number(row).is_some()
+            || starts_with_answer(row)
+    })
+}
+
+/// The most rows an input line's text takes between its two edges.
+const INPUT_LINE_MAX_ROWS: usize = 20;
+
+/// Whether row `at` is the first row between two drawn edges, as an input line
+/// in a box or between rules is (Gemini CLI, Qwen Code).
+fn between_edges(rows: &[String], at: usize) -> bool {
+    at.checked_sub(1).is_some_and(|above| is_edge(&rows[above]))
+        && rows[at + 1..].iter().take(INPUT_LINE_MAX_ROWS).any(|row| is_edge(row))
+}
+
+/// Whether a row is a drawn edge: a line of rule or half-block characters.
+fn is_edge(row: &str) -> bool {
+    const LINE: &[char] = &['\u{2500}', '\u{2501}', '\u{2550}', '\u{2580}', '\u{2584}'];
+    !has_text(row) && row.chars().filter(|c| LINE.contains(c)).count() >= 8
+}
+
+/// Whether row `at` is the input line the agent takes the next message in. With
+/// an edge above and below it is one whatever text it holds, unless it is a
+/// checkbox or has another choice below it. Otherwise its glyph tells: `❯` or
+/// `›` with anything but an option after it, or a `>` with nothing or the
+/// agent's placeholder after it.
+fn is_composer_row(rows: &[String], at: usize) -> bool {
+    let row = rows[at].as_str();
+    let label = without_pointer(row);
+    if row.starts_with(['\u{276f}', '\u{203a}', '>']) && between_edges(rows, at) {
+        return checkbox_row(row).is_none() && !choice_at(rows, at + 1);
+    }
+    match row.chars().next() {
+        Some('\u{276f}' | '\u{203a}') => option_number(row).is_none() && !in_dialog(row),
+        Some('>') => {
+            let label = label.to_lowercase();
+            label.is_empty() || COMPOSER_PLACEHOLDERS.iter().any(|text| label.starts_with(text))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the agent's composer is below row `at`: what is above it is the
+/// agent's own output, such as its to-do list.
+fn composer_below(rows: &[String], at: usize) -> bool {
+    (at + 1..rows.len()).any(|below| is_composer_row(rows, below))
+}
+
+/// Whether a numbered menu is below row `at`: the row then belongs to the
+/// menu's question, or to the output above it.
+fn numbered_below(rows: &[String], at: usize) -> bool {
+    rows[at + 1..].iter().any(|row| option_number(row).is_some())
+}
+
+/// A row without the frame a dialog may draw around it (`│ … │`, `┃`, `║`,
+/// `|`), trimmed.
+fn strip_frame(row: &str) -> String {
+    const FRAME: &[char] = &['\u{2502}', '\u{2503}', '\u{2551}', '|'];
+    row.trim().trim_matches(FRAME).trim().to_string()
+}
+
+/// A checkbox row: whether its box holds a mark, the label after the box,
+/// and the row from the box on. Any focus pointer before the box is skipped;
+/// any non-blank mark inside `[…]` reads as ticked, so an unfamiliar glyph
+/// fails closed. A radio button (`(•)`) is read by its known marks alone.
+fn checkbox_row(row: &str) -> Option<(bool, &str, String)> {
+    let from_box = row.trim_start_matches(|c: char| {
+        !(c == '[' || c == '(' || c.is_alphanumeric() || BOX_GLYPHS.contains(&c))
+    });
+    if let Some(rest) = from_box.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let mark = rest[..close].trim();
+        // At most three characters: a mark with its presentation selector
+        // (`✔︎`) is a box, a button such as `[Done]` is not.
+        if mark.chars().count() > 3 {
+            return None;
+        }
+        return Some((!mark.is_empty(), &rest[close + 1..], from_box.to_string()));
+    }
+    if let Some(rest) = from_box.strip_prefix('(') {
+        let close = rest.find(')')?;
+        let mark = rest[..close].trim();
+        let blank = close > 0 && mark.is_empty();
+        return (blank || RADIO_MARKS.contains(&mark))
+            .then(|| (!blank, &rest[close + 1..], from_box.to_string()));
+    }
+    let glyph = from_box.chars().next()?;
+    if BOX_GLYPHS.contains(&glyph) {
+        let label = &from_box[glyph.len_utf8()..];
+        return Some((
+            !BOX_GLYPHS_UNTICKED.contains(&glyph),
+            label,
+            from_box.to_string(),
+        ));
+    }
+    None
+}
+
+/// Whether `haystack` contains one of `words` as [`contains_word`] reads it.
+fn contains_any(haystack: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| contains_word(haystack, word))
+}
+
+/// Whether `haystack` contains `word` as a whole word (or phrase): not
+/// preceded or followed by a letter or digit, so `disagree` is not `agree`
+/// and `metadata used` is not `data use`.
+fn contains_word(haystack: &str, word: &str) -> bool {
+    haystack.match_indices(word).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + word.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
 }
 
 #[cfg(test)]

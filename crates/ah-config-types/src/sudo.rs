@@ -37,6 +37,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Set by a server for each session it starts: its settings are the ones the
+/// server decided on (`AH_SUDO_CONFIG_JSON`, or none), and `ah agent start` does
+/// not take `[sudo]` from the configuration.
+pub const SUDO_SETTLED_VAR: &str = "AH_SUDO_SETTLED";
+
 /// Configuration for the per-session sudo broker.
 ///
 /// All fields are optional so the section can be partially specified and merged
