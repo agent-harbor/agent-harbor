@@ -3355,14 +3355,16 @@ fn temp_dir_launch(h: &mut Harness, label: &str, launcher: Launcher, home: &Path
             said("tmpdir")
         ));
     }
-    // Only a temporary directory the session cannot write is replaced, and it
-    // stays read-only under its own name.
+    // `ah sandbox` replaces only a temporary directory the session cannot
+    // write; `ah agent start` gives every session `/tmp`. The caller's
+    // directory takes writes, or refuses them, the same under both.
     let writable = tmpdir.starts_with(home) || tmpdir == Path::new("/tmp");
-    let (want_dir, want_named) = if writable {
-        (tmpdir, "done")
+    let want_dir = if writable && launcher == Launcher::Sandbox {
+        tmpdir
     } else {
-        (Path::new("/tmp"), "refused")
+        Path::new("/tmp")
     };
+    let want_named = if writable { "done" } else { "refused" };
     if said("tmpdir").map(Path::new) != Some(want_dir) {
         h.fail(format!(
             "{label}: TMPDIR is {:?}, not {}",
@@ -3390,7 +3392,8 @@ fn temp_dir_launch(h: &mut Harness, label: &str, launcher: Launcher, home: &Path
 /// A session starts and has a `TMPDIR` it can write, wherever the caller's
 /// points (§5.4.3, "The temporary directory"): outside the home and `/tmp`,
 /// where the sandbox is read-only, the session gets its private `/tmp`; in
-/// the home (which has a layer) and in `/tmp` the caller's value stays. The
+/// the home (which has a layer) and in `/tmp` the caller's value stays under
+/// `ah sandbox`, while `ah agent start` gives every session `/tmp`. The
 /// launches through `ah agent start` capture requests, so the proxy binds its
 /// notification socket inside. Control: the host takes a write in the outside
 /// directory, so a refusal there is the sandbox's.
