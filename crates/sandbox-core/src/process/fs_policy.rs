@@ -37,15 +37,63 @@ use super::{ChildEnv, ProcessManager};
 use crate::Result;
 use crate::error::Error;
 
-/// A mount cloned out of the tree so it survives a covering mount.
-struct CarriedMount {
+/// What comes back at its path after a mount covered the folder around it.
+pub(super) struct CarriedMount {
     target: PathBuf,
+    /// Whether the mount point, or the link, is made as a file.
     is_file: bool,
-    tree: OwnedFd,
+    what: Carried,
+}
+
+enum Carried {
+    /// A mount cloned out of the tree.
+    Tree(OwnedFd),
+    /// The link by which the launch was given a path, made again to the path
+    /// it led to when it was checked ([`super::granted_paths`]).
+    Link {
+        real: PathBuf,
+        /// The folder that is covered, which holds the link.
+        covered: PathBuf,
+    },
+}
+
+impl CarriedMount {
+    /// The target, when the carried mount is a file's, or a link.
+    pub(super) fn file_target(&self) -> Option<&Path> {
+        self.is_file.then_some(self.target.as_path())
+    }
+
+    /// Where the carried mount goes.
+    pub(super) fn target(&self) -> &Path {
+        &self.target
+    }
 }
 
 fn fs_err(context: &str, err: sandbox_fs::error::Error) -> Error {
     Error::Execution(format!("{context}: {err}"))
+}
+
+/// Make the link `name` to `real` again, unless the mount over `covered`, the
+/// folder that holds it, still shows it, as a home layer does. It is not made
+/// through another link below `covered`, which could lead out of that mount.
+fn make_link(real: &Path, name: &Path, covered: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(name).is_ok()
+        || name
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| *folder != covered)
+            .any(Path::is_symlink)
+    {
+        return Ok(());
+    }
+    if let Some(folder) = name.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|e| fs_err("make a granted link again", e.into()))?;
+    }
+    std::os::unix::fs::symlink(real, name)
+        .map_err(|e| fs_err("make a granted link again", e.into()))?;
+    debug!(name = %name.display(), target = %real.display(), "granted link made again");
+    Ok(())
 }
 
 /// The top-level entries of `paths` that lie under (or at) `dir`: nested ones
@@ -117,6 +165,24 @@ pub(crate) fn whole_root_hiding_blocker(
         return Some("the root is the workload's HOME");
     }
     None
+}
+
+/// The transition sockets of the endpoint directories `plan` does not carry
+/// (a daemon with an `AH_HOME` too long for its leaf binds
+/// `$AH_HOME/task-manager.sock`, and `$AH_HOME` holds the managed homes): the
+/// one path of such a directory the workload is handed.
+pub(super) fn transition_sockets(plan: &WritePlan) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    plan.skipped_ipc_endpoint_dirs
+        .iter()
+        .map(|dir| {
+            resolved(dir)
+                .join(ah_domain_types::agent_harbor_state::TASK_MANAGER_TRANSITION_SOCKET_FILE_NAME)
+        })
+        .filter(|socket| {
+            std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket())
+        })
+        .collect()
 }
 
 impl ProcessManager {
@@ -366,10 +432,15 @@ impl ProcessManager {
         &self,
         host_uid: u32,
         xdg_runtime_dir: Option<&std::ffi::OsStr>,
+        home_layer: Option<&super::home_layer::PreparedHomeLayer>,
     ) -> Result<WritePlan> {
         let Some(fs) = self.filesystem_config.as_ref() else {
             return Ok(WritePlan::default());
         };
+        let home_layer_homes = home_layer.map(|layer| layer.homes.clone()).unwrap_or_default();
+        // A linked worktree's metadata whose commits come back from the
+        // layer is left out of the seal (§5.4.3, "A linked Git worktree").
+        let released = home_layer.map(|layer| layer.released.as_slice()).unwrap_or_default();
         let xdg = xdg_runtime_dir.and_then(std::ffi::OsStr::to_str);
         let inputs = PolicyInputs {
             static_mode: fs.static_mode,
@@ -385,7 +456,12 @@ impl ProcessManager {
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .collect(),
-            readonly_paths: fs.readonly_paths.iter().map(PathBuf::from).collect(),
+            readonly_paths: fs
+                .readonly_paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|path| !released.contains(path))
+                .collect(),
             blacklist_paths: fs.blacklist_paths.iter().map(PathBuf::from).collect(),
             private_tmp: self.private_tmp_enabled(),
             session_runtime_dirs: policy::session_runtime_dirs(host_uid, xdg),
@@ -399,14 +475,22 @@ impl ProcessManager {
             // Where `/etc/resolv.conf` leads (`/run/systemd/resolve/...` on
             // many distributions): name resolution must survive hiding `/run`.
             kept_host_paths: std::fs::canonicalize("/etc/resolv.conf").into_iter().collect(),
+            home_layer_homes,
         };
         policy::plan_write_policy(&inputs)
             .map_err(|e| Error::Execution(format!("invalid sandbox filesystem policy: {e}")))
     }
 
-    /// Clone every existing path in `carry` that lies under `dir`.
-    fn clone_mounts_under(&self, dir: &Path, carry: &[PathBuf]) -> Result<Vec<CarriedMount>> {
-        top_level_under(dir, carry)
+    /// Clone every existing path in `carry` that lies under `dir`, and note
+    /// the links under it by which the launch was given a path. One that lies
+    /// in something carried is not noted: it is there, or its folder on the
+    /// host no longer holds it.
+    pub(super) fn clone_mounts_under(
+        &self,
+        dir: &Path,
+        carry: &[PathBuf],
+    ) -> Result<Vec<CarriedMount>> {
+        let mut carried = top_level_under(dir, carry)
             .into_iter()
             .filter(|p| p.exists())
             .map(|target| {
@@ -416,16 +500,42 @@ impl ProcessManager {
                 Ok(CarriedMount {
                     target,
                     is_file,
-                    tree,
+                    what: Carried::Tree(tree),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<CarriedMount>>>()?;
+        for (name, real) in self.launch_options.granted_paths.links() {
+            if name != dir
+                && name.starts_with(dir)
+                && real.exists()
+                && !carried.iter().any(|other| name.starts_with(&other.target))
+            {
+                carried.push(CarriedMount {
+                    target: name.to_path_buf(),
+                    is_file: true,
+                    what: Carried::Link {
+                        real: real.to_path_buf(),
+                        covered: dir.to_path_buf(),
+                    },
+                });
+            }
+        }
+        Ok(carried)
     }
 
-    fn reattach(carried: Vec<CarriedMount>) -> Result<()> {
+    /// Put what [`Self::clone_mounts_under`] took back in place, in the mount
+    /// that covers the folder now.
+    pub(super) fn reattach(carried: Vec<CarriedMount>) -> Result<()> {
         for m in carried {
+            let tree = match &m.what {
+                Carried::Tree(tree) => tree,
+                Carried::Link { real, covered } => {
+                    make_link(real, &m.target, covered)?;
+                    continue;
+                }
+            };
             mount_api::ensure_mountpoint(&m.target, m.is_file)
-                .and_then(|()| mount_api::attach_tree(&m.tree, &m.target))
+                .and_then(|()| mount_api::attach_tree(tree, &m.target))
                 .map_err(|e| fs_err("re-attach carried sandbox mount", e))?;
             debug!(target = %m.target.display(), "re-attached carried sandbox mount");
         }
@@ -765,13 +875,18 @@ impl ProcessManager {
     /// state root on their own ([`Self::hide_state_roots_whole`]): sealed
     /// read-only again here, after the writable areas are re-opened, for the
     /// same reason as the endpoint directories.
+    ///
+    /// Each directory above an endpoint in a home with a layer is pinned: the
+    /// workload may write there, and must not move the endpoint's directory
+    /// away and put its own at that path (§5.4.3).
     pub(super) fn apply_sealing(
         &self,
         plan: &WritePlan,
         mounted_overlays: &[PathBuf],
+        private_areas: &[PathBuf],
         carried_endpoints: &[PathBuf],
     ) -> Result<()> {
-        self.seal_tree(plan, mounted_overlays)?;
+        self.seal_tree(plan, mounted_overlays, private_areas)?;
         // Re-opening a writable area is recursive, so a read-only bind whose
         // target lies inside one (a stub over a file in the workspace) was
         // just made writable with it. Seal each one again. Fail closed: the
@@ -810,7 +925,27 @@ impl ProcessManager {
                 )
             })?;
         }
-        Ok(())
+        // What the home layers carried on their own (`mount_home_layers`).
+        let in_a_layer =
+            |path: &PathBuf| plan.home_layers.iter().any(|home| path.starts_with(home));
+        let mut endpoints: Vec<PathBuf> =
+            transition_sockets(plan).into_iter().filter(in_a_layer).collect();
+        for socket in &endpoints {
+            mount_api::bind_readonly(socket, socket).map_err(|e| {
+                fs_err(
+                    &format!("seal the endpoint {} read-only", socket.display()),
+                    e,
+                )
+            })?;
+        }
+        endpoints.extend(
+            plan.ipc_endpoint_dirs
+                .iter()
+                .filter(|dir| dir.is_dir())
+                .map(|dir| resolved(dir))
+                .filter(in_a_layer),
+        );
+        pin_renamable_ancestors(&endpoints)
     }
 
     /// Keep Agent Harbor's configuration and step-up factors out of the
@@ -911,11 +1046,16 @@ impl ProcessManager {
         Ok(())
     }
 
-    fn seal_tree(&self, plan: &WritePlan, mounted_overlays: &[PathBuf]) -> Result<()> {
+    fn seal_tree(
+        &self,
+        plan: &WritePlan,
+        mounted_overlays: &[PathBuf],
+        private_areas: &[PathBuf],
+    ) -> Result<()> {
         if plan.seal_root {
             mount_api::set_readonly_recursive(Path::new("/"), true)
                 .map_err(|e| fs_err("seal the sandbox mount tree read-only", e))?;
-            let writable = plan.writable_after_overlays(mounted_overlays);
+            let writable = plan.writable_after_overlays(mounted_overlays, private_areas);
             for writable in &writable {
                 // A pinned directory is re-opened through a descriptor
                 // verified to be the validated directory, so a path swapped
@@ -943,10 +1083,44 @@ impl ProcessManager {
                     );
                 }
             }
-            info!(
-                ?writable,
-                "sandbox mount tree sealed read-only (static mode)"
-            );
+            // Dynamic mode's read-only paths (§5.4.3): one inside a re-opened
+            // area, or equal to one, was just made writable with it, so it is
+            // sealed again, and the areas inside it are re-opened after. One
+            // outside every area is read-only by the root seal already.
+            // Outermost first: re-opening an area inside a path would undo
+            // the seal of a path inside that area made before it. Fail
+            // closed.
+            // Resolved, as the mount below resolves it: a path named through
+            // a link is compared and ordered where it really lies.
+            let mut readonly_paths: Vec<PathBuf> =
+                plan.readonly_paths.iter().map(|path| resolved(path)).collect();
+            readonly_paths.sort_by_key(|path| path.components().count());
+            // Each area as named (it is re-opened by that name) and resolved.
+            let areas: Vec<(&PathBuf, PathBuf)> =
+                writable.iter().map(|area| (area, resolved(area))).collect();
+            let holds = |area: &(&PathBuf, PathBuf), path: &Path| {
+                path.starts_with(area.0) || path.starts_with(&area.1)
+            };
+            for path in &readonly_paths {
+                if !path.exists() || !areas.iter().any(|area| holds(area, path)) {
+                    continue;
+                }
+                mount_api::bind_onto_itself(path)
+                    .and_then(|()| mount_api::set_readonly_recursive(path, true))
+                    .map_err(|e| fs_err(&format!("seal {} read-only", path.display()), e))?;
+                debug!(path = %path.display(), "read-only path inside a writable area sealed");
+                // Inside by where the area really lies; re-opened by its name.
+                let inside = areas
+                    .iter()
+                    .filter(|(_, real)| real.starts_with(path) && real != path)
+                    .map(|(named, _)| *named);
+                for inner in inside {
+                    mount_api::reopen_writable(inner).map_err(|e| {
+                        fs_err("re-open a writable area inside a read-only path", e)
+                    })?;
+                }
+            }
+            info!(?writable, "sandbox mount tree sealed read-only");
             return Ok(());
         }
         for path in &plan.readonly_paths {
@@ -1034,8 +1208,8 @@ fn pin_renamable_ancestors<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> 
                 // A link cannot be made a mount point (a mount follows it).
                 warn!(
                     path = %ancestor.display(),
-                    "a renamable ancestor of Agent Harbor's configuration is a symbolic link: \
-                     the sandbox cannot stop the workload from replacing it"
+                    "a renamable ancestor of Agent Harbor's configuration or endpoints is a \
+                     symbolic link: the sandbox cannot stop the workload from replacing it"
                 );
                 continue;
             }

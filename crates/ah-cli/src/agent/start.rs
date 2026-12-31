@@ -130,6 +130,13 @@ struct DirectSocketPrompt {
 const CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
 const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential is unavailable, invalid, expired, or could not be refreshed before launch. Re-authenticate Claude and re-import the credential, or select another Agent Harbor account, then retry.";
 
+// The agent's own directories in the home, and which of them a sandbox binds.
+#[path = "start_agent_directories.rs"]
+mod agent_directories;
+pub(crate) use agent_directories::agent_live_directories;
+#[cfg(target_os = "linux")]
+pub(crate) use agent_directories::agent_own_directories_to_bind;
+
 // The managed state root, and the check on its own-session directory.
 #[path = "start_state_root.rs"]
 mod state_root;
@@ -1471,15 +1478,7 @@ pub(crate) fn ensure_agent_live_directories(executor: &dyn AgentExecutor) {
     let Some(home) = ah_core::resolve_real_user_home() else {
         return;
     };
-    let mut directories = vec![executor.config_dir(&home)];
-    directories.extend(
-        executor
-            .credential_paths()
-            .into_iter()
-            .filter_map(|credential| home.join(credential).parent().map(Path::to_path_buf))
-            .filter(|parent| parent != &home),
-    );
-    for directory in directories {
+    for directory in agent_live_directories(executor, &home) {
         if directory.exists() || !directory.starts_with(&home) {
             continue;
         }
@@ -4475,6 +4474,13 @@ pub struct AgentStartArgs {
     /// sandbox grants it read-only under the hidden state root.
     #[arg(skip)]
     pub agent_config_session_dir: std::sync::OnceLock<PathBuf>,
+
+    /// The writable paths the user or a profile gave the Linux local sandbox,
+    /// with their links resolved once, before the launch checks them
+    /// ([`Self::sandbox_rw_paths`]). Not a flag.
+    #[cfg(target_os = "linux")]
+    #[arg(skip)]
+    pub granted_paths: std::sync::OnceLock<sandbox_core::process::granted_paths::GrantedPaths>,
 
     /// The report keys of the values for which the proxy turns agy's rule
     /// flag on (SAC-M16), for [`Self::agent_config_delivery_spec`]. Not a flag.
@@ -11327,9 +11333,9 @@ impl AgentStartArgs {
                         .collect::<Vec<_>>(),
                 )
             } else {
-                Vec::new()
+                Ok(Vec::new())
             }
-        });
+        })?;
         #[cfg(not(target_os = "macos"))]
         scrub_internal_env_vars_after(|| ());
         self.export_developer_cache_env();
@@ -12071,6 +12077,9 @@ impl AgentStartArgs {
                     ));
                 }
 
+                // Before the prompt is written into the agent's directory.
+                self.check_agent_directories(&config, agent_harbor_state_root.as_deref())?;
+
                 // Build the final command before the namespace mount plan so
                 // request capture's exact --out-dir, including its generated
                 // default, is writable inside the sandbox.
@@ -12351,6 +12360,29 @@ impl AgentStartArgs {
                     );
                     extended_mount_rw.push(config.home_dir.clone());
                 }
+                // Dynamic mode with the host's home (spec §5.4.3): the
+                // agent's own directories stay writable on the host, so its
+                // login and settings persist; the rest of the home is in the
+                // throwaway home layer.
+                #[cfg(target_os = "linux")]
+                if !self.home_isolation.enabled()
+                    && self.sandbox_mode() != crate::sandbox::SandboxModeArg::Static
+                {
+                    // The home this launch gives the agent: the caller's
+                    // real home (`ah_core::resolve_real_user_home`).
+                    if let Some(executor) = local_agent_executor(self.agent) {
+                        let own = agent_own_directories_to_bind(
+                            executor.as_ref(),
+                            &config.home_dir,
+                            agent_harbor_state_root.as_deref(),
+                        );
+                        tracing::info!(
+                            directories = ?own,
+                            "Linux sandbox: binding the agent's own directories read-write"
+                        );
+                        extended_mount_rw.extend(own);
+                    }
+                }
 
                 // The resolved spec's nesting (`allow-kvm` is off unless the
                 // profile, the configuration or `--allow-kvm` turns it on).
@@ -12518,6 +12550,7 @@ impl AgentStartArgs {
                     agent_harbor_state_root.as_deref(),
                 )?
                 .with_agent_harbor_state_root(agent_harbor_state_root.clone())
+                .with_granted_paths(self.granted_paths.get().cloned().unwrap_or_default())
                 // Inside a path-preserving branch view the branch's copy is
                 // granted at its provider path too (above); it is this
                 // session's own copy, verified there.
@@ -18344,7 +18377,11 @@ impl AgentStartArgs {
                 containers: settings.containers,
                 vm: settings.vm,
                 allow_kvm: settings.allow_kvm,
-                rw_paths: settings.rw_paths.clone(),
+                rw_paths: self
+                    .sandbox_rw_paths()
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
                 ..SandboxConfig::default()
             })
         } else {

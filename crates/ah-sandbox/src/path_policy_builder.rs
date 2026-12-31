@@ -216,11 +216,29 @@ pub fn platform_default_caches() -> Vec<PathBuf> {
 /// `recordings/<session>/artifacts` directory) stays writable: the
 /// AgentHarborFS classifier lets a carve-out strictly inside a blacklisted
 /// path win (`agentharborfs_core::vfs::FsCore::classify_path`).
+///
+/// The `~/<rel>` entries are given for `HOME` and again for the account's
+/// own home when that is another directory
+/// ([`ah_domain_types::agent_harbor_state::homes_to_hide_in`]): a process
+/// started with a `HOME` of its own leaves the account's home, with its
+/// logins and keys, on disk.
 pub fn platform_default_sensitive_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(home) = dirs_next_home() {
+    let mut homes: Vec<PathBuf> = dirs_next_home().into_iter().collect();
+    for home in ah_domain_types::agent_harbor_state::homes_to_hide_in(
+        &|key| std::env::var_os(key),
+        ah_domain_types::agent_harbor_state::account_home().as_deref(),
+    ) {
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    for home in &homes {
         for rel in DEFAULT_SENSITIVE_RELATIVE_PATHS {
-            out.push(home.join(rel));
+            let path = home.join(rel);
+            if !out.contains(&path) {
+                out.push(path);
+            }
         }
     }
     for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths() {

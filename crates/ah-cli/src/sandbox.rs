@@ -1613,7 +1613,23 @@ impl SandboxRunArgs {
         // launchers below consume; every resource key is already resolved
         // against this host.
         let admitted = Self::admitted_config(&resolved)?;
-        let effective_config = admitted.settings.clone();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut effective_config = admitted.settings.clone();
+        // The one look at the links among the writable paths: every check and
+        // every mount below uses what they lead to now (spec §5.4.3, "A grant
+        // through a link").
+        #[cfg(target_os = "linux")]
+        let granted_paths = sandbox_core::process::granted_paths::GrantedPaths::resolve(
+            effective_config.rw_paths.iter(),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            effective_config.rw_paths = granted_paths
+                .paths()
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+        }
         #[cfg(target_os = "linux")]
         let lowering = admitted.linux_local.clone().ok_or_else(|| {
             anyhow::anyhow!("the local backend admitted the spec without its Linux lowering")
@@ -1909,6 +1925,11 @@ impl SandboxRunArgs {
             for rw in &effective_config.rw_paths {
                 builder = builder.carveout(rw);
             }
+            // The names of the links that led to them, which a program can use.
+            #[cfg(target_os = "linux")]
+            for (name, _) in granted_paths.links() {
+                builder = builder.carveout(name);
+            }
             for ovl in &effective_config.overlay_paths {
                 builder = builder.overlay(ovl);
             }
@@ -1935,6 +1956,16 @@ impl SandboxRunArgs {
         let _stop_signals_held = ah_proc_contain::forward_signals::Forwarding::install()
             .context("failed to install the launch's stop-signal handling")?;
 
+        #[cfg(target_os = "linux")]
+        {
+            // A link in a credential folder is refused for its name too.
+            let links: Vec<PathBuf> =
+                granted_paths.links().iter().map(|(name, _)| name.to_path_buf()).collect();
+            crate::credentials::sandbox_hiding::launch_places::refuse_credential_folders(
+                &[],
+                &links,
+            )?;
+        }
         #[cfg(target_os = "linux")]
         crate::credentials::sandbox_hiding::launch_places::check_command(
             &launch_path,
@@ -2505,6 +2536,7 @@ impl SandboxRunArgs {
                     .filter(|dir| dir.is_absolute()),
                 allow_nested_sandbox,
             })?
+            .with_granted_paths(granted_paths.clone())
             // The branch's copy granted at its provider path is this
             // session's own copy, verified above.
             .with_own_snapshot_copy(keep_branch_copy_visible.clone())
@@ -3154,46 +3186,45 @@ impl SandboxRunArgs {
             // Sensitive directories include: SSH keys, keychains, browser profiles, etc.
             if use_approach_2 {
                 tracing::info!("Adding Approach 2 sensitive directory blacklist");
-                if let Ok(home) = std::env::var("HOME") {
-                    let home_path = PathBuf::from(&home);
-                    // SSH keys and config
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".ssh").to_string_lossy().to_string());
-                    // The Keychains are denied by `configure_macos_launcher`
-                    // for every profile (SDS-AREQ16).
-                    // GPG keys
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".gnupg").to_string_lossy().to_string());
-                    // AWS credentials
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".aws").to_string_lossy().to_string());
-                    // Google Cloud credentials
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".config/gcloud").to_string_lossy().to_string());
-                    // Azure credentials
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".azure").to_string_lossy().to_string());
-                    // Kubernetes config
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".kube").to_string_lossy().to_string());
-                    // npm tokens
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".npmrc").to_string_lossy().to_string());
-                    // Docker config (may contain registry auth)
-                    launcher_config = launcher_config
-                        .deny_read(home_path.join(".docker").to_string_lossy().to_string());
+                // The credential directories under `HOME` and under the
+                // account's own home when that is another directory (a
+                // process started with a `HOME` of its own leaves the
+                // account's home on disk), each in every form Seatbelt may
+                // match (`seatbelt_hide_forms`: a link is denied at its
+                // target too, within the limits of
+                // `ah_domain_types::agent_harbor_state::resolve_hide_entry`).
+                // The Keychains are denied by `configure_macos_launcher`
+                // for every profile (SDS-AREQ16).
+                let account_home = ah_domain_types::agent_harbor_state::account_home_for_launch()?;
+                let homes = ah_domain_types::agent_harbor_state::homes_to_hide_in(
+                    &|key| std::env::var_os(key),
+                    account_home.as_deref(),
+                );
+                let mut keep = homes.clone();
+                keep.push(process_workdir.to_path_buf());
+                keep.push(PathBuf::from(&workspace_path));
+                for home in &homes {
+                    for rel in MACOS_SENSITIVE_HOME_PATHS {
+                        for form in seatbelt_hide_forms(&home.join(rel), &keep)? {
+                            launcher_config =
+                                launcher_config.deny_read(form.to_string_lossy().into_owned());
+                        }
+                    }
                 }
                 // Agent Harbor's own state: daemon and CLI databases, key
                 // files, recordings, the vault (`Sensitive-Data-Sources.md`
-                // § "Session availability"). Seatbelt denies by rule, so paths
-                // created after launch (a new `-wal` file, a new recording)
-                // are covered too. The session's own read-write artifact
-                // directory inside `recordings/` is re-allowed by the profile
-                // builder (`ah_sandbox_macos::write_subpaths_reopened_after_denies`).
+                // § "Session availability"), for both homes. Seatbelt denies
+                // by rule, so paths created after launch (a new `-wal` file,
+                // a new recording) are covered too. The session's own
+                // read-write artifact directory inside `recordings/` is
+                // re-allowed by the profile builder
+                // (`ah_sandbox_macos::write_subpaths_reopened_after_denies`).
                 for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths()
                 {
-                    launcher_config =
-                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                    for form in seatbelt_hide_forms(&path, &keep)? {
+                        launcher_config =
+                            launcher_config.deny_read(form.to_string_lossy().into_owned());
+                    }
                 }
                 for dir in &endpoint_dirs_read_only {
                     launcher_config =
@@ -5729,6 +5760,68 @@ fn create_sandbox_beside_state_root(
         }
     }
 
+    // Dynamic mode (spec §5.4.3): the tree is sealed, and every write in the
+    // homes outside the writable areas lands in a throwaway home layer. The
+    // shared build caches are writable areas, so Rust builds stay warm.
+    use sandbox_core::process::git_take_back::WorktreeTakeBack;
+    let mut layer_config = home_layer_config();
+    if !args.static_mode {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
+        {
+            let account_home = ah_domain_types::agent_harbor_state::account_home_for_launch()?;
+            let daemon_dir: Vec<PathBuf> =
+                args.agent_harbor_daemon_dir.map(Path::to_path_buf).into_iter().collect();
+            for dir in shared_build_cache_binds(
+                &home,
+                account_home.as_deref(),
+                args.working_dir,
+                &daemon_dir,
+                |k| std::env::var(k).ok(),
+            ) {
+                let dir_str = dir.to_string_lossy().to_string();
+                if !fs_config.bind_mounts.iter().any(|(_, target)| *target == dir_str) {
+                    fs_config.bind_mounts.push((dir_str.clone(), dir_str));
+                }
+            }
+        }
+        // A linked worktree's Git metadata outside the workspace is never
+        // granted (spec §5.4.3, "A linked Git worktree"): it is sealed
+        // read-only, as in static mode, unless it lies in a home with a
+        // layer; there the session commits into the layer, and the launcher
+        // takes the commits back when it ends. The sandbox says which.
+        if let Some(dir) = args.working_dir {
+            let isolation = ah_core::repository_isolation::RepositoryIsolation::discover(dir).ok();
+            let outside =
+                isolation.as_ref().map(|repo| repo.metadata_outside()).unwrap_or_default();
+            let mut read_only = Vec::new();
+            for metadata in outside {
+                let granted = fs_config
+                    .bind_mounts
+                    .iter()
+                    .any(|(_, target)| metadata.starts_with(Path::new(target)));
+                if !granted {
+                    fs_config.readonly_paths.push(metadata.to_string_lossy().to_string());
+                    read_only.push(metadata);
+                }
+            }
+            if !read_only.is_empty() {
+                // Empty directories (not a linked worktree): the sandbox
+                // refuses the take-back and keeps the metadata read-only.
+                let (git_dir, common_dir) =
+                    isolation.as_ref().and_then(|repo| repo.linked_worktree()).unwrap_or_default();
+                layer_config.worktree = Some(WorktreeTakeBack {
+                    cwd: dir.to_path_buf(),
+                    git_dir,
+                    common_dir,
+                    read_only,
+                });
+            }
+        }
+    }
+    // Both modes name the layer root: a static launch lays no layer, but
+    // hides the root and refuses a grant inside it (§5.4.3).
+    sandbox = sandbox.with_home_layer(Some(layer_config));
+
     // Static mode seals $HOME read-only. Keep toolchains working by giving
     // their well-known cache directories an ephemeral copy-on-write overlay:
     // host contents stay readable, writes are discarded at exit and never
@@ -5766,6 +5859,275 @@ fn create_sandbox_beside_state_root(
         .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)
+}
+
+/// The home layer of a dynamic-mode launch (spec §5.4.3): under
+/// `AH_SANDBOX_HOME_LAYER_DIR` when the launcher's environment names one,
+/// else under `/var/tmp/agent-harbor-<uid>/home-layers`. A root that is a
+/// link, another user's or open to others refuses the launch; one that
+/// cannot hold a layer for another reason leaves the homes read-only.
+#[cfg(target_os = "linux")]
+pub(crate) fn home_layer_config() -> sandbox_core::process::home_layer::HomeLayerConfig {
+    sandbox_core::process::home_layer::HomeLayerConfig::from_launcher_environment()
+}
+
+/// The id the Agent Harbor dev shell keys its build target by for the
+/// workspace at `working_dir` (`nix/devshell.nix`): the first 16 hex digits
+/// of the SHA-256 of the canonical path of the nearest directory at or
+/// above it that holds an executable `scripts/rustc-workspace-wrapper.sh`.
+/// `None` outside such a checkout.
+#[cfg(target_os = "linux")]
+fn dev_shell_workspace_id(working_dir: &Path) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let start = std::fs::canonicalize(working_dir).ok()?;
+    let root = start.ancestors().find(|dir| {
+        std::fs::metadata(dir.join("scripts/rustc-workspace-wrapper.sh"))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })?;
+    let digest = Sha256::digest(root.as_os_str().as_bytes());
+    Some(format!("{digest:x}")[..16].to_string())
+}
+
+/// The shared build caches of a dynamic-mode launch (spec §5.4.3, "The
+/// shared build caches") to bind read-write: each directory of
+/// [`sandbox_core::policy::shared_build_cache_dirs`] that is a real
+/// directory named by its own canonical path (a bind follows links, so a
+/// link would share some other directory). A missing build target is
+/// created first, as the dev shell does, unless its path holds a link; a
+/// missing registry is not shared. A registry comes with its Cargo home's
+/// lock files ([`cargo_home_locks`]). A cache that is, or contains, a home
+/// (`home` or `account_home`), or that overlaps Agent Harbor's state, is
+/// never shared: the home would be writable on the host. `extra` names
+/// state the environment may no longer name (the daemon directory an
+/// `ah agent start` resolved before it removed `AH_HOME`); an entry that
+/// is a home or holds one is left out. A cache that holds a home layer
+/// root is not shared either (the launch would refuse it).
+#[cfg(target_os = "linux")]
+pub(crate) fn shared_build_cache_binds(
+    home: &Path,
+    account_home: Option<&Path>,
+    working_dir: Option<&Path>,
+    extra: &[PathBuf],
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    use sandbox_core::policy::SharedBuildCache;
+    let homes: Vec<PathBuf> =
+        std::iter::once(home).chain(account_home).map(Path::to_path_buf).collect();
+    let mut state = agent_harbor_state_dirs(&env);
+    // A daemon directory that is a home or holds one (a daemon database at
+    // `~/daemon.sqlite`) would make every cache in the home count as state:
+    // such an entry is left out, as the whole-root hiding leaves it out.
+    state.extend(
+        extra
+            .iter()
+            .filter(|dir| dir.is_absolute() && !homes.iter().any(|home| home.starts_with(dir)))
+            .cloned(),
+    );
+    let id = working_dir.and_then(dev_shell_workspace_id);
+    let layer_roots = [
+        home_layer_config().root,
+        sandbox_core::process::home_layer::default_layer_root(nix::unistd::geteuid().as_raw()),
+    ];
+    let mut binds = Vec::new();
+    for (cache, dir) in sandbox_core::policy::shared_build_cache_dirs(home, id.as_deref(), &env) {
+        if let Some(protected) = shared_cache_overlap(&dir, &homes, &state) {
+            tracing::warn!(
+                dir = %dir.display(),
+                protected = %protected.display(),
+                "shared build cache not shared: it would make a home or Agent Harbor's state \
+                 writable on the host"
+            );
+            continue;
+        }
+        // A cache that holds a home layer root would refuse the launch
+        // (sandbox-core's `open_home_layer`): not shared, with a warning.
+        if let Some(root) = layer_roots.iter().find(|root| {
+            let resolved = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            root.starts_with(&dir)
+                || root.starts_with(&resolved)
+                || dir.starts_with(root)
+                || resolved.starts_with(root)
+        }) {
+            tracing::warn!(
+                dir = %dir.display(),
+                root = %root.display(),
+                "shared build cache not shared: it holds or lies in the home layer root, \
+                 where other launches keep their layers"
+            );
+            continue;
+        }
+        if cache == SharedBuildCache::DevShellBuildTarget
+            && std::fs::symlink_metadata(&dir).is_err()
+        {
+            if let Err(error) = create_dir_without_links(&dir) {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "cannot create the shared build target"
+                );
+                continue;
+            }
+        }
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta)
+                if meta.is_dir()
+                    && std::fs::canonicalize(&dir).is_ok_and(|canonical| canonical == dir) =>
+            {
+                if cache == SharedBuildCache::CargoRegistries {
+                    match cargo_home_locks(&dir) {
+                        Ok(locks) => {
+                            for lock in locks {
+                                if !binds.contains(&lock) {
+                                    binds.push(lock);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                dir = %dir.display(),
+                                %error,
+                                "shared build cache not shared: Cargo's locks for it cannot be \
+                                 shared"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                binds.push(dir);
+            }
+            Ok(_) => tracing::warn!(
+                dir = %dir.display(),
+                "shared build cache not shared: not a directory reachable without a symbolic link"
+            ),
+            Err(_) => {}
+        }
+    }
+    binds
+}
+
+/// The lock files of the Cargo home that holds the shared directory
+/// `registry` ([`sandbox_core::policy::CARGO_HOME_LOCK_FILES`]), created when
+/// missing, as Cargo does. One of the user's that its owner cannot read and
+/// write gets mode `0644` back: Cargo could not lock it. `Err` when one
+/// cannot be created or is not a regular file.
+#[cfg(target_os = "linux")]
+fn cargo_home_locks(registry: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let mut locks = Vec::new();
+    let Some(cargo_home) = registry.parent() else {
+        return Ok(locks);
+    };
+    for name in sandbox_core::policy::CARGO_HOME_LOCK_FILES {
+        let lock = cargo_home.join(name);
+        // `create_new` neither follows a link nor touches an existing file.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        // The file itself, whatever its mode, and never a link's target.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&lock)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file",
+                lock.display()
+            )));
+        }
+        if meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o600 != 0o600 {
+            std::fs::set_permissions(
+                format!("/proc/self/fd/{}", file.as_raw_fd()),
+                std::fs::Permissions::from_mode(0o644),
+            )?;
+        }
+        locks.push(lock);
+    }
+    Ok(locks)
+}
+
+/// Agent Harbor's state, credential and configuration roots, as `env`
+/// names them, and the managed state root `$HOME/.agent-harbor` whether or
+/// not `AH_HOME` names it: a read-write bind the launcher adds by itself (a
+/// shared build cache, an agent's own directory) must not overlap one, since
+/// the hide of that state carries the sandbox's binds across it.
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_harbor_state_dirs(env: &impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    use ah_domain_types::agent_harbor_state::{
+        MANAGED_STATE_DIR_NAME, StatePlatform, agent_harbor_state_roots,
+    };
+    let lookup = |key: &str| env(key).map(std::ffi::OsString::from);
+    let state = agent_harbor_state_roots(StatePlatform::Linux, &lookup);
+    let managed = env("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(MANAGED_STATE_DIR_NAME));
+    [state.state_roots, state.credential_dirs, state.config_dirs]
+        .concat()
+        .into_iter()
+        .chain(state.explicit_paths)
+        .chain(managed)
+        .collect()
+}
+
+/// The Agent Harbor state root `dir` would expose if bound read-write, by
+/// the rule of the shared build caches; `None` when it exposes none.
+/// `extra` adds roots `env` may no longer name (the managed state root
+/// `ah agent start` resolved before it removed `AH_HOME`).
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_harbor_state_overlap(
+    dir: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    extra: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut state = agent_harbor_state_dirs(&env);
+    state.extend(extra.iter().filter(|root| root.is_absolute()).cloned());
+    shared_cache_overlap(dir, &[], &state)
+}
+
+/// The home or state directory a shared cache at `dir` would expose, if
+/// any: a home that `dir` is or contains, or a state directory that `dir`
+/// is, contains, or lies in. Compared as named and as resolved.
+#[cfg(target_os = "linux")]
+fn shared_cache_overlap(dir: &Path, homes: &[PathBuf], state: &[PathBuf]) -> Option<PathBuf> {
+    let forms = |path: &Path| {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        [path.to_path_buf(), resolved]
+    };
+    let dirs = forms(dir);
+    let exposes = |protected: &Path, inside_too: bool| {
+        forms(protected).iter().any(|protected| {
+            dirs.iter()
+                .any(|dir| protected.starts_with(dir) || (inside_too && dir.starts_with(protected)))
+        })
+    };
+    homes
+        .iter()
+        .find(|home| exposes(home, false))
+        .or_else(|| state.iter().find(|root| exposes(root, true)))
+        .cloned()
+}
+
+/// Create `dir` and its missing parents, unless the part of its path that
+/// exists holds a symbolic link: `create_dir_all` would follow it and make
+/// the directory somewhere else.
+#[cfg(target_os = "linux")]
+fn create_dir_without_links(dir: &Path) -> std::io::Result<()> {
+    let existing = dir
+        .ancestors()
+        .find(|path| std::fs::symlink_metadata(path).is_ok())
+        .unwrap_or_else(|| Path::new("/"));
+    if std::fs::canonicalize(existing)? != existing {
+        return Err(std::io::Error::other(format!(
+            "{} holds a symbolic link on its path",
+            existing.display()
+        )));
+    }
+    std::fs::create_dir_all(dir)
 }
 
 // Backward-compatible wrapper retained temporarily for callers; marked deprecated to encourage migration.
@@ -6354,14 +6716,17 @@ pub(crate) fn agent_exec_dirs(agent: ah_domain_types::AgentSoftware) -> Vec<Path
 /// Each path is given as named and, when that differs, in its canonical form
 /// (the longest existing ancestor resolved): Seatbelt matches the resolved
 /// path, so a deny of `/var/folders/…` alone would not cover
-/// `/private/var/folders/…`.
+/// `/private/var/folders/…`. A path that resolves through a symbolic link is
+/// denied at its target within the limits of [`seatbelt_hide_forms`], so a
+/// link to a directory the session needs (a home, the working directory, a
+/// system directory) refuses the start instead of denying that directory.
 ///
 /// Must be called before `ah agent start` scrubs `AH_HOME` and
 /// `AH_DAEMON_DB_PATH` from this process, since every location is resolved
 /// from them: `ah agent start` calls it inside
 /// `scrub_internal_env_vars_after`, which runs it first.
 #[cfg(target_os = "macos")]
-pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Result<Vec<PathBuf>> {
     use ah_domain_types::agent_harbor_state::{
         StatePlatform, daemon_endpoints_of_state_root, entries_of_state_root,
         host_agent_harbor_sensitive_paths,
@@ -6386,15 +6751,79 @@ pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Vec<Path
         // 2026-11-25).
         named.extend(daemon_endpoints_of_state_root(StatePlatform::MacOs, root));
     }
+    let account_home = ah_domain_types::agent_harbor_state::account_home_for_launch()?;
+    let mut keep = ah_domain_types::agent_harbor_state::homes_to_hide_in(
+        &|key| std::env::var_os(key),
+        account_home.as_deref(),
+    );
+    keep.extend(std::env::current_dir().ok());
     let mut out: Vec<PathBuf> = Vec::new();
     for path in named.into_iter().filter(|path| path.is_absolute()) {
-        for form in seatbelt_path_forms(&path) {
+        for form in seatbelt_hide_forms(&path, &keep)? {
             if !out.contains(&form) {
                 out.push(form);
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// The credential directories and files the macOS `ah sandbox` profile
+/// denies in each home (`HOME` and the account's own home), relative to it.
+#[cfg(target_os = "macos")]
+const MACOS_SENSITIVE_HOME_PATHS: [&str; 8] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gcloud",
+    ".azure",
+    ".kube",
+    ".npmrc",
+    ".docker",
+];
+
+/// The Seatbelt deny forms of one hidden path: [`seatbelt_path_forms`], and
+/// for a path that resolves through a symbolic link its target too, since
+/// Seatbelt matches the resolved path and a rule on the link alone covers
+/// nothing. The limits are those of
+/// [`ah_domain_types::agent_harbor_state::resolve_hide_entry`]: a link that
+/// resolves nowhere keeps only its own name denied (logged); a target in the
+/// Nix store, readable by every user anyway, is not denied (logged at debug
+/// level); a target that is, or contains, a directory in `keep` or a system
+/// directory refuses the start with a message naming the link.
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_hide_forms(path: &Path, keep: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    use ah_domain_types::agent_harbor_state::{HideEntry, resolve_hide_entry};
+    match resolve_hide_entry(path, keep) {
+        HideEntry::Absent | HideEntry::Plain(_) | HideEntry::OwnEntry { .. } => {
+            Ok(seatbelt_path_forms(path))
+        }
+        HideEntry::Target { path, target } => {
+            let mut forms = seatbelt_path_forms(&path);
+            if !forms.contains(&target) {
+                forms.push(target);
+            }
+            Ok(forms)
+        }
+        HideEntry::Dangling(path) => {
+            tracing::warn!(
+                path = %path.display(),
+                "hidden path is a symbolic link that resolves nowhere (dangling or a loop): \
+                 only its own name is denied"
+            );
+            Ok(vec![path])
+        }
+        HideEntry::WorldReadable { path, target } => {
+            tracing::debug!(
+                path = %path.display(),
+                target = %target.display(),
+                "hidden path resolves into the Nix store, readable by every user: its target \
+                 is left in view"
+            );
+            Ok(vec![path])
+        }
+        HideEntry::Refused(why) => anyhow::bail!(why),
+    }
 }
 
 /// `path` and, when it differs, the path Seatbelt sees for it: its longest
@@ -11812,7 +12241,8 @@ mod tests {
 
             let hidden_by_ah_sandbox =
                 ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths();
-            let hidden_by_ah_agent = agent_harbor_hidden_state_paths(&[]);
+            let hidden_by_ah_agent =
+                agent_harbor_hidden_state_paths(&[]).expect("no link to a needed directory");
             for path in hidden_by_ah_sandbox.iter().chain(&hidden_by_ah_agent) {
                 assert!(
                     !path.starts_with(&logs) && !logs.starts_with(path),
@@ -12463,6 +12893,130 @@ exit 0"#;
             fs.readonly_bind_mounts.contains(&(text(&own), text(&own))),
             "the read-only path is bound read-only onto itself: {:?}",
             fs.readonly_bind_mounts
+        );
+    }
+
+    /// Spec §5.4.3, "The shared build caches": a cache that is or contains
+    /// the home, or that overlaps Agent Harbor's state, is never bound
+    /// (the home would be writable on the host). Control: a build target
+    /// inside the home is bound, and created when missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_cache_never_exposes_a_home_or_the_state() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let base = std::fs::canonicalize(scratch.path()).expect("canonical scratch");
+        let home = base.join("home");
+        let state = home.join(".local/share/agent-harbor");
+        std::fs::create_dir_all(&state).expect("state root");
+        let binds = |target: &Path| {
+            let target = target.to_string_lossy().to_string();
+            let home_value = home.to_string_lossy().to_string();
+            shared_build_cache_binds(&home, None, None, &[], |key| match key {
+                "HOME" => Some(home_value.clone()),
+                "CARGO_TARGET_DIR" => Some(target.clone()),
+                _ => None,
+            })
+        };
+        let own = home.join(".cache/target");
+        assert_eq!(
+            binds(&own),
+            vec![own.clone()],
+            "control: a target in the home is shared"
+        );
+        assert!(own.is_dir(), "control: the missing target was not created");
+        for refused in [
+            home.clone(),
+            base.clone(),
+            state.clone(),
+            state.join("target"),
+            home.join(".local/share"),
+        ] {
+            assert!(
+                !binds(&refused).contains(&refused),
+                "{} was shared although it exposes the home or the state",
+                refused.display()
+            );
+        }
+        assert!(
+            !state.join("target").exists(),
+            "a refused target was created"
+        );
+        // A daemon directory the environment no longer names (an
+        // `ah agent start` removed `AH_HOME`), passed as `extra`: a target
+        // inside it is not shared. Control: without it, the same target is.
+        let daemon_dir = home.join(".cache/ah");
+        let inside = daemon_dir.join("cargo-target/0123456789abcdef");
+        std::fs::create_dir_all(&inside).expect("target in the daemon directory");
+        let home_value = home.to_string_lossy().to_string();
+        let inside_value = inside.to_string_lossy().to_string();
+        let lookup = |key: &str| match key {
+            "HOME" => Some(home_value.clone()),
+            "CARGO_TARGET_DIR" => Some(inside_value.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            shared_build_cache_binds(&home, None, None, &[], lookup),
+            vec![inside.clone()],
+            "control: without the daemon directory the target is shared"
+        );
+        assert!(
+            !shared_build_cache_binds(&home, None, None, std::slice::from_ref(&daemon_dir), lookup)
+                .contains(&inside),
+            "a target inside the daemon directory was shared"
+        );
+        // A daemon directory that is the home itself counts for nothing.
+        assert_eq!(
+            shared_build_cache_binds(&home, None, None, std::slice::from_ref(&home), lookup),
+            vec![inside.clone()],
+            "a daemon directory that is the home refused the caches in it"
+        );
+    }
+
+    /// Spec §5.4.3, "The shared build caches": a Cargo registry is shared
+    /// together with Cargo's lock files, created when missing; where a lock
+    /// is not a regular file, neither is shared.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_registry_comes_with_cargos_locks() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let home = std::fs::canonicalize(scratch.path()).expect("canonical scratch");
+        let cargo = home.join(".cargo");
+        for dir in ["registry", "git"] {
+            std::fs::create_dir_all(cargo.join(dir)).expect("registry");
+        }
+        let home_value = home.to_string_lossy().to_string();
+        let binds = || {
+            shared_build_cache_binds(&home, None, None, &[], |key| {
+                (key == "HOME").then(|| home_value.clone())
+            })
+        };
+        let lock = cargo.join(".package-cache");
+        let mutate = cargo.join(".package-cache-mutate");
+        assert_eq!(
+            binds(),
+            vec![
+                lock.clone(),
+                mutate.clone(),
+                cargo.join("registry"),
+                cargo.join("git")
+            ]
+        );
+        assert!(
+            lock.is_file() && mutate.is_file(),
+            "the locks were not made"
+        );
+        // A lock its owner cannot open is repaired.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        assert_eq!(binds().len(), 4);
+        let mode = std::fs::metadata(&lock).expect("lock").permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+        std::fs::remove_file(&lock).expect("remove the lock");
+        std::os::unix::fs::symlink(home.join("elsewhere"), &lock).expect("link");
+        assert_eq!(binds(), Vec::<PathBuf>::new());
+        assert!(
+            !home.join("elsewhere").exists(),
+            "a file was made through a link"
         );
     }
 }

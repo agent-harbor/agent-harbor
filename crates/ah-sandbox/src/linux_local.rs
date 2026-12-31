@@ -156,7 +156,7 @@ impl LinuxLocalLowering {
                 .hidden_paths
                 .iter()
                 .filter(|path| !is_sensitive(path))
-                .map(|path| expand_home(path.as_str()))
+                .flat_map(|path| expand_home_in_every_home(path.as_str()))
                 .collect(),
             sensitive_paths: sensitive.to_vec(),
             tmpfs_size_bytes: spec.filesystem.tmpfs_size.bytes(),
@@ -233,6 +233,40 @@ fn expand_home(path: &str) -> PathBuf {
         (Some(rest), Some(home)) => PathBuf::from(format!("{}/{rest}", home.trim_end_matches('/'))),
         _ => PathBuf::from(path),
     }
+}
+
+/// A configured path to hide, its leading `~` / `~/` expanded against every
+/// home a sandbox hides in: `$HOME`, and the account's own home when that is
+/// another directory (`ah_domain_types::agent_harbor_state::homes_to_hide_in`).
+/// A process started with a `HOME` of its own would otherwise hide only the
+/// copy under that `HOME`. A path without `~` is returned as configured.
+fn expand_home_in_every_home(path: &str) -> Vec<PathBuf> {
+    let rest = if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/")
+    };
+    let Some(rest) = rest else {
+        return vec![PathBuf::from(path)];
+    };
+    let account_home = ah_domain_types::agent_harbor_state::account_home();
+    let homes = ah_domain_types::agent_harbor_state::homes_to_hide_in(
+        &|key| std::env::var_os(key),
+        account_home.as_deref(),
+    );
+    if homes.is_empty() {
+        return vec![expand_home(path)];
+    }
+    homes
+        .into_iter()
+        .map(|home| {
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            }
+        })
+        .collect()
 }
 
 /// The egress settings of one launch: what the process configuration's

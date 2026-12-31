@@ -97,6 +97,8 @@ pub struct Sandbox {
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::with_agent_harbor_state_root`].
     agent_harbor_state_root: Option<std::path::PathBuf>,
+    /// See [`Sandbox::with_granted_paths`].
+    granted_paths: process::granted_paths::GrantedPaths,
     /// See [`Sandbox::with_own_snapshot_copy`].
     own_snapshot_copy: Option<std::path::PathBuf>,
     /// See [`Sandbox::with_own_workspace_root`].
@@ -107,6 +109,8 @@ pub struct Sandbox {
     nested_sandboxes: bool,
     /// See [`Sandbox::with_namespace_creation_denied`].
     deny_namespace_creation: bool,
+    /// See [`Sandbox::with_home_layer`].
+    home_layer: Option<process::home_layer::HomeLayerConfig>,
 }
 
 impl Default for Sandbox {
@@ -173,11 +177,13 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             agent_harbor_state_root: None,
+            granted_paths: Default::default(),
             own_snapshot_copy: None,
             own_workspace_root: None,
             own_copy_origin: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
+            home_layer: None,
         }
     }
 
@@ -218,11 +224,13 @@ impl Sandbox {
             egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             agent_harbor_state_root: None,
+            granted_paths: Default::default(),
             own_snapshot_copy: None,
             own_workspace_root: None,
             own_copy_origin: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
+            home_layer: None,
         }
     }
 
@@ -297,6 +305,14 @@ impl Sandbox {
     /// namespace.
     pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
         self.deny_namespace_creation = deny;
+        self
+    }
+
+    /// Give a dynamic-mode sandbox a throwaway layer over its homes (see
+    /// [`process::ProcessManager::with_home_layer`]). `None` (the default)
+    /// keeps them read-only outside the writable areas.
+    pub fn with_home_layer(mut self, config: Option<process::home_layer::HomeLayerConfig>) -> Self {
+        self.home_layer = config;
         self
     }
 
@@ -442,6 +458,13 @@ impl Sandbox {
     /// [`process::ProcessManager::with_agent_harbor_state_root`]).
     pub fn with_agent_harbor_state_root(mut self, root: Option<std::path::PathBuf>) -> Self {
         self.agent_harbor_state_root = root;
+        self
+    }
+
+    /// Name the writable paths that the launcher resolved before it checked
+    /// them (see [`process::ProcessManager::with_granted_paths`]).
+    pub fn with_granted_paths(mut self, granted: process::granted_paths::GrantedPaths) -> Self {
+        self.granted_paths = granted;
         self
     }
 
@@ -715,9 +738,11 @@ impl Sandbox {
         process_manager =
             process_manager.with_agent_harbor_state_root(self.agent_harbor_state_root.clone());
         process_manager = process_manager
+            .with_granted_paths(self.granted_paths.clone())
             .with_own_snapshot_copy(self.own_snapshot_copy.clone())
             .with_own_workspace_root(self.own_workspace_root.clone())
-            .with_own_copy_origin(self.own_copy_origin.clone());
+            .with_own_copy_origin(self.own_copy_origin.clone())
+            .with_home_layer(self.home_layer.clone());
         if let Some(placement) = nested {
             process_manager = process_manager.with_nested_cgroup_delegation(placement);
         }

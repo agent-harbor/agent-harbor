@@ -133,8 +133,8 @@ fn zfs_control_dirs(mounts: &[MountEntry]) -> Vec<PathBuf> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Cover {
     Covered,
-    /// It does not exist: the dataset has it disabled, or its root is itself
-    /// behind another mount.
+    /// It does not exist: the dataset has it disabled, its root is itself
+    /// behind another mount, or the mount shows a single file.
     Absent,
     /// This identity may not search a directory on the way to it.
     Denied,
@@ -151,8 +151,19 @@ pub(super) fn needs_no_cover(path: &Path) -> io::Result<Option<Cover>> {
         Ok(_) => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(Cover::Absent)),
         Err(e) if e.raw_os_error() == Some(libc::EACCES) => Ok(Some(Cover::Denied)),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) && lies_below_a_file(path) => {
+            Ok(Some(Cover::Absent))
+        }
         Err(e) => Err(e),
     }
+}
+
+/// Whether the parent of `path` is something other than a directory, as the
+/// mount point of a single file bound from a dataset is. Nothing lies below
+/// it. A `path` that is itself a file or a link does not count.
+fn lies_below_a_file(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok_and(|meta| !meta.is_dir()))
 }
 
 /// Cover `control` if the calling identity can reach it. The lookup comes
@@ -262,28 +273,44 @@ fn cover_zfs_control_dirs(
     uid: u32,
     gid: u32,
 ) -> Result<usize> {
-    let failed = |control: &Path, e: io::Error| {
-        Error::Execution(format!(
-            "cover the ZFS snapshot directory {}: {e}",
-            control.display()
-        ))
-    };
     let mounts = parse_mountinfo(table)
         .map_err(|e| Error::Execution(format!("read the sandbox's mount table: {e}")))?;
-    let mut covered = 0;
-    let mut denied = Vec::new();
-    for control in zfs_control_dirs(&mounts) {
-        if let Some(path) = launch_paths.iter().find(|path| path.starts_with(&control)) {
+    let controls = zfs_control_dirs(&mounts);
+    for control in &controls {
+        if let Some(path) = launch_paths.iter().find(|path| path.starts_with(control)) {
             return Err(Error::Execution(format!(
                 "the launch works in the ZFS snapshot {}, which the sandbox hides; use a copy or \
                  a clone of it",
                 path.display()
             )));
         }
+    }
+    cover_as_setup_or_workload(controls, uid, gid)
+}
+
+/// Cover each snapshot directory in `controls` that this process or a
+/// workload running as `uid` and `gid` can reach, and return how many were
+/// covered. A server or a closed directory may refuse this process, which is
+/// not the user when the sandbox has subordinate ids, and admit the workload;
+/// so what this process may not reach is looked up again as the workload.
+pub(super) fn cover_as_setup_or_workload(
+    controls: Vec<PathBuf>,
+    uid: u32,
+    gid: u32,
+) -> Result<usize> {
+    let failed = |control: &Path, e: io::Error| {
+        Error::Execution(format!(
+            "cover the snapshot directory {}: {e}",
+            control.display()
+        ))
+    };
+    let mut covered = 0;
+    let mut denied = Vec::new();
+    for control in controls {
         match cover_if_reachable(&control).map_err(|e| failed(&control, e))? {
             Cover::Covered => covered += 1,
             Cover::Absent => {
-                tracing::debug!(control = %control.display(), "no ZFS snapshot directory");
+                tracing::debug!(control = %control.display(), "no snapshot directory");
             }
             Cover::Denied => denied.push(control),
         }
@@ -309,7 +336,7 @@ fn cover_zfs_control_dirs(
             Cover::Absent | Cover::Denied => {
                 tracing::debug!(
                     control = %control.display(),
-                    "ZFS snapshot directory out of the workload's reach"
+                    "snapshot directory out of the workload's reach"
                 );
             }
         }

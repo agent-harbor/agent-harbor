@@ -124,6 +124,11 @@ pub struct PolicyInputs {
     /// [`HOST_RUN_KEPT`] (the target of `/etc/resolv.conf`). See
     /// [`WritePlan::kept_host_paths`].
     pub kept_host_paths: Vec<PathBuf>,
+    /// Dynamic mode: the homes that get a throwaway layer
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3). Empty when
+    /// the launch has no layer directory: the homes are then sealed with
+    /// the rest of the tree. Ignored in static mode.
+    pub home_layer_homes: Vec<PathBuf>,
 }
 
 /// Why a requested overlay was not mounted.
@@ -177,6 +182,12 @@ pub struct WritePlan {
     /// The complete set of writable mounts after sealing. Empty unless
     /// `seal_root`.
     pub writable: Vec<PathBuf>,
+    /// Dynamic mode: the homes that get a throwaway layer, outermost only,
+    /// none inside a writable mount or below the private `/tmp` or
+    /// `/dev/shm` (§5.4.3). Each is split around the host mounts below it
+    /// by [`split_home_layer`]; the parts that mount are re-opened writable
+    /// ([`Self::writable_after_overlays`]).
+    pub home_layers: Vec<PathBuf>,
 }
 
 impl WritePlan {
@@ -203,15 +214,51 @@ impl WritePlan {
     }
 
     /// The areas to re-open after sealing, given the overlays that actually
-    /// mounted. A planned overlay that failed to mount is dropped: re-opening
-    /// its path would make the **host** directory writable instead of an
-    /// ephemeral layer over it.
-    pub fn writable_after_overlays(&self, mounted_overlays: &[PathBuf]) -> Vec<PathBuf> {
-        self.writable
+    /// mounted (the planned overlays and the parts of the home layers) and
+    /// the private areas the setup mounted (the private `/var/tmp`). A
+    /// planned overlay or home that did not get its layer is dropped:
+    /// re-opening its path would make the **host** directory writable
+    /// instead of an ephemeral layer over it. A mounted part of a split home
+    /// (a subdirectory, or a host mount below the home) is added, and so is
+    /// each private area: the setup passes one only after mounting it.
+    ///
+    /// A home layer (a home or a part of a split one) that lies on or below
+    /// a path the plan seals (`readonly_paths`) or hides (`hidden_paths`) is
+    /// never re-opened: the re-opening is recursive, and would make that
+    /// path writable again.
+    pub fn writable_after_overlays(
+        &self,
+        mounted_overlays: &[PathBuf],
+        private_areas: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let planned_layer = |w: &PathBuf| self.overlays.contains(w) || self.home_layers.contains(w);
+        let sealed = |w: &PathBuf| {
+            self.readonly_paths
+                .iter()
+                .chain(&self.hidden_paths)
+                .any(|path| w.starts_with(path))
+        };
+        let mut reopened: Vec<PathBuf> = self
+            .writable
             .iter()
-            .filter(|w| !self.overlays.contains(w) || mounted_overlays.contains(w))
+            .filter(|w| !planned_layer(w) || mounted_overlays.contains(w))
+            .filter(|w| !(self.home_layers.contains(w) && sealed(w)))
             .cloned()
-            .collect()
+            .collect();
+        for part in mounted_overlays {
+            if !reopened.contains(part)
+                && !sealed(part)
+                && self.home_layers.iter().any(|home| part.starts_with(home))
+            {
+                reopened.push(part.clone());
+            }
+        }
+        for area in private_areas {
+            if !reopened.contains(area) {
+                reopened.push(area.clone());
+            }
+        }
+        reopened
     }
 }
 
@@ -323,14 +370,34 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
             .cloned(),
     );
 
+    // Dynamic mode (§5.4.3): the tree is sealed as in static mode; the
+    // workspace, the read-write binds (`--mount-rw`, the agent's own
+    // directories, the shared build caches), the private `/tmp` and
+    // `/dev/shm` and the home layers are re-opened. A home without a layer
+    // stays sealed: its writes fail with `EROFS`, never reach the host.
     if !inputs.static_mode {
+        for home in &inputs.home_layer_homes {
+            check_normalized(home)?;
+        }
+        let home_layers = plan_home_layers(&inputs.home_layer_homes, &mounts, inputs.private_tmp);
+        let mut writable: Vec<PathBuf> = mounts.iter().map(|p| (*p).clone()).collect();
+        writable.extend(home_layers.iter().cloned());
+        writable.push(PathBuf::from("/proc"));
+        if inputs.private_tmp {
+            writable.push(PathBuf::from("/tmp"));
+            writable.push(PathBuf::from("/dev/shm"));
+        }
         return Ok(WritePlan {
+            seal_root: true,
             readonly_paths: dedup_ordered(inputs.readonly_paths.iter().cloned()),
             hidden_ipc_dirs,
             kept_host_paths,
             preserved_ipc_paths,
             ipc_endpoint_dirs,
             skipped_ipc_endpoint_dirs,
+            private_dev_shm: inputs.private_tmp,
+            writable: dedup_ordered(writable),
+            home_layers,
             ..WritePlan::default()
         });
     }
@@ -380,6 +447,7 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
         skipped_ipc_endpoint_dirs,
         private_dev_shm: inputs.private_tmp,
         writable: dedup_ordered(writable),
+        home_layers: Vec::new(),
     })
 }
 
@@ -409,6 +477,160 @@ pub fn session_runtime_dirs(uid: u32, xdg_runtime_dir: Option<&str>) -> Vec<Path
         }
     }
     dedup_ordered(dirs)
+}
+
+/// The homes of [`PolicyInputs::home_layer_homes`] that get a layer: each
+/// once, outermost first, dropping `/`, a home below the private `/tmp` or
+/// `/dev/shm` (already private there), a home inside another one (its outer
+/// home's layer covers it), and a home equal to or inside a writable mount
+/// (the workspace or a read-write bind, which writes the host on purpose).
+fn plan_home_layers(homes: &[PathBuf], mounts: &[&PathBuf], private_tmp: bool) -> Vec<PathBuf> {
+    let mut candidates = dedup_ordered(homes.iter().cloned());
+    candidates.sort_by_key(|home| home.components().count());
+    let mut layers: Vec<PathBuf> = Vec::new();
+    for home in candidates {
+        let private = private_tmp && (home.starts_with("/tmp") || home.starts_with("/dev/shm"));
+        if home.parent().is_none()
+            || private
+            || mounts.iter().any(|mount| home.starts_with(mount))
+            || layers.iter().any(|outer| home.starts_with(outer))
+        {
+            continue;
+        }
+        layers.push(home);
+    }
+    layers
+}
+
+/// The parts of one home's layer (§5.4.3, "Mount order"), see
+/// [`split_home_layer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HomeLayerParts {
+    /// Directories that get an overlay of their own, outermost first.
+    pub layers: Vec<PathBuf>,
+    /// Directories whose own entries stay read-only: each lies on the way
+    /// from the home down to a host mount below it, where the kernel refuses
+    /// an overlay (`EINVAL`: in the sandbox's user namespace every host
+    /// mount is locked, and an overlay's lower directory may have no locked
+    /// mount below it).
+    pub kept_read_only: Vec<PathBuf>,
+}
+
+/// Split `home` into the directories that can get an overlay, given the
+/// host mounts (`host_mounts`, the sandbox's mount table before it mounted
+/// anything) and the sandbox's own writable mounts (`grants`).
+///
+/// A directory with no host mount strictly below it is one layer. Otherwise
+/// its own entries stay read-only and each of its subdirectories
+/// (`subdirs`: real directories only, never a symbolic link) is split the
+/// same way; a host mount point among them is a directory like any other,
+/// so it gets a layer of its own when nothing is mounted below it. A
+/// directory equal to or inside a grant is left out: the grant is carried
+/// across the layers and stays writable on the host, as the launch asked.
+pub fn split_home_layer(
+    home: &Path,
+    host_mounts: &[PathBuf],
+    grants: &[PathBuf],
+    subdirs: &dyn Fn(&Path) -> Vec<PathBuf>,
+) -> HomeLayerParts {
+    let mut parts = HomeLayerParts::default();
+    // An explicit stack instead of recursion: the depth is bounded by the
+    // host mounts' depth, but the walk must not depend on that.
+    let mut pending = vec![home.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if grants.iter().any(|grant| dir.starts_with(grant)) {
+            continue;
+        }
+        let mount_below = host_mounts.iter().any(|mount| mount.starts_with(&dir) && *mount != dir);
+        if !mount_below {
+            parts.layers.push(dir);
+            continue;
+        }
+        parts.kept_read_only.push(dir.clone());
+        let mut children = subdirs(&dir);
+        children.sort();
+        // Reversed, so the stack pops them in name order.
+        pending.extend(children.into_iter().rev());
+    }
+    parts.layers.sort_by_key(|dir| dir.components().count());
+    parts
+}
+
+/// The build caches a dynamic-mode sandbox shares with the host (§5.4.3,
+/// "The shared build caches"): bound read-write, so their writes persist.
+/// The approved list and nothing more; each entry is one line, so the list
+/// is shortened by deleting a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedBuildCache {
+    /// The dev shell's build target: `$CARGO_TARGET_DIR`, else
+    /// `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<workspace id>`.
+    DevShellBuildTarget,
+    /// Cargo's package registries: `registry/` and `git/` of `$CARGO_HOME`
+    /// (else the dev shell's `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home`)
+    /// and of `$HOME/.cargo`.
+    CargoRegistries,
+}
+
+/// See [`SharedBuildCache`].
+pub const SHARED_BUILD_CACHES: &[SharedBuildCache] = &[
+    SharedBuildCache::DevShellBuildTarget,
+    SharedBuildCache::CargoRegistries,
+];
+
+/// The subdirectories of a Cargo home that [`SharedBuildCache::CargoRegistries`]
+/// shares. `bin/` (installed programs), `config.toml` (which can name a
+/// compiler wrapper) and the credential files are not shared.
+pub const CARGO_HOME_SHARED_SUBDIRS: &[&str] = &["registry", "git"];
+
+/// The files in a Cargo home that Cargo locks while it downloads into or
+/// unpacks in [`CARGO_HOME_SHARED_SUBDIRS`] (`cargo::util::cache_lock`). They
+/// are shared together with these: a session and the host would otherwise
+/// write the same directories under different locks.
+pub const CARGO_HOME_LOCK_FILES: &[&str] = &[".package-cache", ".package-cache-mutate"];
+
+/// The directories [`SHARED_BUILD_CACHES`] names for a launch, each with
+/// the entry that names it, given the launcher's `home`, the workspace's id
+/// as the dev shell keys its build target (the first 16 hex digits of the
+/// SHA-256 of the dev shell's canonical root; `None` when there is none),
+/// and the launcher's environment. A variable counts only when it holds an
+/// absolute, normalized path. Existence is not checked.
+pub fn shared_build_cache_dirs(
+    home: &Path,
+    workspace_id: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<(SharedBuildCache, PathBuf)> {
+    let var = |key: &str| env(key).map(PathBuf::from).filter(|path| is_normalized_absolute(path));
+    let cache_home = var("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
+    let mut dirs = Vec::new();
+    for cache in SHARED_BUILD_CACHES {
+        match cache {
+            SharedBuildCache::DevShellBuildTarget => {
+                if let Some(target) = var("CARGO_TARGET_DIR") {
+                    dirs.push((*cache, target));
+                } else if let Some(id) = workspace_id
+                    .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                {
+                    dirs.push((*cache, cache_home.join("ah").join("cargo-target").join(id)));
+                }
+            }
+            SharedBuildCache::CargoRegistries => {
+                let cargo_home =
+                    var("CARGO_HOME").unwrap_or_else(|| cache_home.join("ah").join("cargo-home"));
+                for base in [cargo_home, home.join(".cargo")] {
+                    for sub in CARGO_HOME_SHARED_SUBDIRS {
+                        dirs.push((*cache, base.join(sub)));
+                    }
+                }
+            }
+        }
+    }
+    let mut unique: Vec<(SharedBuildCache, PathBuf)> = Vec::new();
+    for (cache, dir) in dirs {
+        if !unique.iter().any(|(_, known)| *known == dir) {
+            unique.push((cache, dir));
+        }
+    }
+    unique
 }
 
 // The planner's inputs are POSIX paths (`/home/...`), which are not absolute
@@ -486,26 +708,292 @@ mod tests {
         assert!(!plan.allows_write(Path::new("/dev/shm/x")));
     }
 
-    /// Dynamic mode never seals the root, and of the static-mode measures
-    /// carries only the readonly list (and the IPC hiding, see
-    /// `every_posture_hides_session_ipc`).
-    #[test]
-    fn dynamic_mode_only_applies_readonly_paths() {
-        let inputs = PolicyInputs {
+    fn dynamic_inputs() -> PolicyInputs {
+        PolicyInputs {
             static_mode: false,
             readonly_paths: vec![p("/etc"), p("/usr"), p("/etc")],
+            home_layer_homes: vec![p("/home/u")],
+            ..static_inputs()
+        }
+    }
+
+    /// Dynamic mode seals the root like static mode (§5.4.3): writable are
+    /// the workspace, the home's layer, /proc and the private /tmp and
+    /// /dev/shm; everything outside the home is sealed. It carries no
+    /// static-mode overlays or hidden paths.
+    #[test]
+    fn dynamic_mode_seals_root_and_layers_the_home() {
+        let inputs = PolicyInputs {
             overlay_paths: vec![p("/home/u/.cache")],
             blacklist_paths: vec![p("/home/u/secret")],
-            ..static_inputs()
+            ..dynamic_inputs()
         };
         let plan = plan_write_policy(&inputs).unwrap();
-        assert!(!plan.seal_root);
+        assert!(plan.seal_root);
         assert_eq!(plan.readonly_paths, vec![p("/etc"), p("/usr")]);
         assert!(plan.overlays.is_empty());
         assert!(plan.hidden_paths.is_empty());
-        assert!(plan.writable.is_empty());
-        assert!(!plan.private_dev_shm);
-        assert!(plan.allows_write(Path::new("/home/u/x")));
+        assert_eq!(plan.home_layers, vec![p("/home/u")]);
+        assert_eq!(
+            plan.writable,
+            vec![
+                p("/home/u/proj"),
+                p("/home/u"),
+                p("/proc"),
+                p("/tmp"),
+                p("/dev/shm")
+            ]
+        );
+        assert!(plan.private_dev_shm);
+        for denied in ["/srv/x", "/var/tmp/x", "/opt/y", "/home/other/z", "/home/x"] {
+            assert!(!plan.allows_write(Path::new(denied)), "{denied}");
+        }
+    }
+
+    /// Without a layer directory there are no home layers: the home is
+    /// sealed with the rest of the tree (fail closed, the (a1) fallback).
+    #[test]
+    fn dynamic_mode_without_layer_seals_home() {
+        let inputs = PolicyInputs {
+            home_layer_homes: Vec::new(),
+            ..dynamic_inputs()
+        };
+        let plan = plan_write_policy(&inputs).unwrap();
+        assert!(plan.seal_root);
+        assert!(plan.home_layers.is_empty());
+        assert!(!plan.allows_write(Path::new("/home/u/.bashrc")));
+        assert!(plan.allows_write(Path::new("/home/u/proj/src")));
+    }
+
+    /// A home layer whose overlay did not mount is not re-opened: the host
+    /// home stays sealed rather than becoming writable on the host.
+    #[test]
+    fn unmounted_home_layer_is_not_reopened() {
+        let plan = plan_write_policy(&dynamic_inputs()).unwrap();
+        let reopened = plan.writable_after_overlays(&[], &[]);
+        assert!(!reopened.contains(&p("/home/u")));
+        assert!(reopened.contains(&p("/home/u/proj")));
+        let reopened = plan.writable_after_overlays(&[p("/home/u")], &[]);
+        assert!(reopened.contains(&p("/home/u")));
+        // The parts of a split home are re-opened; a layer outside every
+        // planned home is not.
+        let reopened = plan.writable_after_overlays(&[p("/home/u/a"), p("/srv/x")], &[]);
+        assert!(reopened.contains(&p("/home/u/a")));
+        assert!(!reopened.contains(&p("/home/u")));
+        assert!(!reopened.contains(&p("/srv/x")));
+    }
+
+    /// A home layer on or below a path the plan seals or hides is never
+    /// re-opened (the re-opening is recursive): a home that is itself a
+    /// read-only path, a split part below one, and a part that is a hidden
+    /// path are ignored. Control: another part of the same home is
+    /// re-opened, and so is the workspace.
+    #[test]
+    fn a_home_layer_on_a_sealed_or_hidden_path_is_not_reopened() {
+        let mut plan = plan_write_policy(&dynamic_inputs()).unwrap();
+        plan.readonly_paths.push(p("/home/u/ro"));
+        plan.hidden_paths.push(p("/home/u/.mozilla"));
+        let reopened = plan.writable_after_overlays(
+            &[
+                p("/home/u/a"),
+                p("/home/u/ro/sub"),
+                p("/home/u/ro"),
+                p("/home/u/.mozilla"),
+            ],
+            &[],
+        );
+        assert!(reopened.contains(&p("/home/u/a")), "control: {reopened:?}");
+        assert!(
+            reopened.contains(&p("/home/u/proj")),
+            "control: {reopened:?}"
+        );
+        for sealed in ["/home/u/ro/sub", "/home/u/ro", "/home/u/.mozilla"] {
+            assert!(
+                !reopened.contains(&p(sealed)),
+                "{sealed} re-opened: {reopened:?}"
+            );
+        }
+        let mut plan = plan_write_policy(&dynamic_inputs()).unwrap();
+        plan.readonly_paths.push(p("/home/u"));
+        let reopened = plan.writable_after_overlays(&[p("/home/u")], &[]);
+        assert!(
+            !reopened.contains(&p("/home/u")),
+            "a sealed home re-opened: {reopened:?}"
+        );
+    }
+
+    /// A private area the setup mounted (the private `/var/tmp`) is
+    /// re-opened; without it, it stays sealed.
+    #[test]
+    fn a_mounted_private_area_is_reopened() {
+        let plan = plan_write_policy(&dynamic_inputs()).unwrap();
+        assert!(!plan.writable.contains(&p("/var/tmp")));
+        let reopened = plan.writable_after_overlays(&[p("/home/u")], &[p("/var/tmp")]);
+        assert!(reopened.contains(&p("/var/tmp")));
+        assert!(reopened.contains(&p("/home/u")));
+        let without = plan.writable_after_overlays(&[p("/home/u")], &[]);
+        assert!(!without.contains(&p("/var/tmp")));
+        assert_eq!(reopened.len(), without.len() + 1);
+    }
+
+    /// The home-layer list keeps one layer per distinct outermost home and
+    /// drops `/`, homes in the private /tmp, nested homes and homes inside
+    /// a writable mount.
+    #[test]
+    fn home_layers_are_outermost_and_outside_grants() {
+        let inputs = PolicyInputs {
+            home_layer_homes: vec![
+                p("/home/u/inner"),
+                p("/home/u"),
+                p("/home/u"),
+                p("/"),
+                p("/tmp/standin"),
+                p("/home/u/proj/h"),
+                p("/srv/acct"),
+            ],
+            ..dynamic_inputs()
+        };
+        let plan = plan_write_policy(&inputs).unwrap();
+        assert_eq!(plan.home_layers, vec![p("/home/u"), p("/srv/acct")]);
+        // Without a private /tmp, a home there needs a layer of its own.
+        let inputs = PolicyInputs {
+            private_tmp: false,
+            home_layer_homes: vec![p("/tmp/standin")],
+            ..dynamic_inputs()
+        };
+        assert_eq!(
+            plan_write_policy(&inputs).unwrap().home_layers,
+            vec![p("/tmp/standin")]
+        );
+    }
+
+    /// A relative home is refused like any other relative input.
+    #[test]
+    fn home_layer_home_must_be_absolute() {
+        let inputs = PolicyInputs {
+            home_layer_homes: vec![p("home/u")],
+            ..dynamic_inputs()
+        };
+        assert!(plan_write_policy(&inputs).is_err());
+    }
+
+    /// With no host mount below it, the home is one layer.
+    #[test]
+    fn split_home_without_mounts_is_one_layer() {
+        let none = |_: &Path| -> Vec<PathBuf> { panic!("no listing needed") };
+        let parts = split_home_layer(Path::new("/home/u"), &[p("/home"), p("/")], &[], &none);
+        assert_eq!(parts.layers, vec![p("/home/u")]);
+        assert!(parts.kept_read_only.is_empty());
+    }
+
+    /// A host mount below the home splits the way down to it: the
+    /// directories on the way keep their own entries read-only, their
+    /// other subdirectories and the mount itself get layers, and a grant is
+    /// left out.
+    #[test]
+    fn split_home_around_a_host_mount() {
+        let tree = |dir: &Path| -> Vec<PathBuf> {
+            match dir.to_str().unwrap() {
+                "/home/u" => vec![p("/home/u/proj"), p("/home/u/data"), p("/home/u/.config")],
+                "/home/u/data" => vec![p("/home/u/data/mnt"), p("/home/u/data/notes")],
+                other => panic!("unexpected listing of {other}"),
+            }
+        };
+        let parts = split_home_layer(
+            Path::new("/home/u"),
+            &[p("/home/u/data/mnt"), p("/home")],
+            &[p("/home/u/proj")],
+            &tree,
+        );
+        assert_eq!(parts.kept_read_only, vec![p("/home/u"), p("/home/u/data")]);
+        assert_eq!(
+            parts.layers,
+            vec![
+                p("/home/u/.config"),
+                p("/home/u/data/mnt"),
+                p("/home/u/data/notes")
+            ]
+        );
+    }
+
+    /// A host mount with another one below it is itself split.
+    #[test]
+    fn split_home_nested_host_mounts() {
+        let tree = |dir: &Path| -> Vec<PathBuf> {
+            match dir.to_str().unwrap() {
+                "/h" => vec![p("/h/m")],
+                "/h/m" => vec![p("/h/m/n"), p("/h/m/o")],
+                other => panic!("unexpected listing of {other}"),
+            }
+        };
+        let parts = split_home_layer(Path::new("/h"), &[p("/h/m"), p("/h/m/n")], &[], &tree);
+        assert_eq!(parts.kept_read_only, vec![p("/h"), p("/h/m")]);
+        assert_eq!(parts.layers, vec![p("/h/m/n"), p("/h/m/o")]);
+    }
+
+    /// The shared caches are exactly the approved two: the dev shell's
+    /// build target and Cargo's registry and git directories; never
+    /// Cargo's `bin/` or its configuration.
+    #[test]
+    fn shared_build_caches_are_the_approved_list() {
+        assert_eq!(
+            SHARED_BUILD_CACHES,
+            &[
+                SharedBuildCache::DevShellBuildTarget,
+                SharedBuildCache::CargoRegistries
+            ]
+        );
+        assert_eq!(CARGO_HOME_SHARED_SUBDIRS, &["registry", "git"]);
+        assert_eq!(
+            CARGO_HOME_LOCK_FILES,
+            &[".package-cache", ".package-cache-mutate"]
+        );
+        let dirs: Vec<PathBuf> =
+            shared_build_cache_dirs(Path::new("/home/u"), Some("0123abcd0123abcd"), |_| None)
+                .into_iter()
+                .map(|(_, dir)| dir)
+                .collect();
+        assert_eq!(
+            dirs,
+            vec![
+                p("/home/u/.cache/ah/cargo-target/0123abcd0123abcd"),
+                p("/home/u/.cache/ah/cargo-home/registry"),
+                p("/home/u/.cache/ah/cargo-home/git"),
+                p("/home/u/.cargo/registry"),
+                p("/home/u/.cargo/git"),
+            ]
+        );
+    }
+
+    /// The launcher's variables take precedence; a relative or
+    /// non-normalized value is ignored, and a workspace id that is not a
+    /// plain token names no build target.
+    #[test]
+    fn shared_build_caches_follow_the_environment() {
+        let env = |key: &str| match key {
+            "CARGO_TARGET_DIR" => Some("/build/t".to_string()),
+            "CARGO_HOME" => Some("/c/h".to_string()),
+            "XDG_CACHE_HOME" => Some("relative/cache".to_string()),
+            _ => None,
+        };
+        let dirs = shared_build_cache_dirs(Path::new("/home/u"), Some("x"), env);
+        assert_eq!(
+            dirs[0],
+            (SharedBuildCache::DevShellBuildTarget, p("/build/t"))
+        );
+        let dirs: Vec<PathBuf> = dirs.into_iter().map(|(_, dir)| dir).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                p("/build/t"),
+                p("/c/h/registry"),
+                p("/c/h/git"),
+                p("/home/u/.cargo/registry"),
+                p("/home/u/.cargo/git"),
+            ]
+        );
+        let dirs = shared_build_cache_dirs(Path::new("/home/u"), Some("../x"), |_| None);
+        assert!(!dirs.iter().any(|(cache, _)| *cache == SharedBuildCache::DevShellBuildTarget));
     }
 
     /// Static mode hides the session runtime dirs and the system bus, and only
@@ -762,18 +1250,18 @@ mod tests {
             ..static_inputs()
         };
         let plan = plan_write_policy(&inputs).unwrap();
-        let reopened = plan.writable_after_overlays(&[p("/home/u/.cargo")]);
+        let reopened = plan.writable_after_overlays(&[p("/home/u/.cargo")], &[]);
         assert!(!reopened.contains(&p("/home/u/.cache")));
         assert!(reopened.contains(&p("/home/u/.cargo")));
         for kept in ["/home/u/proj", "/proc", "/tmp", "/dev/shm"] {
             assert!(reopened.contains(&p(kept)), "{kept} dropped");
         }
         assert_eq!(
-            plan.writable_after_overlays(&[]).len(),
+            plan.writable_after_overlays(&[], &[]).len(),
             plan.writable.len() - 2
         );
         assert_eq!(
-            plan.writable_after_overlays(&plan.overlays.clone()),
+            plan.writable_after_overlays(&plan.overlays.clone(), &[]),
             plan.writable
         );
     }

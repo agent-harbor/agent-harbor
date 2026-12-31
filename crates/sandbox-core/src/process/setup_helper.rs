@@ -615,6 +615,10 @@ impl ProcessManager {
             parent_to_child_read,
             workload_ld_preload,
         } = context;
+        // A sandbox with a home layer dies with its launcher, at both
+        // levels: its layer is removed when the launcher reaps this helper,
+        // or swept once the launcher is gone (§5.4.3).
+        let dies_with_parent = self.launch_options.die_with_parent || prepared.home_layer.is_some();
         // Validated by the parent before it forked.
         let args: Vec<CString> = match self
             .config
@@ -701,7 +705,7 @@ impl ProcessManager {
         // identity above clears the parent-death signal. If the
         // supervisor already died meanwhile, we were reparented and
         // the signal will never come: leave on our own.
-        if self.launch_options.die_with_parent {
+        if dies_with_parent {
             if let Err(e) = arm_parent_death_signal() {
                 abort_sandbox_setup(format_args!(
                     "Failed to arm the sandbox's parent-death signal: {}",
@@ -769,7 +773,7 @@ impl ProcessManager {
                     // namespace init, getppid() is 0 here, so there is
                     // no reparenting check; the supervisor's
                     // process-group kill covers the fork-to-prctl gap.
-                    if self.launch_options.die_with_parent {
+                    if dies_with_parent {
                         if let Err(e) = arm_parent_death_signal() {
                             abort_sandbox_setup(format_args!(
                                 "Failed to arm the sandbox init's parent-death signal: {}",
@@ -1024,7 +1028,7 @@ impl ProcessManager {
         // Re-arm the parent-death signal: the privilege drop above
         // (a credential change) clears it. It survives the execve
         // below because NO_NEW_PRIVS rules out setuid transitions.
-        if self.launch_options.die_with_parent {
+        if dies_with_parent {
             if let Err(e) = arm_parent_death_signal() {
                 abort_sandbox_setup(format_args!(
                     "Failed to re-arm the sandbox's parent-death signal: {}",
@@ -1343,6 +1347,7 @@ mod tests {
                 PathBuf::from("/ah"),
             ],
             copy_root_covers: vec![PathBuf::from("/tmp/ah-zfs-clones")],
+            ..PreparedLaunch::default()
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(

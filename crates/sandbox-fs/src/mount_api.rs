@@ -378,6 +378,72 @@ pub(crate) fn mounts_at_or_below(mountinfo: &str, path: &Path) -> Vec<(u64, Path
     mounts
 }
 
+/// The snapshot directories of the mounts in `mountinfo` (the contents of
+/// `/proc/self/mountinfo`): `<mount point>/.zfs` of every ZFS dataset, and
+/// `<mount point>/.snapshot` of every NFS and SMB mount (the snapshot
+/// directory NetApp-style servers present). Each lets any reader of the
+/// mount reach every snapshot of it by path, including copies of files the
+/// sandbox hides at their live path, whether or not the directory is listed
+/// (ZFS's `snapdir=hidden` only leaves it out of listings). Derived from the
+/// mount table alone: nothing is listed or opened here, since a look into a
+/// snapshot directory mounts the snapshot.
+pub fn snapshot_dirs_of_mounts(mountinfo: &str) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(raw) = head.split(' ').nth(4) else {
+            continue;
+        };
+        let Some(fstype) = tail.split(' ').next() else {
+            continue;
+        };
+        let name = match fstype {
+            "zfs" => ".zfs",
+            "nfs" | "nfs4" | "cifs" | "smb3" => ".snapshot",
+            _ => continue,
+        };
+        let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(raw)));
+        let dir = point.join(name);
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Every mount in `mountinfo` (the contents of `/proc/self/mountinfo`) as
+/// `(unescaped mount point, filesystem type)`, in the table's order, which
+/// is mount order: of the mounts stacked at one point, the topmost is last.
+pub fn mount_table(mountinfo: &str) -> Vec<(PathBuf, String)> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut out = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(raw), Some(fstype)) = (head.split(' ').nth(4), tail.split(' ').next()) else {
+            continue;
+        };
+        let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(raw)));
+        out.push((point, fstype.to_string()));
+    }
+    out
+}
+
+/// The filesystem type of the mount `path` lies on, given [`mount_table`]:
+/// the topmost mount at the longest mount point that contains `path`.
+pub fn filesystem_type_of(table: &[(PathBuf, String)], path: &Path) -> Option<String> {
+    table
+        .iter()
+        .enumerate()
+        .filter(|(_, (point, _))| path.starts_with(point))
+        .max_by_key(|(index, (point, _))| (point.components().count(), *index))
+        .map(|(_, (_, fstype))| fstype.clone())
+}
+
 /// Undo the octal escapes (`\ooo`) the kernel writes in mountinfo for a
 /// space, tab, newline or backslash (`show_mountinfo`, `mangle`).
 fn unescape_mountinfo(raw: &str) -> Vec<u8> {
@@ -678,7 +744,17 @@ pub fn mount_ephemeral_overlay(target: &Path, scratch: &Path, index: usize) -> R
     let work = scratch.join(format!("work{index}"));
     std::fs::create_dir_all(&upper)?;
     std::fs::create_dir_all(&work)?;
-    for p in [target, upper.as_path(), work.as_path()] {
+    mount_overlay_on_itself(target, &upper, &work)
+}
+
+/// Mount an overlay at `target` whose lower layer is `target` itself, with
+/// the given existing `upper` and `work` directories (one filesystem, not
+/// inside `target`). The overlay holds its own reference to the upper
+/// layer, so the directories' path may be hidden afterwards. `EINVAL` when
+/// a locked mount (one the sandbox's user namespace inherited) lies below
+/// `target`.
+pub fn mount_overlay_on_itself(target: &Path, upper: &Path, work: &Path) -> Result<()> {
+    for p in [target, upper, work] {
         // overlayfs splits its option string on ',' and ':'.
         if p.as_os_str().as_bytes().iter().any(|b| matches!(b, b',' | b':' | b'\\')) {
             return Err(Error::Overlay(format!(
@@ -718,6 +794,31 @@ pub fn detach(target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The snapshot directories: `.zfs` of each ZFS mount point once,
+    /// `.snapshot` of NFS and SMB mounts, none for other types, with
+    /// mountinfo's octal escapes undone.
+    #[test]
+    fn snapshot_dirs_come_from_the_mount_table_by_filesystem_type() {
+        let mountinfo = "\
+24 1 0:21 / / rw,relatime shared:1 - zfs zfs_root/root rw,xattr,posixacl
+25 24 0:22 / /home rw,relatime shared:2 - zfs zfs_root/home rw
+26 24 0:23 / /mnt/with\\040space rw - zfs pool/space rw
+27 24 0:24 / /proc rw,nosuid - proc proc rw
+28 24 0:25 / /net/share rw - nfs4 server:/export rw,vers=4.2
+29 24 0:26 / /tmp rw - tmpfs tmpfs rw
+30 25 0:22 / /home rw - zfs zfs_root/home rw
+";
+        assert_eq!(
+            super::snapshot_dirs_of_mounts(mountinfo),
+            vec![
+                PathBuf::from("/.zfs"),
+                PathBuf::from("/home/.zfs"),
+                PathBuf::from("/mnt/with space/.zfs"),
+                PathBuf::from("/net/share/.snapshot"),
+            ]
+        );
+    }
 
     /// The mounts a writable area's re-opening walks: at or below the area
     /// only, with their ids, outermost mount point first and stacked mounts

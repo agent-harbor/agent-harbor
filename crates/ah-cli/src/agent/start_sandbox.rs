@@ -65,9 +65,17 @@ impl AgentStartArgs {
     }
 
     /// The spec's writable paths (`--mount-rw`, `sandbox.rw-paths`), plus any
-    /// the launch added for itself.
+    /// the launch added for itself. In the Linux local sandbox a link among
+    /// them is the path it led to when [`Self::check_launch_places`] checked
+    /// them.
     pub(crate) fn sandbox_rw_paths(&self) -> Vec<PathBuf> {
-        self.sandbox_settings.rw_paths.iter().map(PathBuf::from).collect()
+        let paths: Vec<PathBuf> =
+            self.sandbox_settings.rw_paths.iter().map(PathBuf::from).collect();
+        #[cfg(target_os = "linux")]
+        if let Some(granted) = self.granted_paths.get() {
+            return granted.paths_for(&paths);
+        }
+        paths
     }
 
     /// The spec's copy-on-write overlay paths (only the Linux sandbox mounts
@@ -224,10 +232,19 @@ impl AgentStartArgs {
         if !self.sandboxed_locally() {
             return Ok(());
         }
+        // The one look at the links among the writable paths, before anything
+        // is checked (`Self::sandbox_rw_paths`).
+        let granted_paths = self.granted_paths.get_or_init(|| {
+            sandbox_core::process::granted_paths::GrantedPaths::resolve(
+                self.sandbox_settings.rw_paths.iter(),
+            )
+        });
         // The command can also start where this process is.
         let current = std::env::current_dir().context("Failed to get current directory")?;
         let working_dir = self.cwd.clone().unwrap_or_else(|| current.clone());
         let granted = [
+            // A link in a credential folder is refused for its name too.
+            granted_paths.links().iter().map(|(name, _)| name.to_path_buf()).collect(),
             self.sandbox_rw_paths(),
             self.sandbox_overlay_paths(),
             self.mount_ro.clone(),

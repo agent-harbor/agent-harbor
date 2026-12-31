@@ -8705,6 +8705,8 @@ async fn test_mcp_config_tilde_expansion() {
         proxy_note: None,
         agent_config_probed_version: Default::default(),
         agent_config_session_dir: Default::default(),
+        #[cfg(target_os = "linux")]
+        granted_paths: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -8867,6 +8869,8 @@ async fn test_mcp_config_absolute_path() {
         proxy_note: None,
         agent_config_probed_version: Default::default(),
         agent_config_session_dir: Default::default(),
+        #[cfg(target_os = "linux")]
+        granted_paths: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -12724,6 +12728,8 @@ fn vm_orch_test_args(
         proxy_note: None,
         agent_config_probed_version: Default::default(),
         agent_config_session_dir: Default::default(),
+        #[cfg(target_os = "linux")]
+        granted_paths: Default::default(),
         agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
@@ -20629,6 +20635,51 @@ mod own_session_dir_bind {
         let dir = sessions.join("own");
         std::fs::create_dir(&dir).expect("session dir");
         assert!(own_session_dir_bindable(&dir, None).is_err());
+    }
+}
+
+/// A host-home launch is refused when the agent's own directory lies in the
+/// state the sandbox hides, and only then.
+#[cfg(target_os = "linux")]
+mod agent_directory_place {
+    use super::state_root::agent_directory_in_state;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn test_a_directory_leading_into_the_state_is_found() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let home = scratch.path().join("home");
+        let root = home.join("ah");
+        let inside = root.join("claude");
+        std::fs::create_dir_all(&inside).expect("state dir");
+        let linked = home.join(".claude");
+        symlink(&inside, &linked).expect("agent link");
+        let own = home.join(".codex");
+        std::fs::create_dir(&own).expect("agent dir");
+        let state = [root.clone()];
+        let place = |dir: &std::path::Path, grants: &[std::path::PathBuf]| {
+            agent_directory_in_state(&[dir.to_path_buf()], &home, &state, grants)
+        };
+        let found = Some((linked.clone(), root.clone()));
+        assert_eq!(place(&linked, &[]), found);
+        // A missing directory would be created below the link.
+        let missing = linked.join("not-yet");
+        assert_eq!(place(&missing, &[]), Some((missing.clone(), root.clone())));
+        // A grant beside it, or one that holds the whole state, shows nothing
+        // of it.
+        assert_eq!(place(&linked, &[root.join("other"), home.clone()]), found);
+        assert_eq!(
+            place(&linked, std::slice::from_ref(&inside)),
+            None,
+            "granted"
+        );
+        assert_eq!(place(&own, &[]), None, "outside the state");
+        assert_eq!(place(&home.join(".gemini"), &[]), None, "missing, outside");
+        // The state root holds the home: it is not hidden whole.
+        assert_eq!(
+            agent_directory_in_state(&[linked], &home, &[scratch.path().to_path_buf()], &[]),
+            None
+        );
     }
 }
 

@@ -226,6 +226,7 @@ fn test_functions(source: &str) -> Vec<(String, String)> {
 #[serial_test::file_serial]
 fn test_sandbox_process_is_pid_1() {
     skip_in_ci!("PID namespace setup differs in CI runners");
+    let _user_env = ScratchUserEnv::new();
     // Shell script that checks the shell's own PID is 1 or 2. Any other value
     // means the PID namespace was not properly entered (e.g., the double-fork
     // pattern is missing or broken).
@@ -624,6 +625,7 @@ fn test_sandbox_environment_variables() {
 #[serial_test::file_serial]
 fn test_sandbox_tmp_isolation() {
     skip_in_ci!("tmpfs /tmp isolation requires host mount namespace support not available in CI");
+    let _user_env = ScratchUserEnv::new();
     use std::path::Path;
 
     // Generate a unique filename for this test
@@ -784,6 +786,598 @@ fn test_sandbox_secrets_protection() {
             );
         }
     }
+}
+
+thread_local! {
+    /// The stand-in account home a test launch on this thread uses
+    /// (`process::account_home_for_launch`); none unless a test sets one.
+    /// `Err` stands for a lookup that fails.
+    pub(crate) static TEST_ACCOUNT_HOME: std::cell::RefCell<
+        std::result::Result<Option<std::path::PathBuf>, ()>,
+    > = const { std::cell::RefCell::new(Ok(None)) };
+}
+
+/// Clears the stand-in account home when dropped.
+pub(crate) struct AccountHomeGuard;
+
+impl Drop for AccountHomeGuard {
+    fn drop(&mut self) {
+        TEST_ACCOUNT_HOME.with(|home| *home.borrow_mut() = Ok(None));
+    }
+}
+
+/// Launches on this thread take `home` as the account's own home (the
+/// password-database home) until the guard drops. Tests never plant
+/// anything in the real account's home.
+pub(crate) fn with_account_home(home: &std::path::Path) -> AccountHomeGuard {
+    TEST_ACCOUNT_HOME.with(|slot| *slot.borrow_mut() = Ok(Some(home.to_path_buf())));
+    AccountHomeGuard
+}
+
+/// On this thread the lookup of the account's own home fails until the guard
+/// drops.
+pub(crate) fn with_failing_account_lookup() -> AccountHomeGuard {
+    TEST_ACCOUNT_HOME.with(|slot| *slot.borrow_mut() = Err(()));
+    AccountHomeGuard
+}
+
+/// Run `script` with `sh -c` in a full sandbox (user, mount, PID, network
+/// namespaces), in `working_dir` when given.
+fn run_hidden_set_script(script: &str, working_dir: Option<&std::path::Path>) -> crate::Result<()> {
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+        working_dir: working_dir.map(|dir| dir.to_string_lossy().into_owned()),
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1()
+}
+
+/// A fixture directory under the workspace `target/` (never `/tmp`, which the
+/// sandbox's private `/tmp` would hide on its own and make a check vacuous).
+fn hidden_set_fixture() -> tempfile::TempDir {
+    let base = crate::scratch_user_env::fixture_base();
+    std::fs::create_dir_all(&base).expect("fixture base");
+    tempfile::tempdir_in(&base).expect("fixture dir")
+}
+
+/// The account's own home is hidden like `HOME` when the launcher runs with
+/// another `HOME` (a service, a test harness, a container): its credential
+/// directories, its Agent Harbor state root (hidden whole, with a stand-in
+/// device token in it) and the key store beside its user configuration.
+/// The stand-in account home is a fixture (`with_account_home`); a file
+/// beside the stand-ins, which nothing hides, must stay readable: the
+/// control that the workload ran and sees the fixture.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_the_account_home_when_home_is_another_directory() {
+    let _user_env = ScratchUserEnv::new();
+    let fixture = hidden_set_fixture();
+    let account = fixture.path().canonicalize().expect("canonical fixture").join("account");
+    let plant = |rel: &str, body: &str| {
+        let path = account.join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("stand-in dir");
+        std::fs::write(&path, body).expect("stand-in");
+        path
+    };
+    let control = plant("visible.txt", "CONTROL");
+    let ssh = plant(".ssh/id_standin", "STANDIN-KEY");
+    let token = plant(
+        ".local/state/agent-harbor/llm-proxy/standin/device-token.json",
+        "STANDIN-TOKEN",
+    );
+    let apikey = plant(".config/agent-harbor/keys/standin.apikey", "STANDIN-APIKEY");
+    let _account = with_account_home(&account);
+
+    let script = format!(
+        r#"
+        [ "$(cat '{control}')" = CONTROL ] || {{ echo "control not readable" >&2; exit 10; }}
+        if grep -q STANDIN-KEY '{ssh}' 2>/dev/null; then echo "account ~/.ssh visible" >&2; exit 11; fi
+        if grep -q STANDIN-TOKEN '{token}' 2>/dev/null; then echo "account state root visible" >&2; exit 12; fi
+        if grep -q STANDIN-APIKEY '{apikey}' 2>/dev/null; then echo "account key store visible" >&2; exit 13; fi
+        exit 0
+        "#,
+        control = control.display(),
+        ssh = ssh.display(),
+        token = token.display(),
+        apikey = apikey.display(),
+    );
+    let result = run_hidden_set_script(&script, None);
+    assert!(
+        result.is_ok(),
+        "the account's own home must be hidden like HOME: {result:?}"
+    );
+}
+
+/// A credential directory that is a symbolic link is covered at its target:
+/// the stand-in key is unreadable by the target's own path too.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_covers_a_linked_credential_directory_at_its_target() {
+    let user_env = ScratchUserEnv::new();
+    let fixture = hidden_set_fixture();
+    let root = fixture.path().canonicalize().expect("canonical fixture");
+    let real = root.join("real-gnupg");
+    std::fs::create_dir_all(&real).expect("link target");
+    std::fs::write(real.join("standin.key"), "STANDIN-GPG").expect("stand-in");
+    std::fs::write(root.join("visible.txt"), "CONTROL").expect("control");
+    std::os::unix::fs::symlink(&real, user_env.home().join(".gnupg")).expect("link");
+
+    let script = format!(
+        r#"
+        [ "$(cat '{root}/visible.txt')" = CONTROL ] || exit 10
+        if grep -q STANDIN-GPG '{real}/standin.key' 2>/dev/null; then exit 11; fi
+        if grep -q STANDIN-GPG "$HOME/.gnupg/standin.key" 2>/dev/null; then exit 12; fi
+        exit 0
+        "#,
+        root = root.display(),
+        real = real.display(),
+    );
+    let result = run_hidden_set_script(&script, None);
+    assert!(
+        result.is_ok(),
+        "a linked ~/.gnupg must be covered at its target: {result:?}"
+    );
+}
+
+/// A hidden path that is a dangling link, or a link loop, does not stop the
+/// session: it is logged and skipped (people keep dead links in their homes).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_starts_with_dangling_and_looping_hidden_links() {
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home();
+    std::os::unix::fs::symlink(home.join("no-such-target"), home.join(".ssh")).expect("dangling");
+    std::os::unix::fs::symlink(home.join(".kube"), home.join(".kube")).expect("loop");
+    let result = run_hidden_set_script("exit 0", None);
+    assert!(
+        result.is_ok(),
+        "a dangling or looping hidden link must not refuse the session: {result:?}"
+    );
+}
+
+/// A hidden path that links into the Nix store, readable by every user of
+/// the host anyway, is left in view: covering the store path would break
+/// every program that shares it. The store directory the link names must
+/// still list and run inside the session.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_leaves_a_nix_store_target_of_a_hidden_link_in_view() {
+    // The store directory of the `sh` the sandbox runs: on a host without a
+    // Nix store there is no such target, and nothing to check.
+    let Some(store_bin) = ["/run/current-system/sw/bin/sh", "/bin/sh"]
+        .iter()
+        .filter_map(|sh| std::fs::canonicalize(sh).ok())
+        .find(|sh| sh.starts_with("/nix/store/"))
+        .and_then(|sh| sh.parent().map(std::path::Path::to_path_buf))
+    else {
+        ci_skip_tracker::skip_void!("no Nix store on this host");
+    };
+    let user_env = ScratchUserEnv::new();
+    std::os::unix::fs::symlink(&store_bin, user_env.home().join(".docker")).expect("link");
+    let script = format!(
+        r#"
+        [ -x '{bin}/sh' ] || exit 10
+        [ "$(ls -A '{bin}' | wc -l)" -gt 0 ] || exit 11
+        exit 0
+        "#,
+        bin = store_bin.display(),
+    );
+    let result = run_hidden_set_script(&script, None);
+    assert!(
+        result.is_ok(),
+        "a hidden link into the Nix store must leave the store path in view: {result:?}"
+    );
+}
+
+/// Only a target in the Nix store is left in view by where it lies; any
+/// other target of a hidden link is covered by its real location, whatever
+/// its mode. A world-readable credential directory outside the store,
+/// linked as `~/.aws`, must be unreadable in the session by its own path,
+/// while a world-readable file beside it stays readable (the control).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_covers_a_world_readable_link_target_outside_the_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let user_env = ScratchUserEnv::new();
+    let fixture = hidden_set_fixture();
+    let base = fixture.path().canonicalize().expect("canonical fixture");
+    let public = base.join("public-aws");
+    std::fs::create_dir_all(&public).expect("dir");
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let standin = public.join("credentials");
+    std::fs::write(&standin, b"stand-in credentials\n").expect("stand-in");
+    std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let control = base.join("visible.txt");
+    std::fs::write(&control, b"visible\n").expect("control");
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    std::os::unix::fs::symlink(&public, user_env.home().join(".aws")).expect("link");
+    let script = format!(
+        r#"
+        [ -s '{control}' ] || exit 10
+        if [ -s '{standin}' ]; then exit 11; fi
+        if [ -s '{home}/.aws/credentials' ]; then exit 12; fi
+        exit 0
+        "#,
+        control = control.display(),
+        standin = standin.display(),
+        home = user_env.home().display(),
+    );
+    let result = run_hidden_set_script(&script, None);
+    assert!(
+        result.is_ok(),
+        "a world-readable link target outside the store must be hidden: {result:?}"
+    );
+}
+
+/// A hidden path of Agent Harbor's state that lies under a symbolic link and
+/// holds one of the launch's own grants starts: the grant is carried across
+/// the cover, as it is when no link is on the way, and is not refused as a
+/// "directory the session needs". `~/.agent-harbor` links to a directory
+/// outside `HOME` (a layout the spec names), `host-home-credentials/` in it
+/// is hidden, and the launch grants `host-home-credentials/proj` by its name
+/// in `HOME`. The grant stays readable and the rest of the hidden directory
+/// does not. Vacuity guard: the probe ran (`cd=ok`), and the host still
+/// reads both files.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_carries_a_grant_inside_a_linked_hidden_state_path() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_path_buf();
+    let fixture = tempfile::Builder::new().prefix("l").tempdir_in(&base).expect("fixture");
+    let linked_root = fixture.path().join("linked-root");
+    let creds = linked_root.join("host-home-credentials");
+    for (path, content) in [
+        (creds.join("proj").join("grant.txt"), "GRANT"),
+        (creds.join("other").join("secret.txt"), "OTHER"),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(&path, content).expect("fixture file");
+    }
+    std::os::unix::fs::symlink(&linked_root, home.join(".agent-harbor")).expect("link");
+    let hidden = home.join(".agent-harbor").join("host-home-credentials");
+    let grant = hidden.join("proj");
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let script = format!(
+        r#"
+        {{
+        if cd '{base}'; then echo cd=ok; else echo cd=failed; fi
+        echo "grant=$(cat '{grant}/grant.txt' 2>/dev/null)"
+        echo "other=$(cat '{hidden}/other/secret.txt' 2>/dev/null)"
+        echo "other_target=$(cat '{creds}/other/secret.txt' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        base = base.display(),
+        grant = grant.display(),
+        hidden = hidden.display(),
+        creds = creds.display(),
+        out = out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let grant_str = grant.to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![
+            (out_dir_str.clone(), out_dir_str),
+            (grant_str.clone(), grant_str),
+        ],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: vec![hidden.to_string_lossy().to_string()],
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .exec_as_pid1()
+        .unwrap_or_else(|e| {
+            panic!("a grant inside a linked hidden state path must not refuse the start: {e}")
+        });
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        value("cd").as_deref(),
+        Some("ok"),
+        "vacuity: the probe ran:\n{report}"
+    );
+    let expected = [("grant", "GRANT"), ("other", ""), ("other_target", "")];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(key).as_deref() != Some(*want))
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the grant must be carried and the rest covered:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    for (path, content) in [
+        (creds.join("proj").join("grant.txt"), "GRANT"),
+        (creds.join("other").join("secret.txt"), "OTHER"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("host read"),
+            content,
+            "the fixture is real on the host"
+        );
+    }
+}
+
+/// The same layout, with the grant named by the link's target
+/// (`<linked root>/host-home-credentials/proj`) instead of by its name in
+/// `HOME`: the cover mounts on the declared path and carries the grants
+/// below it by that name, so this grant would be covered without a word.
+/// The start is refused instead, naming the link (§5.2).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_refuses_a_grant_named_by_a_linked_hidden_state_paths_target() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_path_buf();
+    let fixture = tempfile::Builder::new().prefix("l").tempdir_in(&base).expect("fixture");
+    let linked_root = fixture.path().join("linked-root");
+    let creds = linked_root.join("host-home-credentials");
+    for (path, content) in [
+        (creds.join("proj").join("grant.txt"), "GRANT"),
+        (creds.join("other").join("secret.txt"), "OTHER"),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("fixture dir");
+        std::fs::write(&path, content).expect("fixture file");
+    }
+    std::os::unix::fs::symlink(&linked_root, home.join(".agent-harbor")).expect("link");
+    let hidden = home.join(".agent-harbor").join("host-home-credentials");
+    let grant = creds.join("proj");
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let script = format!(
+        r#"
+        {{
+        if cd '{base}'; then echo cd=ok; else echo cd=failed; fi
+        echo "grant=$(cat '{grant}/grant.txt' 2>/dev/null)"
+        echo "other=$(cat '{hidden}/other/secret.txt' 2>/dev/null)"
+        echo "other_target=$(cat '{creds}/other/secret.txt' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        base = base.display(),
+        grant = grant.display(),
+        hidden = hidden.display(),
+        creds = creds.display(),
+        out = out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let grant_str = grant.to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![
+            (out_dir_str.clone(), out_dir_str),
+            (grant_str.clone(), grant_str),
+        ],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: vec![hidden.to_string_lossy().to_string()],
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .exec_as_pid1();
+    let message = match result {
+        Ok(()) => panic!("a grant named by a linked hidden path's target must refuse the start"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        message.contains("refusing to start") && message.contains(".agent-harbor"),
+        "the refusal names the link: {message}"
+    );
+    // The probe never ran, and the host is unchanged.
+    assert!(!out.exists(), "the probe ran");
+    for (path, content) in [
+        (creds.join("proj").join("grant.txt"), "GRANT"),
+        (creds.join("other").join("secret.txt"), "OTHER"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("host read"),
+            content,
+            "the fixture is real on the host"
+        );
+    }
+}
+
+/// A hidden link to a directory the session needs, or to one containing it,
+/// refuses the start with a message naming the link, instead of covering
+/// that directory: the workspace, the home itself, a system directory.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_refuses_hidden_links_to_needed_directories() {
+    /// The link's target, from the home and the workspace.
+    type LinkTarget = dyn Fn(&std::path::Path, &std::path::Path) -> std::path::PathBuf;
+    let cases: [(&str, &LinkTarget); 3] = [
+        (".kube", &|_, workspace| workspace.to_path_buf()),
+        (".ssh", &|home, _| home.to_path_buf()),
+        (".aws", &|_, _| std::path::PathBuf::from("/etc")),
+    ];
+    for (name, target) in cases {
+        let user_env = ScratchUserEnv::new();
+        let fixture = hidden_set_fixture();
+        let workspace = fixture.path().canonicalize().expect("canonical fixture").join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let home = user_env.home().to_path_buf();
+        std::os::unix::fs::symlink(target(&home, &workspace), home.join(name)).expect("link");
+        let result = run_hidden_set_script("exit 0", Some(&workspace));
+        let message = match &result {
+            Ok(()) => panic!("a hidden {name} linked to a needed directory must refuse the start"),
+            Err(e) => e.to_string(),
+        };
+        // Where the target is a path the session shows, the check of the
+        // credential folders answers first. Both refusals name the link.
+        let refused =
+            message.contains("refusing to start") || message.contains("a sandbox cannot show");
+        assert!(
+            refused && message.contains(name),
+            "the refusal must name the link {name}: {message}"
+        );
+        std::fs::remove_file(home.join(name)).expect("remove link");
+    }
+}
+
+/// A ZFS snapshot of a dataset holds a copy of every file the sandbox hides
+/// at its live path, reachable at `<mount point>/.zfs/snapshot/<name>/...`
+/// even with `snapdir=hidden`. The dataset's `.zfs` must be unreachable in
+/// the session, while a file in the live dataset stays readable (the
+/// control).
+///
+/// It needs a ZFS dataset with a snapshot that holds a stand-in file, which
+/// only root can make, so it runs where the environment names them:
+/// `AH_TEST_ZFS_SNAPSHOT_STANDIN` (the stand-in's path through `.zfs`, under
+/// `<mount point>/.zfs/snapshot/<name>/`) and `AH_TEST_ZFS_LIVE_CONTROL` (a
+/// readable file in the live dataset). Without them it checks nothing.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_zfs_snapshot_directories() {
+    let (Some(standin), Some(control)) = (
+        std::env::var_os("AH_TEST_ZFS_SNAPSHOT_STANDIN"),
+        std::env::var_os("AH_TEST_ZFS_LIVE_CONTROL"),
+    ) else {
+        ci_skip_tracker::skip_void!("no ZFS stand-in named (AH_TEST_ZFS_SNAPSHOT_STANDIN)");
+    };
+    let standin = std::path::PathBuf::from(standin);
+    let control = std::path::PathBuf::from(control);
+    assert!(
+        standin.to_string_lossy().contains("/.zfs/snapshot/"),
+        "the stand-in must be named through a .zfs snapshot directory: {}",
+        standin.display()
+    );
+    let expected = std::fs::read_to_string(&standin).expect("the stand-in is readable on the host");
+    assert!(!expected.is_empty(), "the stand-in must not be empty");
+    let _user_env = ScratchUserEnv::new();
+    let script = format!(
+        r#"
+        [ -s '{control}' ] || {{ echo "control not readable" >&2; exit 10; }}
+        if [ -s '{standin}' ]; then echo "snapshot copy readable" >&2; exit 11; fi
+        zfs_dir='{zfs}'
+        if ls -A "$zfs_dir" 2>/dev/null | grep -q .; then echo ".zfs lists entries" >&2; exit 12; fi
+        exit 0
+        "#,
+        control = control.display(),
+        standin = standin.display(),
+        zfs = standin
+            .to_string_lossy()
+            .split("/.zfs/")
+            .next()
+            .map(|mount| format!("{mount}/.zfs"))
+            .unwrap_or_default(),
+    );
+    let result = run_hidden_set_script(&script, None);
+    assert!(
+        result.is_ok(),
+        "a ZFS snapshot directory must be hidden: {result:?}"
+    );
 }
 
 /// SDS1: Agent Harbor's own state is hidden inside the sandbox
@@ -3692,6 +4286,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
 #[serial_test::file_serial]
 fn test_sandbox_docker_socket_inaccessible() {
     skip_in_ci!("Docker socket environment differs in CI runners");
+    let _user_env = ScratchUserEnv::new();
     // Shell script: exit 0 if neither Docker socket path is a socket; exit 1 if either is.
     let check_script = r#"
         if [ -S /var/run/docker.sock ] || [ -S /run/docker.sock ]; then
@@ -3777,6 +4372,7 @@ fn test_sandbox_docker_socket_inaccessible() {
 #[serial_test::file_serial]
 fn test_sandbox_docker_socket_symlink_blocked() {
     skip_in_ci!("Docker socket environment differs in CI runners");
+    let _user_env = ScratchUserEnv::new();
     // Shell script: create a symlink to /var/run/docker.sock and check if it resolves
     // to a socket. If it does, the tmpfs overlay is not hiding the socket properly.
     let check_script = r#"
@@ -4873,4 +5469,475 @@ fn test_readonly_bind_mounts_fail_closed() {
             "{label}"
         );
     }
+}
+
+/// Run `script` in a dynamic-mode sandbox whose workspace is `workspace`,
+/// with a home layer under `layer_root` when one is given.
+fn run_dynamic_with_home_layer(
+    script: String,
+    workspace: &std::path::Path,
+    layer_root: Option<&std::path::Path>,
+) {
+    run_with_home_layer(script, workspace, layer_root, |_| {});
+}
+
+/// [`run_dynamic_with_home_layer`], with `adjust` applied to the
+/// filesystem configuration (static mode, another grant).
+fn run_with_home_layer(
+    script: String,
+    workspace: &std::path::Path,
+    layer_root: Option<&std::path::Path>,
+    adjust: impl FnOnce(&mut sandbox_fs::FilesystemConfig),
+) {
+    let ws = workspace.to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: Some(ws.clone()),
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let mut filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![(ws.clone(), ws.clone())],
+        working_dir: Some(ws),
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    adjust(&mut filesystem);
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .with_home_layer(
+            layer_root
+                .map(|root| crate::process::home_layer::HomeLayerConfig::new(root.to_path_buf())),
+        )
+        .exec_as_pid1()
+        .unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+}
+
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3 in a real
+/// sandbox: with a home layer, a write in `HOME` (an append, a new file, a
+/// symbolic link renamed away and a file put in its place) and in
+/// `/var/tmp` succeeds and reads back inside, and is gone from the host
+/// afterwards with the launch directory; the workspace keeps its write; a
+/// hidden path planted in the home stays hidden through the layer; the
+/// rest of the tree is sealed (`EROFS`, which the kernel reports before a
+/// permission check, so an unsealed root would say `EACCES`). Without a
+/// layer the same writes in `HOME` and `/var/tmp` fail read-only (the
+/// fallback), and the host is unchanged as well.
+#[test]
+fn test_sandbox_home_layer_discards_home_writes() {
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_path_buf();
+    let layer_parent = tempfile::Builder::new()
+        .prefix("ah-home-layer-")
+        .tempdir_in("/var/tmp")
+        .expect("layer root parent");
+    // The launch refuses a layer root whose parent is not `0700`
+    // (§5.4.3, "The layer directory"); the umask may have widened it.
+    std::fs::set_permissions(
+        layer_parent.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod layer root parent");
+    let layer_root = layer_parent.path().join("layers");
+    let outside = tempfile::Builder::new()
+        .prefix("ah-home-layer-outside-")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("outside dir");
+    let var_tmp_probe = format!("/var/tmp/ah-home-layer-probe-{}", std::process::id());
+    let _ = std::fs::remove_file(&var_tmp_probe);
+    // A hidden path planted in the home (§5.4.1): hidden after the layer.
+    std::fs::create_dir_all(home.join(".ssh")).expect("ssh dir");
+    std::fs::write(home.join(".ssh/id_probe"), "PLANTED-KEY\n").expect("planted key");
+    for with_layer in [true, false] {
+        std::fs::write(home.join(".bashrc"), "original\n").expect("bashrc");
+        std::fs::create_dir_all(home.join("dotfiles")).expect("dotfiles");
+        std::fs::write(home.join("dotfiles/zshrc"), "original\n").expect("zshrc");
+        let _ = std::fs::remove_file(home.join(".zshrc"));
+        std::os::unix::fs::symlink(home.join("dotfiles/zshrc"), home.join(".zshrc"))
+            .expect("zshrc link");
+        let workspace = tempfile::Builder::new()
+            .prefix("ws")
+            .tempdir_in(crate::scratch_user_env::fixture_base())
+            .expect("workspace");
+        let out = workspace.path().join("report.txt");
+        let script = format!(
+            "h='{h}'\n\
+             printf 'probe\\n' >> \"$h/.bashrc\" 2>/dev/null; echo bashrc=$?\n\
+             grep -q probe \"$h/.bashrc\" 2>/dev/null && echo bashrc_inside=seen\n\
+             mkdir -p \"$h/.config/systemd/user\" 2>/dev/null && printf x > \"$h/.config/systemd/user/probe.service\" 2>/dev/null; echo unit=$?\n\
+             mv \"$h/.zshrc\" \"$h/.zshrc.moved\" 2>/dev/null && printf probe > \"$h/.zshrc\" 2>/dev/null; echo zshrc=$?\n\
+             printf x > '{o}/planted' 2>/dev/null; echo outside=$?\n\
+             printf x > '{v}' 2>/dev/null && grep -q x '{v}' 2>/dev/null; echo vartmp=$?\n\
+             if mkdir /etc/ah-home-layer-probe 2>/tmp/etc.err; then echo etc=made; \
+             elif grep -qi 'read-only' /tmp/etc.err; then echo etc=erofs; else echo etc=other; fi\n\
+             if grep -q PLANTED \"$h/.ssh/id_probe\" 2>/dev/null; then echo ssh=read; else echo ssh=hidden; fi\n\
+             echo done=1\n",
+            h = home.display(),
+            o = outside.path().display(),
+            v = var_tmp_probe,
+        );
+        let script = format!("{{ {script} }} > '{out}' 2>&1", out = out.display());
+        run_dynamic_with_home_layer(
+            script,
+            workspace.path(),
+            with_layer.then_some(layer_root.as_path()),
+        );
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            value("done").as_deref(),
+            Some("1"),
+            "with_layer={with_layer}: {report}"
+        );
+        let expect_inside = if with_layer { "0" } else { "1" };
+        for key in ["bashrc", "unit", "zshrc", "vartmp"] {
+            let status = value(key).unwrap_or_default();
+            assert_eq!(
+                status == "0",
+                expect_inside == "0",
+                "with_layer={with_layer}: {key} exited {status:?} inside; report:\n{report}"
+            );
+        }
+        if with_layer {
+            assert_eq!(value("bashrc_inside").as_deref(), Some("seen"), "{report}");
+        }
+        assert_eq!(
+            value("etc").as_deref(),
+            Some("erofs"),
+            "the root is not sealed: {report}"
+        );
+        assert_eq!(
+            value("ssh").as_deref(),
+            Some("hidden"),
+            "a hidden path is readable: {report}"
+        );
+        assert!(
+            !std::path::Path::new(&var_tmp_probe).exists(),
+            "/var/tmp reached the host"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".bashrc")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".zshrc")).unwrap(),
+            "original\n"
+        );
+        assert!(std::fs::symlink_metadata(home.join(".zshrc")).unwrap().file_type().is_symlink());
+        assert!(!home.join(".zshrc.moved").exists());
+        assert!(!home.join(".config/systemd/user/probe.service").exists());
+        assert!(!outside.path().join("planted").exists());
+        // The workspace keeps its write: the report itself.
+        assert!(report.contains("done=1"));
+        if with_layer {
+            let left: Vec<_> = std::fs::read_dir(&layer_root)
+                .expect("layer root")
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            assert!(left.is_empty(), "the launch left its home layer: {left:?}");
+        }
+    }
+}
+
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3: a read-only
+/// path equal to a writable area stays read-only in dynamic mode (the seal
+/// re-opens the area, then seals the path again). Control: a file beside
+/// it, in another grant, is writable.
+#[test]
+fn test_dynamic_readonly_path_equal_to_an_area_stays_read_only() {
+    let _user_env = ScratchUserEnv::new();
+    let workspace = tempfile::Builder::new()
+        .prefix("ws")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("workspace");
+    let protected = tempfile::Builder::new()
+        .prefix("ro")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("protected dir");
+    let open = tempfile::Builder::new()
+        .prefix("rw")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("open dir");
+    let out = workspace.path().join("report.txt");
+    let script = format!(
+        "{{ printf x > '{p}/f' 2>/dev/null; echo protected=$?; \
+         printf x > '{o}/f' 2>/dev/null; echo open=$?; }} > '{out}' 2>&1",
+        p = protected.path().display(),
+        o = open.path().display(),
+        out = out.display(),
+    );
+    let protected_path = protected.path().to_string_lossy().to_string();
+    let open_path = open.path().to_string_lossy().to_string();
+    run_with_home_layer(script, workspace.path(), None, move |fs| {
+        fs.bind_mounts.push((protected_path.clone(), protected_path.clone()));
+        fs.bind_mounts.push((open_path.clone(), open_path));
+        fs.readonly_paths.push(protected_path);
+    });
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        report.contains("open=0"),
+        "control: the other grant is not writable: {report}"
+    );
+    assert!(
+        !report.contains("protected=0"),
+        "the read-only path was writable: {report}"
+    );
+    assert!(
+        !protected.path().join("f").exists(),
+        "the write reached the host"
+    );
+}
+
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3: a read-only path
+/// inside the workspace that holds a grant of its own stays read-only, the
+/// grant inside it stays writable, and a read-only path inside that grant,
+/// listed before the outer one, stays read-only. Control: the grant's write
+/// lands.
+#[test]
+fn test_dynamic_readonly_path_holding_a_grant_stays_read_only() {
+    let _user_env = ScratchUserEnv::new();
+    let workspace = tempfile::Builder::new()
+        .prefix("ws")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("workspace");
+    let protected = workspace.path().join("protected");
+    let grant = protected.join("open");
+    let inner = grant.join("inner");
+    std::fs::create_dir_all(&inner).expect("grant dir");
+    let out = workspace.path().join("report.txt");
+    let script = format!(
+        "{{ printf x > '{p}/f' 2>/dev/null; echo protected=$?; \
+         printf x > '{g}/f' 2>/dev/null; echo grant=$?; \
+         printf x > '{i}/f' 2>/dev/null; echo inner=$?; }} > '{out}' 2>&1",
+        p = protected.display(),
+        g = grant.display(),
+        i = inner.display(),
+        out = out.display(),
+    );
+    let protected_path = protected.to_string_lossy().to_string();
+    let grant_path = grant.to_string_lossy().to_string();
+    let inner_path = inner.to_string_lossy().to_string();
+    run_with_home_layer(script, workspace.path(), None, move |fs| {
+        fs.bind_mounts.push((grant_path.clone(), grant_path));
+        // The inner path first: the seal must not depend on the order.
+        fs.readonly_paths.push(inner_path);
+        fs.readonly_paths.push(protected_path);
+    });
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        report.contains("grant=0"),
+        "control: the grant is not writable: {report}"
+    );
+    assert!(
+        grant.join("f").exists(),
+        "control: the grant's write is not on the host"
+    );
+    assert!(
+        !report.contains("protected=0"),
+        "the read-only path was writable: {report}"
+    );
+    assert!(
+        report.contains("protected="),
+        "no report for the read-only path: {report}"
+    );
+    assert!(!protected.join("f").exists(), "the write reached the host");
+    assert!(
+        !report.contains("inner=0"),
+        "the read-only path inside the grant was writable: {report}"
+    );
+    assert!(
+        report.contains("inner="),
+        "no report for the inner read-only path: {report}"
+    );
+    assert!(
+        !inner.join("f").exists(),
+        "the inner write reached the host"
+    );
+}
+
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3: a read-only bind
+/// carried into the private `/var/tmp` cannot be moved away by renaming the
+/// directory above it, so the workload cannot put a directory of its own at
+/// its path. Control: a directory of the session's own in `/var/tmp` can be
+/// renamed.
+#[test]
+fn test_sandbox_home_layer_var_tmp_keeps_carried_mounts_in_place() {
+    let _user_env = ScratchUserEnv::new();
+    let workspace = tempfile::Builder::new()
+        .prefix("ws")
+        .tempdir_in(crate::scratch_user_env::fixture_base())
+        .expect("workspace");
+    let layer_parent = tempfile::Builder::new()
+        .prefix("ah-home-layer-")
+        .tempdir_in("/var/tmp")
+        .expect("layer root parent");
+    // The launch refuses a layer root whose parent is not `0700`
+    // (§5.4.3, "The layer directory"); the umask may have widened it.
+    std::fs::set_permissions(
+        layer_parent.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod layer root parent");
+    let layer_root = layer_parent.path().join("layers");
+    let base = tempfile::Builder::new()
+        .prefix("ah-carried-")
+        .tempdir_in("/var/tmp")
+        .expect("carried base");
+    let carried = base.path().join("sub/ro");
+    std::fs::create_dir_all(&carried).expect("carried dir");
+    let out = workspace.path().join("report.txt");
+    let script = format!(
+        "{{ mkdir /var/tmp/own-$$ && mv /var/tmp/own-$$ /var/tmp/own-$$-moved; echo own=$?; \
+         mv '{b}/sub' '{b}/moved' 2>/dev/null; echo moved=$?; \
+         test -d '{c}'; echo still=$?; \
+         printf x > '{c}/f' 2>/dev/null; echo ro=$?; }} > '{out}' 2>&1",
+        b = base.path().display(),
+        c = carried.display(),
+        out = out.display(),
+    );
+    let carried_path = carried.to_string_lossy().to_string();
+    run_with_home_layer(script, workspace.path(), Some(&layer_root), move |fs| {
+        fs.readonly_bind_mounts.push((carried_path.clone(), carried_path));
+    });
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        report.contains("own=0"),
+        "control: the private /var/tmp is not writable: {report}"
+    );
+    assert!(
+        !report.contains("moved=0"),
+        "the carried bind's parent was renamed: {report}"
+    );
+    assert!(
+        report.contains("still=0"),
+        "the carried bind is gone from its path: {report}"
+    );
+    assert!(
+        !report.contains("ro=0"),
+        "the carried read-only bind was writable: {report}"
+    );
+    assert!(!carried.join("f").exists(), "the write reached the host");
+}
+
+/// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3: the layer root
+/// is hidden in every sandbox, whether it lays a layer or not. In static
+/// mode it is an empty directory inside. In dynamic mode with a layer, and
+/// with the home inside a grant (no layer part, but a launch directory),
+/// the private `/var/tmp` covers it: the root is absent inside. Another
+/// live launch's layer is not swept, and is unreadable from inside.
+/// Control: the root holds entries on the host, and `ls` must succeed
+/// inside where it exists (an unreadable root would also show none).
+#[test]
+fn test_sandbox_home_layer_root_is_hidden() {
+    let user_env = ScratchUserEnv::new();
+    let home = user_env.home().to_string_lossy().to_string();
+    let layer_parent = tempfile::Builder::new()
+        .prefix("ah-home-layer-")
+        .tempdir_in("/var/tmp")
+        .expect("layer root parent");
+    let layer_root = layer_parent.path().join("layers");
+    // Another live launch's layer: its lock is held (here, by the test), so
+    // the launch below does not sweep it.
+    std::fs::create_dir_all(layer_root.join("other-0-0/0/upper")).expect("other layer");
+    std::fs::write(layer_root.join("other-0-0/0/upper/secret"), "x").expect("other file");
+    let other_lock = std::fs::File::create(layer_root.join("other-0-0/.lock")).expect("lock");
+    {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: flock(2) on a descriptor this test owns.
+        let rc = unsafe { nix::libc::flock(other_lock.as_raw_fd(), nix::libc::LOCK_EX) };
+        assert_eq!(rc, 0, "lock the other launch's layer");
+    }
+    std::fs::set_permissions(
+        layer_parent.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod layer root parent");
+    std::fs::set_permissions(
+        &layer_root,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod layer root");
+    assert!(
+        std::fs::read_dir(&layer_root).expect("list the root").count() > 0,
+        "control: the layer root is empty on the host, so an empty view inside proves nothing"
+    );
+    type Adjust = Box<dyn FnOnce(&mut sandbox_fs::FilesystemConfig)>;
+    let postures: [(&str, &str, Adjust); 3] = [
+        ("dynamic, with a layer", "entries=absent", Box::new(|_| {})),
+        ("static", "entries=0", Box::new(|fs| fs.static_mode = true)),
+        (
+            "dynamic, home granted",
+            "entries=absent",
+            Box::new(move |fs| fs.bind_mounts.push((home.clone(), home))),
+        ),
+    ];
+    for (posture, expected, adjust) in postures {
+        let workspace = tempfile::Builder::new()
+            .prefix("ws")
+            .tempdir_in(crate::scratch_user_env::fixture_base())
+            .expect("workspace");
+        let out = workspace.path().join("report.txt");
+        let script = format!(
+            "if [ ! -e '{root}' ]; then echo entries=absent; \
+             elif ls -A '{root}' > /tmp/listing 2>/dev/null; \
+             then echo entries=$(wc -l < /tmp/listing); else echo entries=unreadable; fi; \
+             if cat '{root}/other-0-0/0/upper/secret' 2>/dev/null; \
+             then echo other=read; else echo other=hidden; fi",
+            root = layer_root.display(),
+        );
+        let script = format!("{{ {script}; }} > '{out}' 2>&1", out = out.display());
+        run_with_home_layer(script, workspace.path(), Some(&layer_root), adjust);
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        assert!(
+            report.lines().any(|line| line.trim() == expected),
+            "{posture}: expected {expected} for the layer root inside: {report}"
+        );
+        assert!(
+            report.lines().any(|line| line.trim() == "other=hidden"),
+            "{posture}: another launch's layer is readable inside: {report}"
+        );
+        assert!(
+            layer_root.join("other-0-0/0/upper/secret").exists(),
+            "{posture}: a live launch's layer was swept"
+        );
+    }
+    drop(other_lock);
 }

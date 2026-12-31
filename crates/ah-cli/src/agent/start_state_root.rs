@@ -95,6 +95,79 @@ impl AgentStartArgs {
         }
         Ok(Some(root))
     }
+
+    /// Refuse a dynamic-mode launch with the host's home whose agent keeps
+    /// its configuration, login or state in a directory the sandbox keeps
+    /// from the session (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+    /// §5.4.3): the agent could read neither its login nor its prompt there,
+    /// and a login made in the session would be lost. Runs before the
+    /// launch writes anything for the agent. `state_root` is the managed
+    /// state root this launch resolved.
+    pub(super) fn check_agent_directories(
+        &self,
+        config: &AgentLaunchConfig,
+        state_root: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        if self.home_isolation.enabled()
+            || self.sandbox_mode() == crate::sandbox::SandboxModeArg::Static
+        {
+            return Ok(());
+        }
+        let Some(executor) = local_agent_executor(self.agent) else {
+            return Ok(());
+        };
+        let mut directories = agent_live_directories(executor.as_ref(), &config.home_dir);
+        directories.push(executor.state_dir(&config.home_dir));
+        let mut state =
+            crate::sandbox::agent_harbor_state_dirs(&|key: &str| std::env::var(key).ok());
+        state.extend(state_root.map(Path::to_path_buf));
+        let mut grants = self.sandbox_rw_paths();
+        grants.extend(self.directory_exposure.read_write.iter().cloned());
+        grants.push(config.working_dir.clone());
+        if let Some((directory, held_by)) =
+            agent_directory_in_state(&directories, &config.home_dir, &state, &grants)
+        {
+            anyhow::bail!(
+                "refusing to start the agent: its directory {} leads into {}, which holds Agent \
+                 Harbor's own state and is kept from a sandboxed session. Move the agent's \
+                 directory out of it, or launch without --home-isolation host",
+                directory.display(),
+                held_by.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The first of an agent's `directories` that is, or lies in, one of Agent
+/// Harbor's `state` directories, with that directory; every path is compared
+/// with its symbolic links resolved. A directory that does not exist counts
+/// where its nearest existing parent lies, since it would be created there.
+///
+/// Two cases are not reported, because the session sees the directory: a
+/// state directory that also holds `home` (its entries are hidden one by
+/// one), and a directory in one of the launch's `grants` inside the state
+/// directory (a grant is carried across the hiding).
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_directory_in_state(
+    directories: &[PathBuf],
+    home: &Path,
+    state: &[PathBuf],
+    grants: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = real(home);
+    let grants: Vec<PathBuf> = grants.iter().map(|grant| real(grant)).collect();
+    directories.iter().find_map(|directory| {
+        let target = directory.ancestors().find_map(|path| std::fs::canonicalize(path).ok())?;
+        let held_by = state.iter().find(|held_by| {
+            let root = real(held_by);
+            let granted =
+                grants.iter().any(|grant| grant.starts_with(&root) && target.starts_with(grant));
+            target.starts_with(&root) && !home.starts_with(&root) && !granted
+        })?;
+        Some((directory.clone(), held_by.clone()))
+    })
 }
 
 /// Refuse a managed home `home` that is not at its own place below the managed

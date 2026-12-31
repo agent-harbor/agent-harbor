@@ -181,6 +181,59 @@ view of the same history going forward.
   thirty days), on an open loopback proxy without `--client-auth` too;
   prepare a new session instead. At a provider, a session's requests use only
   the provider and key of that session.
+- **Linux sandboxes in the default (dynamic) mode keep your home as it was.**
+  `ah sandbox` and `ah agent start` (with `ah claude`, `ah codex` and the
+  other launchers) now write to the host only in the workspace, the paths you
+  name with `--mount-rw`, the agent's own directories and the shared build
+  caches (the dev shell's Cargo build target and Cargo's registries, so Rust
+  builds stay warm). Every other write in your home succeeds inside the
+  session and is discarded when it ends, and a write outside the home fails
+  with "read-only file system". Inside a session you therefore lose, at its
+  end: `git config --global`, `cargo install`, `pip install --user`,
+  `npm install -g` into the home, shell history, editor state, and changes to
+  other repositories or dotfiles in your home. To keep a directory, pass
+  `--mount-rw <PATH>` when you start the session. When a session ends, the
+  launch prints how many files it discarded and names the first few. A
+  session's `/var/tmp` is private too, and is gone when it ends. A session
+  resumed in a new launch starts without the earlier session's discarded
+  writes. In a worktree made with `git worktree add` whose repository lies in
+  your home, you can commit in the session, and the commits come back to the
+  repository when it ends. The worktree's branch moves when the commits
+  extend it and nothing changed it meanwhile; otherwise, and for commits on
+  the branch the session ends on when that is another one, they are kept
+  under `refs/ah/kept/`, and the launch prints the one command that takes
+  them. Commits that can neither come back nor be kept there stay in the
+  session's throwaway layer, which is then not removed: the launch names it
+  and prints the command that shows them, and two later launches try again.
+  When a launch is killed while it takes commits back, the worktree's
+  `index.lock` may stay: remove it, then run `git reset` in the worktree if
+  the branch has moved. Commits on a branch the session left before it ended do not come
+  back. Nothing else in the repository's metadata (hooks, configuration,
+  other branches, the staging area) comes back. Where they cannot come back
+  (for example a repository outside your home, or no throwaway layer), commits
+  there fail with "read-only file system" unless you pass `--mount-rw` on that
+  directory, as the launch tells you. When a directory below your home is a mount of its
+  own (another dataset, a bind mount), the files directly in the directories
+  above it stay read-only (a `~/.bashrc` at the top of such a home cannot be
+  written), and the launch names them. A session's discarded writes may take
+  up to 16 GiB; at that size, or when the disk runs low, its writes there
+  fail with "read-only file system" and the session goes on. On a host where
+  the throwaway layer cannot be set up (for example a home on a network
+  filesystem, or on a FUSE filesystem such as sshfs or rclone), writes in the home fail with "read-only file system" instead,
+  and the launch says which paths and why. A launch refuses to start when the
+  directory for the throwaway layer (`/var/tmp/agent-harbor-<uid>`) is a
+  symbolic link, belongs to another user or is open to others; the error says
+  how to repair it. A socket of another program in your home (for example an
+  SSH agent's) does not answer inside a session, unless you pass `--mount-rw`
+  on the directory that holds it. A launch also refuses to start, in either mode, when the
+  workspace or a `--mount-rw` path holds that directory (for example
+  `--mount-rw /var/tmp` or `--mount-rw /var`); grant a directory below it
+  instead. A shared build cache that holds it or lies in it is not shared, with a warning.
+  With `--home-isolation host`, a launch refuses to start when the agent's own
+  directory leads into Agent Harbor's state (for example `~/.claude` linked
+  into `$AH_HOME`), which a session cannot see; the error names both.
+  See
+  [Local Sandboxing on Linux § 5.4.3](specs/Sandboxing/Local-Sandboxing-on-Linux.md#543-dynamicmode-write-policy-the-home-layer-statusapproved).
 - **Run at startup is now a setting.** Installing Agent Harbor registers the
   per-user startup service. That service starts the daemon at login only
   when `daemon.autostart` is `true` (`ah server autostart enable`), and

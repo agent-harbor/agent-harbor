@@ -74,7 +74,9 @@ Code and its MCP client, git and the filesystem are real.
 
 ROOT. --root must NOT be under /tmp: the sandbox mounts a private /tmp, so a
 marker written there would never reach the host and the start of a planted
-server would go unseen. The socket directory is a short one under /tmp (Unix
+server would go unseen. The markers directory below it is granted to the
+session (rw-paths): in the dynamic posture nothing else outside the workspace
+reaches the host. The socket directory is a short one under /tmp (Unix
 socket paths are limited to 108 bytes).
 
 Exit 0: every assertion held. 1: an assertion failed. 2: a prerequisite is
@@ -430,12 +432,14 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
             "llmProvider": {"apiStyle": "anthropic", "baseUrl": "${PROVIDER_URL}", "apiKey": "scripted-provider",
                             "model": MODEL_NAME},
             "output": {"format": "text", "flavor": "native", "nonInteractive": True},
-            # The dynamic posture: the host stays writable where file permissions
-            # allow, so a planted server that starts can leave its marker. Nesting
+            # The dynamic posture, with the markers directory granted: elsewhere
+            # a write outside the workspace is discarded or refused, so a planted
+            # server that starts could not leave its marker on the host. Nesting
             # stays at the local defaults: containers = false and vm = false had no
             # effect in a Linux local sandbox and are refused there
             # (sandbox_field_not_enforced, Sandbox-Spec.md § Backend admission).
-            "sandbox": {"allow-network": False, "allow-escape": False, "allow-kvm": False},
+            "sandbox": {"allow-network": False, "allow-escape": False, "allow-kvm": False,
+                        "rw-paths": [str(markers.parent)]},
             "extensions": {"with": [EXTENSION]},
         }
         if case == "allowlisted":

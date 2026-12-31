@@ -11,6 +11,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use ah_domain_types::agent_harbor_state::homes_to_hide_in;
+
 use super::ProcessManager;
 use crate::Result;
 use crate::error::Error;
@@ -26,12 +28,19 @@ pub const HOME_CREDENTIAL_FOLDERS: &[&str] = &[
 ];
 
 /// The home folders whose credential folders a sandbox hides: this process's
-/// `HOME`. Every check of a launch asks here, so a further home is added in
-/// this list alone.
-#[must_use]
-pub fn credential_homes() -> Vec<PathBuf> {
-    let homes = [std::env::var_os("HOME").map(PathBuf::from)];
-    homes.into_iter().flatten().filter(|home| home.is_absolute()).collect()
+/// `HOME`, and the account's own home when that is another directory
+/// ([`homes_to_hide_in`]). Every check of a launch asks here, so a further
+/// home is added in that list alone.
+///
+/// # Errors
+///
+/// When the account's own home cannot be looked up: the launch is refused.
+pub fn credential_homes() -> Result<Vec<PathBuf>> {
+    let account_home = super::account_home_for_launch()?;
+    Ok(homes_to_hide_in(
+        &|key| std::env::var_os(key),
+        account_home.as_deref(),
+    ))
 }
 
 /// The credential folders of `homes`, whether they exist or not.
@@ -197,6 +206,86 @@ mod tests {
             };
             prepared(ProcessConfig::default(), fs)
         });
+    }
+
+    /// The folders of the account's own home count when `HOME` is another
+    /// directory: a launch that works in one, or is given one, is refused.
+    #[test]
+    #[serial_test::file_serial]
+    fn a_credential_folder_of_the_accounts_own_home_is_refused_beside_another_home() {
+        let user = ScratchUserEnv::new();
+        let scratch = tempfile::tempdir().expect("scratch folder");
+        let account = scratch.path().canonicalize().expect("resolve the scratch folder");
+        let _account = crate::tests::with_account_home(&account);
+        assert_eq!(
+            credential_homes().expect("both homes"),
+            [user.home().to_path_buf(), account.clone()],
+            "both homes, HOME first"
+        );
+        let launches = |place: &Path| {
+            let named = text(place);
+            let working = ProcessConfig {
+                working_dir: Some(named.clone()),
+                ..ProcessConfig::default()
+            };
+            let writable = sandbox_fs::FilesystemConfig {
+                bind_mounts: vec![(named.clone(), named.clone())],
+                ..sandbox_fs::FilesystemConfig::default()
+            };
+            let read_only = sandbox_fs::FilesystemConfig {
+                readonly_paths: vec![named.clone()],
+                ..sandbox_fs::FilesystemConfig::default()
+            };
+            let overlay = sandbox_fs::FilesystemConfig {
+                overlay_paths: vec![named],
+                ..sandbox_fs::FilesystemConfig::default()
+            };
+            [
+                (
+                    "working directory",
+                    prepared(working, sandbox_fs::FilesystemConfig::default()),
+                ),
+                ("writable", prepared(ProcessConfig::default(), writable)),
+                ("read-only", prepared(ProcessConfig::default(), read_only)),
+                ("overlay", prepared(ProcessConfig::default(), overlay)),
+            ]
+        };
+        let ordinary = account.join("work");
+        std::fs::create_dir_all(&ordinary).expect("ordinary folder");
+        for (way, said) in launches(&ordinary) {
+            said.unwrap_or_else(|error| {
+                panic!("{way}: an ordinary folder must be accepted: {error}");
+            });
+        }
+        for folder in HOME_CREDENTIAL_FOLDERS {
+            let place = account.join(folder);
+            std::fs::create_dir_all(&place).expect("credential folder");
+            for (way, said) in launches(&place) {
+                let said = said.err().unwrap_or_default();
+                assert!(
+                    said.contains("it is or lies in the credential folder"),
+                    "{way}: {folder} of the account's home must be refused, got {said:?}"
+                );
+            }
+        }
+    }
+
+    /// A launch is refused when the account's home cannot be looked up, and
+    /// not when the account has no entry.
+    #[test]
+    #[serial_test::file_serial]
+    fn a_failed_account_lookup_refuses_the_launch() {
+        let _user = ScratchUserEnv::new();
+        let launch = || {
+            prepared(
+                ProcessConfig::default(),
+                sandbox_fs::FilesystemConfig::default(),
+            )
+        };
+        launch().expect("an account without an entry");
+        let _failing = crate::tests::with_failing_account_lookup();
+        let said = launch().expect_err("a failed lookup");
+        assert!(said.contains("the account's own home"), "{said}");
     }
 
     /// Either side can be a link: the named place, or the folder in the home.

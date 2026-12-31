@@ -121,7 +121,7 @@ pub(crate) fn check_entered_view(view: &BranchView) -> Result<()> {
 ///
 /// When the launch is refused, naming the path and the folder.
 pub(crate) fn refuse_credential_folders(working_dirs: &[&Path], granted: &[PathBuf]) -> Result<()> {
-    let homes = credential_homes();
+    let homes = credential_homes()?;
     for path in working_dirs.iter().copied().chain(granted.iter().map(PathBuf::as_path)) {
         let name = std::path::absolute(path)?;
         // One that cannot be resolved cannot be entered or mounted either:
@@ -182,7 +182,7 @@ fn copy_refusal(source: &Path) -> Result<Option<anyhow::Error>> {
             place.display()
         )));
     }
-    let homes = credential_homes();
+    let homes = credential_homes()?;
     let lookup = |key: &str| std::env::var_os(key);
     let daemon_dir = daemon_database_dir(StatePlatform::Linux, &lookup, None);
     let state = linux_state_roots_to_hide(&lookup, daemon_dir.as_deref());

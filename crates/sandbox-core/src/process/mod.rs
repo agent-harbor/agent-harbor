@@ -66,6 +66,13 @@ mod copy_roots;
 /// place for a launch to work in or be given.
 pub mod credential_folders;
 mod fs_policy;
+/// A linked worktree's commits come back from the home layer
+/// (Local-Sandboxing-on-Linux §5.4.3, "A linked Git worktree").
+pub mod git_take_back;
+/// The writable paths of a launch, with their links resolved once.
+pub mod granted_paths;
+/// The dynamic-mode home layer (Local-Sandboxing-on-Linux §5.4.3).
+pub mod home_layer;
 /// The setup helper's part of a nested-sandbox cgroup delegation.
 mod nested_cgroup;
 pub use nested_cgroup::NestedCgroupPlacement;
@@ -88,6 +95,8 @@ mod pinned;
 mod setup_helper;
 /// Delivery of the setup helper's `tracing` events to the supervisor.
 mod setup_log;
+/// Covers the snapshot directories a later bind shows again.
+mod snapshot_cover_again;
 /// Captured, asynchronously supervised execution: [`SandboxedChild`].
 mod supervised;
 /// Setuid host helpers the launcher runs outside the sandbox (`newuidmap`,
@@ -225,6 +234,9 @@ struct LaunchOptions {
     /// `ah_domain_types::ZFS_CLONE_MOUNT_ROOT` (see
     /// [`ProcessManager::with_snapshot_copy_root`]).
     snapshot_copy_roots: Vec<std::path::PathBuf>,
+    /// The paths the launch is given to write to, resolved before they were
+    /// checked (see [`ProcessManager::with_granted_paths`]).
+    granted_paths: granted_paths::GrantedPaths,
     /// The session's own copy that the launcher grants at its own path (see
     /// [`ProcessManager::with_own_snapshot_copy`]).
     own_snapshot_copy: Option<std::path::PathBuf>,
@@ -240,6 +252,9 @@ struct LaunchOptions {
     /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
     /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
     nested_cgroup: Option<NestedCgroupPlacement>,
+    /// Give a dynamic-mode sandbox a throwaway layer over its homes (see
+    /// [`ProcessManager::with_home_layer`]); `None` seals them read-only.
+    home_layer: Option<home_layer::HomeLayerConfig>,
 }
 
 /// The seccomp program a launch installs on its workload.
@@ -275,6 +290,22 @@ struct PreparedLaunch {
     /// which it covers (see [`ProcessManager::plan_copy_root_covers`]).
     /// Empty for a launch without the full sandbox mount tree.
     copy_root_covers: Vec<std::path::PathBuf>,
+    /// The account's own home (`ah_domain_types::agent_harbor_state::account_home`),
+    /// looked up in the parent: inside the sandbox's user namespace the
+    /// effective user is no longer the account's. The setup helper hides
+    /// the paths under it as well as those under `HOME`.
+    account_home: Option<std::path::PathBuf>,
+    /// The state roots under the account's own home, when that is not
+    /// `HOME`, that exist
+    /// (`ah_domain_types::agent_harbor_state::account_home_state_roots_to_hide`):
+    /// hidden whole like [`Self::state_roots`], but never created.
+    account_state_roots: Vec<std::path::PathBuf>,
+    /// This launch's home layer, created in the parent (see
+    /// [`home_layer::HomeLayerSession`]); `None` when the homes are sealed.
+    home_layer: Option<home_layer::PreparedHomeLayer>,
+    /// The layer roots every sandbox with its own mount tree hides, whether
+    /// it lays a layer or not (§5.4.3): this launch's and the default one.
+    home_layer_roots: Vec<std::path::PathBuf>,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -315,6 +346,8 @@ pub(crate) struct LaunchedSandbox {
     slirp: Option<std::process::Child>,
     /// The forwarder of the setup helper's `tracing` events, if it started.
     setup_log: Option<setup_log::SetupLogForwarder>,
+    /// The launch's home layer directory, removed once the sandbox is reaped.
+    home_layer: Option<home_layer::HomeLayerSession>,
 }
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
@@ -988,6 +1021,95 @@ pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The account's own home for a launch: the password-database entry of the
+/// effective user. A failed lookup refuses the launch
+/// (`ah_domain_types::agent_harbor_state::account_home_for_launch`).
+#[cfg(not(test))]
+fn account_home_for_launch() -> Result<Option<std::path::PathBuf>> {
+    Ok(ah_domain_types::agent_harbor_state::account_home_for_launch()?)
+}
+
+/// This crate's unit tests only: the stand-in account home a test set
+/// (`crate::tests::with_account_home`), else none, so that no test launch
+/// depends on the real account's home or plants anything in it.
+#[cfg(test)]
+fn account_home_for_launch() -> Result<Option<std::path::PathBuf>> {
+    crate::tests::TEST_ACCOUNT_HOME.with(|home| {
+        home.borrow().clone().map_err(|()| {
+            Error::Execution("the account's own home cannot be looked up (planted)".to_string())
+        })
+    })
+}
+
+/// Whether and where `declared`, one path of a hidden set, is covered, with
+/// symbolic links resolved
+/// (`ah_domain_types::agent_harbor_state::resolve_hide_entry`): `None` when
+/// nothing is to be covered, an error when the path is a link to a directory
+/// the session needs (`keep`, or a system directory). The callers mount on
+/// `declared` itself, which `mount(2)` follows to the target returned here.
+///
+/// - A path with no link on the way is covered itself.
+/// - A path that resolves through a link is covered at its target, so the
+///   target is hidden by every name it has.
+/// - A link that resolves nowhere (dangling, a loop) is logged and skipped:
+///   a mount cannot cover it, and it leads to nothing.
+/// - A target in the Nix store, which every user of the host may read
+///   anyway, is left in view (logged at debug level): covering a store path
+///   breaks the programs that share it.
+fn cover_target(
+    declared: &std::path::Path,
+    keep: &[std::path::PathBuf],
+) -> Result<Option<std::path::PathBuf>> {
+    cover_of(ah_domain_types::agent_harbor_state::resolve_hide_entry(
+        declared, keep,
+    ))
+}
+
+/// What [`cover_target`] says about one resolved entry of a hidden set.
+fn cover_of(
+    entry: ah_domain_types::agent_harbor_state::HideEntry,
+) -> Result<Option<std::path::PathBuf>> {
+    use ah_domain_types::agent_harbor_state::HideEntry;
+    match entry {
+        HideEntry::Absent => Ok(None),
+        HideEntry::Plain(path) => Ok(Some(path)),
+        HideEntry::OwnEntry { path, target } => {
+            debug!(
+                path = %path.display(),
+                target = %target.display(),
+                "hidden path leads through a symbolic link to a place that is hidden by its own \
+                 path: covered there"
+            );
+            Ok(None)
+        }
+        HideEntry::Target { path, target } => {
+            debug!(
+                path = %path.display(),
+                target = %target.display(),
+                "hidden path resolves through a symbolic link: covering its target"
+            );
+            Ok(Some(target))
+        }
+        HideEntry::Dangling(path) => {
+            warn!(
+                path = %path.display(),
+                "hidden path is a symbolic link that resolves nowhere (dangling or a loop): \
+                 nothing to cover"
+            );
+            Ok(None)
+        }
+        HideEntry::WorldReadable { path, target } => {
+            debug!(
+                path = %path.display(),
+                target = %target.display(),
+                "hidden path resolves into the Nix store, readable by every user: left in view"
+            );
+            Ok(None)
+        }
+        HideEntry::Refused(why) => Err(Error::Config(why)),
+    }
+}
+
 /// The environment a sandboxed workload is exec'd with, assembled in the
 /// setup helper as a plain value and passed to `execve`.
 ///
@@ -1625,6 +1747,17 @@ impl ProcessManager {
         self
     }
 
+    /// Name the paths of the filesystem configuration's `bind_mounts` that the
+    /// launcher resolved before it checked them. The launch is refused when
+    /// one was replaced by a link since. A link that led to one keeps its name
+    /// in the sandbox, also where the folder around it is covered, and leads
+    /// to the path that was checked
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3).
+    pub fn with_granted_paths(mut self, granted: granted_paths::GrantedPaths) -> Self {
+        self.launch_options.granted_paths = granted;
+        self
+    }
+
     /// Name `copy`, a folder in a folder of workspace copies that the
     /// launcher grants at its own path, as the session's own copy: a launch
     /// inside a branch view that keeps its copy visible at the provider's
@@ -1760,6 +1893,159 @@ impl ProcessManager {
     pub fn with_pinned_bind(mut self, dir: &PinnedDirectory) -> Self {
         self.launch_options.pinned_binds.push(pinned::PinnedBind::new(dir));
         self
+    }
+
+    /// Give a dynamic-mode sandbox a throwaway layer over `HOME` and the
+    /// account's own home, kept in a launch directory under `config.root`
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3). Without it,
+    /// or when the layer cannot be set up, a dynamic-mode sandbox keeps its
+    /// homes read-only outside its writable areas. Ignored in static mode
+    /// and outside the full sandbox mount tree.
+    pub fn with_home_layer(mut self, config: Option<home_layer::HomeLayerConfig>) -> Self {
+        self.launch_options.home_layer = config;
+        self
+    }
+
+    /// Create this launch's home layer directory, in the parent, when the
+    /// launch is a dynamic-mode sandbox with a mount namespace. `None` when
+    /// the launch needs none or cannot get one; the latter is reported, and
+    /// its homes are then sealed.
+    fn open_home_layer(
+        &self,
+        prepared: &mut PreparedLaunch,
+    ) -> Result<Option<home_layer::HomeLayerSession>> {
+        let mount_ns = self.namespace_config.as_ref().is_some_and(|c| c.mount_ns);
+        if mount_ns && self.mount_namespace_scope == MountNamespaceScope::Sandbox {
+            // Made now, so that this sandbox hides it before a later launch
+            // lays a layer there (§5.4.3, "The layer directory"). A launch
+            // that lays its layer there refuses below when it is unusable.
+            if let Err(why) = home_layer::create_default_root() {
+                warn!(%why, "the default home layer root is unusable");
+            }
+            prepared.home_layer_roots =
+                home_layer::roots_to_hide(self.launch_options.home_layer.as_ref());
+            // A grant at or below a root would be carried across its hide,
+            // with the other sessions' layers in it: refused.
+            let grants = home_layer::with_resolved(self.sandbox_mount_targets());
+            let roots = home_layer::with_resolved(prepared.home_layer_roots.clone());
+            if let Some((grant, root)) = grants.iter().find_map(|grant| {
+                roots.iter().find(|root| grant.starts_with(root)).map(|root| (grant, root))
+            }) {
+                return Err(Error::Execution(format!(
+                    "{} lies in the home layer root {}, which holds other sessions' layers; \
+                     grant a directory outside it",
+                    grant.display(),
+                    root.display()
+                )));
+            }
+            // A writable grant, or the workspace, at or above a root lets the
+            // session rename the root's directories and put a launch
+            // directory of its own there, which a later launch would act on
+            // outside any sandbox: refused too. These are the writable mounts
+            // of the plan (`sandbox_fs::policy`): the working directory and
+            // the read-write binds, and the overlay's targets.
+            let mut writable: Vec<std::path::PathBuf> = self
+                .filesystem_config
+                .as_ref()
+                .map(|fs| {
+                    fs.bind_mounts
+                        .iter()
+                        .map(|(_, target)| std::path::PathBuf::from(target))
+                        .chain(
+                            fs.working_dir
+                                .as_ref()
+                                .or(self.config.working_dir.as_ref())
+                                .map(std::path::PathBuf::from),
+                        )
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(overlay) = &self.config.agentharborfs_overlay {
+                writable.extend(
+                    overlay
+                        .bind_target
+                        .as_ref()
+                        .or(self.config.working_dir.as_ref())
+                        .map(std::path::PathBuf::from),
+                );
+                writable.extend(overlay.carried_host_paths.iter().map(std::path::PathBuf::from));
+            }
+            writable.retain(|path| path.is_absolute());
+            let writable = home_layer::with_resolved(writable);
+            if let Some((grant, root)) = writable.iter().find_map(|grant| {
+                roots.iter().find(|root| root.starts_with(grant)).map(|root| (grant, root))
+            }) {
+                return Err(Error::Execution(format!(
+                    "{} is writable in the sandbox and holds the home layer root {}, where \
+                     other launches keep their layers; grant a directory below it that does not \
+                     hold that root",
+                    grant.display(),
+                    root.display()
+                )));
+            }
+        }
+        let Some(fs) = self.filesystem_config.as_ref() else {
+            return Ok(None);
+        };
+        if fs.static_mode || self.mount_namespace_scope != MountNamespaceScope::Sandbox || !mount_ns
+        {
+            return Ok(None);
+        }
+        // Resolved, as the kernel resolves a mount target: the layers, the
+        // host mounts and the grants are compared in that form (§5.4.3).
+        let mut homes: Vec<std::path::PathBuf> = Vec::new();
+        for home in ah_domain_types::agent_harbor_state::homes_to_hide_in(
+            &|key| std::env::var_os(key),
+            prepared.account_home.as_deref(),
+        ) {
+            let home = fs_policy::resolved(&home);
+            // A home `/` gets no layer (the root holds the layer root); it
+            // is sealed, and the other homes keep theirs.
+            if home.parent().is_some() && !homes.contains(&home) {
+                homes.push(home);
+            }
+        }
+        let Some(config) = self.launch_options.home_layer.as_ref() else {
+            debug!(?homes, "no home layer requested; the homes stay read-only");
+            return Ok(None);
+        };
+        // Without its own PID namespace a process of the sandbox could
+        // outlive it, and still write in the layer while it is removed.
+        if !self.namespace_config.as_ref().is_some_and(|c| c.pid_ns) {
+            home_layer::report_no_layer(&homes, "the sandbox has no PID namespace of its own");
+            if let Some(worktree) = config.worktree.as_ref() {
+                git_take_back::report_worktree(worktree, Some("the session has no home layer"));
+            }
+            return Ok(None);
+        }
+        let mut grants = self.sandbox_mount_targets();
+        grants.extend(
+            fs.working_dir
+                .as_deref()
+                .or(self.config.working_dir.as_deref())
+                .map(std::path::PathBuf::from),
+        );
+        match home_layer::HomeLayerSession::open(config, &homes, &grants) {
+            Ok(mut session) => {
+                home_layer::report_split_homes(&homes, &grants);
+                // A linked worktree's commits come back from the layer, or
+                // its metadata stays read-only (§5.4.3).
+                if let Some(worktree) = config.worktree.as_ref() {
+                    let armed = session.arm_take_back(worktree, &grants);
+                    git_take_back::report_worktree(worktree, armed.err().as_deref());
+                }
+                prepared.home_layer = Some(session.prepared().clone());
+                Ok(Some(session))
+            }
+            Err(home_layer::OpenFailure::NoLayer(why)) => {
+                home_layer::report_no_layer(&homes, &why);
+                if let Some(worktree) = config.worktree.as_ref() {
+                    git_take_back::report_worktree(worktree, Some("the session has no home layer"));
+                }
+                Ok(None)
+            }
+            Err(home_layer::OpenFailure::Refuse(why)) => Err(Error::Execution(why)),
+        }
     }
 
     /// The pinned bind whose target is `path`, if any.
@@ -1929,6 +2215,9 @@ impl ProcessManager {
             let _ = slirp.wait();
         }
 
+        // The sandbox has exited: its home layer goes with it.
+        drop(launched.home_layer);
+
         result
     }
 
@@ -2035,7 +2324,7 @@ impl ProcessManager {
         if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
-            self.refuse_credential_folders(&credential_folders::credential_homes())?;
+            self.refuse_credential_folders(&credential_folders::credential_homes()?)?;
             prepared.copy_root_covers = self.plan_copy_root_covers()?;
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
             let state_root = self.launch_options.agent_harbor_state_root.as_deref();
@@ -2069,6 +2358,24 @@ impl ProcessManager {
                     prepared.state_roots.push(root.to_path_buf());
                 }
             }
+            prepared.account_home = account_home_for_launch()?;
+            prepared.account_state_roots =
+                ah_domain_types::agent_harbor_state::account_home_state_roots_to_hide(
+                    &|key| std::env::var_os(key),
+                    prepared.account_home.as_deref(),
+                );
+            // A link in a hidden set that resolves to a directory the
+            // session needs refuses the launch here, in the caller, with the
+            // link named (the setup helper checks again).
+            self.refuse_links_to_needed_directories(
+                &|key| std::env::var_os(key),
+                prepared.account_home.as_deref(),
+                prepared
+                    .protected_config
+                    .daemon_step_up_factors
+                    .as_deref()
+                    .and_then(std::path::Path::parent),
+            )?;
         }
 
         Ok(prepared)
@@ -2167,7 +2474,10 @@ impl ProcessManager {
             )));
         }
 
-        let prepared = self.prepare_launch()?;
+        let mut prepared = self.prepare_launch()?;
+        // Created before the fork and removed when the sandbox is reaped,
+        // or when this launch fails before that (`Drop`).
+        let mut home_layer_session = self.open_home_layer(&mut prepared)?;
         // This crate's unit tests only: a test launch must not create the
         // paths below in the real user's home (see the guard's doc).
         #[cfg(test)]
@@ -2620,10 +2930,14 @@ impl ProcessManager {
                     )));
                 }
 
+                if let Some(session) = home_layer_session.as_mut() {
+                    session.watch(child);
+                }
                 Ok(LaunchedSandbox {
                     child,
                     slirp: slirp_child,
                     setup_log,
+                    home_layer: home_layer_session,
                 })
             }
             Ok(nix::unistd::ForkResult::Child) => {
@@ -3058,6 +3372,15 @@ impl ProcessManager {
         let snapshots_seen_before =
             self.list_btrfs_snapshots(host.uid, host.gid, home.as_deref())?;
 
+        // The host mounts, before the sandbox mounts anything: a home layer
+        // is split around them (every one is locked in this user namespace,
+        // and the kernel lays no overlay above a locked mount).
+        let host_mounts = if prepared.home_layer.is_some() {
+            home_layer::host_mount_table()?
+        } else {
+            Vec::new()
+        };
+
         // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
         // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
         // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
@@ -3093,7 +3416,11 @@ impl ProcessManager {
 
         // Decide the write policy up front so invalid inputs abort the launch
         // before any further mount is made (fail closed).
-        let plan = self.write_plan(host.uid, child_env.get("XDG_RUNTIME_DIR"))?;
+        let plan = self.write_plan(
+            host.uid,
+            child_env.get("XDG_RUNTIME_DIR"),
+            prepared.home_layer.as_ref(),
+        )?;
 
         // Mount the private /tmp. The sandbox's own mounts under the host /tmp
         // (workspace bind, snapshot mounts, AgentHarborFS branch view,
@@ -3105,10 +3432,12 @@ impl ProcessManager {
             debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
 
-        // Static mode: private /dev/shm, then the ephemeral copy-on-write
-        // overlays. Overlays go BEFORE anything below is hidden: an overlay's
-        // lower layer ignores submounts, so mounting one over an ancestor of a
-        // hidden path afterwards would re-expose that path.
+        // Private /dev/shm (both postures with a private /tmp), then the
+        // ephemeral copy-on-write overlays (static mode) and the home layers
+        // (dynamic mode, §5.4.3). Overlays go BEFORE anything below is
+        // hidden: an overlay's lower layer ignores submounts, so mounting one
+        // over an ancestor of a hidden path afterwards would re-expose that
+        // path.
         // The minimal /dev replaces the host's before /dev/shm is mounted
         // in it (a tmpfs on /dev would cover an earlier /dev/shm).
         if self.launch_options.minimal_dev {
@@ -3116,11 +3445,38 @@ impl ProcessManager {
         }
         self.mount_private_dev_shm(&plan)?;
         let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
+        // The home layers are writable areas for the seal, not mounts the
+        // hides carry: a hide in a home covers its layer like any
+        // directory, also where a split home has a part at the hidden path
+        // itself (a `~/.mozilla` beside a host mount, §5.4.3). (A planned
+        // home is in `plan.writable`, which the state-root hides carry, so
+        // a home strictly inside a state root stays reachable there, as the
+        // workload's `HOME` does anyway.)
+        let mut laid_layers = self.mount_home_layers(
+            &plan,
+            prepared.home_layer.as_ref(),
+            &host_mounts,
+            home_layer::launcher_ids(host.uid, host.gid),
+        )?;
+        self.hide_home_layer_roots(
+            &prepared.home_layer_roots,
+            home_layer::launcher_ids(host.uid, host.gid),
+        )?;
+        // The private `/var/tmp` comes after the roots are hidden, and
+        // covers the host's `/var/tmp` with the default root in it.
+        if let Some(laid) = laid_layers.as_mut() {
+            self.mount_private_var_tmp(&plan, laid)?;
+            laid.record();
+        }
+        let (home_layers, private_areas): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) =
+            laid_layers
+                .map(|laid| (laid.writable_areas(), laid.private_areas()))
+                .unwrap_or_default();
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
         // sandbox from accessing secrets that might exist on the host.
-        self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
+        self.hide_sensitive_paths(child_env, prepared.account_home.as_deref())?;
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
         // the vault (`Sensitive-Data-Sources.md` § "Session availability"),
@@ -3128,13 +3484,8 @@ impl ProcessManager {
         // stores (SDS9) and the person's browser profiles, whose cookie
         // stores hold the signed-in WebUI's session cookie
         // (`ah_domain_types::browser_stores`).
-        let carried_endpoints = self.hide_agent_harbor_state(
-            child_env,
-            &prepared.protected_config,
-            &prepared.state_roots,
-            &plan,
-            &mounted_overlays,
-        )?;
+        let carried_endpoints =
+            self.hide_agent_harbor_state(child_env, prepared, &plan, &mounted_overlays)?;
 
         // The folders of workspace copies (a ZFS clone holds the whole dataset
         // it was made of) are covered wherever this view shows them, after the
@@ -3146,6 +3497,11 @@ impl ProcessManager {
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
         // false, /dev/fuse is also hidden.
         self.hide_prohibited_devices()?;
+
+        // Hide the snapshot directories of the mounted ZFS datasets (and
+        // NFS/SMB snapshot directories): every snapshot of a dataset holds a
+        // copy of the files hidden above, reachable by path.
+        self.hide_snapshot_directories(&mounted_overlays)?;
 
         // Bind-mount user identity files from the host into the sandbox.
         // This implements devcontainer-like behavior similar to:
@@ -3402,7 +3758,9 @@ impl ProcessManager {
         // Anything mounted after sealing keeps its own flags, so a later
         // step must mount read-only or mean the exception it makes.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
-        self.apply_sealing(&plan, &mounted_overlays, &carried_endpoints)?;
+        let writable_overlays = [mounted_overlays.as_slice(), home_layers.as_slice()].concat();
+        let carried = &carried_endpoints;
+        self.apply_sealing(&plan, &writable_overlays, &private_areas, carried)?;
         // The one exception: Agent Harbor's configuration is sealed after
         // everything else, so that no writable area re-opened above (a
         // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
@@ -3417,6 +3775,7 @@ impl ProcessManager {
 
         // The last mount steps, so that no bind above can show a snapshot
         // without its cover. The covers are read-only on their own.
+        snapshot_cover_again::cover_snapshot_dirs_shown_again(host.uid, host.gid)?;
         self.hide_zfs_snapshot_dirs(host.uid, host.gid, &plan)?;
         self.hide_btrfs_snapshots(host.uid, host.gid, &snapshots_seen_before, home.as_deref())?;
 
@@ -3487,7 +3846,10 @@ impl ProcessManager {
     /// Hide sensitive directories by mounting empty tmpfs filesystems over them.
     ///
     /// This prevents processes inside the sandbox from accessing secrets that might
-    /// exist on the host filesystem. The following paths are protected:
+    /// exist on the host filesystem. The following paths are protected
+    /// ([`credential_folders::HOME_CREDENTIAL_FOLDERS`]), under `HOME` and under the account's own
+    /// home when that is another directory
+    /// (`ah_domain_types::agent_harbor_state::homes_to_hide_in`):
     /// - `~/.ssh` - SSH private keys and known_hosts
     /// - `~/.gnupg` - GPG keys
     /// - `~/.aws` - AWS credentials
@@ -3497,49 +3859,54 @@ impl ProcessManager {
     ///
     /// For each path that exists, we mount an empty tmpfs over it. This makes the
     /// directory appear empty from inside the sandbox while preserving the original
-    /// contents on the host.
+    /// contents on the host. A path that resolves through a symbolic link is
+    /// covered at its target, with the limits of
+    /// `ah_domain_types::agent_harbor_state::resolve_hide_entry`.
     ///
-    /// `home` is the caller's `HOME`, taken from the workload's starting
-    /// environment (see [`ChildEnv`]).
-    fn hide_sensitive_paths(&self, home: Option<std::ffi::OsString>) -> Result<()> {
-        use std::path::Path;
+    /// `child_env` is the workload's starting environment (see [`ChildEnv`]);
+    /// `account_home` the account's own home, looked up before forking.
+    fn hide_sensitive_paths(
+        &self,
+        child_env: &ChildEnv,
+        account_home: Option<&std::path::Path>,
+    ) -> Result<()> {
+        use ah_domain_types::agent_harbor_state::homes_to_hide_in;
 
-        let Some(home) = home.and_then(|h| h.into_string().ok()) else {
-            debug!("HOME not set, skipping sensitive path protection");
+        let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
+        let homes = homes_to_hide_in(&lookup, account_home);
+        if homes.is_empty() {
+            debug!("no home to hide sensitive paths in");
             return Ok(());
-        };
-
-        // List of sensitive directories relative to home
-        // These contain credentials, keys, and other secrets that should not
-        // be accessible inside the sandbox
-        let sensitive_paths = credential_folders::HOME_CREDENTIAL_FOLDERS;
+        }
+        let keep = self.directories_a_session_needs(&homes, true);
 
         let mut protected_count = 0;
-        for rel_path in sensitive_paths {
-            let full_path = format!("{}/{}", home, rel_path);
-            let path = Path::new(&full_path);
-
-            // Only protect paths that exist
-            if !path.exists() {
-                continue;
-            }
-
-            // Mount an empty tmpfs over the sensitive directory
-            // This makes it appear empty from inside the sandbox
-            match mount(
-                Some("tmpfs"),
-                full_path.as_str(),
-                Some("tmpfs"),
-                MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-                Some("size=1k,mode=0700"),
-            ) {
-                Ok(()) => {
-                    debug!("Protected sensitive path: {}", full_path);
-                    protected_count += 1;
+        for home in &homes {
+            for rel_path in credential_folders::HOME_CREDENTIAL_FOLDERS {
+                let path = home.join(rel_path);
+                // Skip or refuse by the link rules; the mount goes on the
+                // path as declared, which `mount(2)` follows to the target.
+                if cover_target(&path, &keep)?.is_none() {
+                    continue;
                 }
-                Err(e) => {
-                    // Not a fatal error - some paths might fail if they're not directories
-                    debug!("Could not protect {}: {} (non-fatal)", full_path, e);
+
+                // Mount an empty tmpfs over the sensitive directory
+                // This makes it appear empty from inside the sandbox
+                match mount(
+                    Some("tmpfs"),
+                    &path,
+                    Some("tmpfs"),
+                    MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+                    Some("size=1k,mode=0700"),
+                ) {
+                    Ok(()) => {
+                        debug!("Protected sensitive path: {}", path.display());
+                        protected_count += 1;
+                    }
+                    Err(e) => {
+                        // Not a fatal error - some paths might fail if they're not directories
+                        debug!("Could not protect {}: {} (non-fatal)", path.display(), e);
+                    }
                 }
             }
         }
@@ -3548,6 +3915,106 @@ impl ProcessManager {
             debug!("Protected {} sensitive directories", protected_count);
         }
 
+        Ok(())
+    }
+
+    /// The directories a session cannot run without, which a hidden link
+    /// must not resolve to: the homes the sensitive paths are resolved in
+    /// and the working directory, and with `grants` the sandbox's own bind
+    /// mounts too (the workspace, the launch's grants). A hide that carries
+    /// those mounts across its cover (Agent Harbor's sensitive state,
+    /// [`Self::hide_agent_harbor_state`]) passes `grants = false`, so a
+    /// grant inside a linked hidden path is carried, as it is when no link
+    /// is on the way; a hide that does not carry them (the credential
+    /// directories) refuses instead of covering a grant.
+    fn directories_a_session_needs(
+        &self,
+        homes: &[std::path::PathBuf],
+        grants: bool,
+    ) -> Vec<std::path::PathBuf> {
+        let mut keep: Vec<std::path::PathBuf> = homes.to_vec();
+        keep.extend(self.config.working_dir.iter().map(std::path::PathBuf::from));
+        if grants {
+            keep.extend(self.sandbox_mount_targets());
+        }
+        keep
+    }
+
+    /// [`cover_target`] for `declared`, a hidden path of Agent Harbor's state
+    /// in `set`, all that is hidden with it. It must not cover through a link
+    /// `base` (the session's directories, without the grants) or a grant that
+    /// does not lie below `declared` by name. The cover mounts on `declared`
+    /// and carries the grants below it by that name; a grant named by the
+    /// link's target instead is not carried, so it refuses the launch rather
+    /// than being covered without a word. When `set` also holds the target's
+    /// own path, the target is covered there with that grant carried, and
+    /// `declared` needs no cover (`None`).
+    fn cover_target_in_set(
+        &self,
+        declared: &std::path::Path,
+        base: &[std::path::PathBuf],
+        set: &[std::path::PathBuf],
+    ) -> Result<Option<std::path::PathBuf>> {
+        let grants: Vec<std::path::PathBuf> = self
+            .sandbox_mount_targets()
+            .into_iter()
+            .filter(|grant| !grant.starts_with(declared))
+            .collect();
+        cover_of(
+            ah_domain_types::agent_harbor_state::resolve_hide_entry_in_set(
+                declared, base, &grants, set,
+            ),
+        )
+    }
+
+    /// Refuse a launch whose hidden sets hold a symbolic link that resolves
+    /// to a directory the session needs, or to one containing it (the
+    /// workspace, a home, a system directory): covering it would take that
+    /// directory away. Runs in the parent, with the environment the setup
+    /// helper inherits, so the refusal names the link in the caller's error.
+    fn refuse_links_to_needed_directories(
+        &self,
+        env: ah_domain_types::agent_harbor_state::EnvLookup<'_>,
+        account_home: Option<&std::path::Path>,
+        daemon_dir: Option<&std::path::Path>,
+    ) -> Result<()> {
+        use ah_domain_types::agent_harbor_state::{
+            StatePlatform, agent_harbor_sensitive_paths_for_homes, daemon_endpoints_of_state_root,
+            entries_of_state_root, homes_to_hide_in,
+        };
+        let homes = homes_to_hide_in(env, account_home);
+        let keep = self.directories_a_session_needs(&homes, true);
+        for path in credential_folders::credential_folders(&homes) {
+            cover_target(&path, &keep)?;
+        }
+        // Agent Harbor's own state, the state of the launch's daemon and the
+        // launch's own hidden paths (`FilesystemConfig::hidden_paths`), as
+        // the setup helper hides them (`Self::hide_agent_harbor_state`):
+        // carrying the launch's grants below each hidden path by name.
+        let mut paths =
+            agent_harbor_sensitive_paths_for_homes(StatePlatform::Linux, env, account_home);
+        if let Some(daemon_dir) = daemon_dir {
+            for entry in entries_of_state_root(daemon_dir).chain(daemon_endpoints_of_state_root(
+                StatePlatform::Linux,
+                daemon_dir,
+            )) {
+                if !paths.contains(&entry) {
+                    paths.push(entry);
+                }
+            }
+        }
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for hidden in &fs.hidden_paths {
+                let hidden = std::path::PathBuf::from(hidden);
+                if hidden.is_absolute() && !paths.contains(&hidden) {
+                    paths.push(hidden);
+                }
+            }
+        }
+        let base = self.directories_a_session_needs(&homes, false);
+        for path in &paths {
+            self.cover_target_in_set(path, &base, &paths)?;
+        }
         Ok(())
     }
 
@@ -3582,15 +4049,16 @@ impl ProcessManager {
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,
-        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
-        state_roots: &[std::path::PathBuf],
+        prepared: &PreparedLaunch,
         plan: &sandbox_fs::policy::WritePlan,
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<Vec<std::path::PathBuf>> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host, daemon_endpoints_of_state_root,
-            entries_of_state_root,
+            StatePlatform, agent_harbor_sensitive_paths_for_homes, daemon_endpoints_of_state_root,
+            entries_of_state_root, homes_to_hide_in,
         };
+        let protected = &prepared.protected_config;
+        let account_home = prepared.account_home.as_deref();
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
         // The user's HOME, from which the roots were resolved, and the HOME
         // the workload runs with: the launch's own value when it sets one
@@ -3605,8 +4073,16 @@ impl ProcessManager {
             .find(|(key, _)| key == "HOME")
             .map(|(_, home)| std::path::Path::new(home.as_str()))
             .or(user_home);
+        // The account's own home's roots, when it is not `HOME`, are hidden
+        // whole with the others (they exist; the launcher never creates them).
+        let mut roots = prepared.state_roots.clone();
+        for root in &prepared.account_state_roots {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
         let (hidden_roots, carried_endpoints) = self.hide_state_roots_whole(
-            state_roots,
+            &roots,
             user_home,
             workload_home,
             plan,
@@ -3614,13 +4090,21 @@ impl ProcessManager {
             mounted_overlays,
         )?;
         self.hide_agent_dirs_of_visible_roots(
-            state_roots,
+            &roots,
             &hidden_roots,
             [user_home, workload_home],
             plan,
             mounted_overlays,
         )?;
-        let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        // The set for `HOME` and again for the account's own home
+        // (specs/Sandboxing/Local-Sandboxing-on-Linux.md § 5.2).
+        let mut paths =
+            agent_harbor_sensitive_paths_for_homes(StatePlatform::Linux, &lookup, account_home);
+        // The grants below a hidden path by name are carried across its
+        // cover, so a linked hidden path that holds one is covered, not
+        // refused (`Self::cover_target_in_set`).
+        let keep_base =
+            self.directories_a_session_needs(&homes_to_hide_in(&lookup, account_home), false);
         // The state of the daemon this launch belongs to, as the launcher
         // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
         // workload's environment may not name that daemon, because
@@ -3662,7 +4146,17 @@ impl ProcessManager {
         let mut hidden = 0usize;
         // The places covered in this loop, with their links resolved.
         let mut covered = std::collections::HashSet::new();
-        for path in &paths {
+        for declared in &paths {
+            // A link is covered at its target, with the limits of
+            // `cover_target`; a link to a directory the session needs
+            // refuses the launch (the parent checked this first).
+            // The mount goes on the path as declared, which `mount(2)`
+            // follows to the target, so the sandbox's own mounts below it
+            // are found and carried by the name the launch gave them.
+            if self.cover_target_in_set(declared, &keep_base, &paths)?.is_none() {
+                continue;
+            }
+            let path = declared;
             if !path.exists() {
                 // Nothing to cover: either the entry lies in a state root
                 // hidden whole above (and no longer exists in this view), or
@@ -3716,6 +4210,46 @@ impl ProcessManager {
             "Agent Harbor state hidden"
         );
         Ok(carried_endpoints)
+    }
+
+    /// Hide the snapshot directory of every snapshot-capable mount in this
+    /// sandbox's view (`sandbox_fs::mount_api::snapshot_dirs_of_mounts`:
+    /// `<mount point>/.zfs` of each ZFS dataset, `<mount point>/.snapshot` of
+    /// each NFS or SMB mount) behind an empty tmpfs, in every posture and
+    /// host view. A snapshot of the dataset that holds a home contains every
+    /// file this sandbox hides at its live path, at
+    /// `<dataset>/.zfs/snapshot/<name>/...`, and an exact-path hide does not
+    /// cover that copy; `snapdir=hidden` only leaves the directory out of
+    /// listings.
+    ///
+    /// The set comes from the mount table, never from a listing: a look into
+    /// a snapshot directory mounts the snapshot. A directory that cannot be
+    /// reached here (its mount is outside the view, or its parent is
+    /// covered) is no error; one that is reached and cannot be covered fails
+    /// the launch.
+    fn hide_snapshot_directories(&self, mounted_overlays: &[std::path::PathBuf]) -> Result<()> {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| Error::Execution(format!("read the mount table: {e}")))?;
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(mounted_overlays.iter().cloned());
+        let mut hidden = 0usize;
+        for dir in sandbox_fs::mount_api::snapshot_dirs_of_mounts(&mountinfo) {
+            // `symlink_metadata` of the directory itself: no snapshot is
+            // entered, so none is mounted.
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                _ => continue,
+            }
+            self.hide_carrying(&dir, "0700", &carry).map_err(|e| {
+                Error::Execution(format!(
+                    "failed to hide the snapshot directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            hidden += 1;
+        }
+        debug!(hidden, "snapshot directories hidden");
+        Ok(())
     }
 
     /// Hide prohibited device paths by mounting empty tmpfs filesystems over them.
@@ -4149,6 +4683,9 @@ impl ProcessManager {
             fs_config.bind_mounts.len()
         );
 
+        // What the launcher resolved and checked is still where it was.
+        self.launch_options.granted_paths.refuse_replaced()?;
+
         // Create bind mounts
         for (source, target) in &fs_config.bind_mounts {
             let source_path = Path::new(source);
@@ -4160,6 +4697,19 @@ impl ProcessManager {
             if let Some(bind) = self.pinned_bind_for(target_path) {
                 bind.bind_onto_itself(None)?;
                 info!("Bound pinned directory {} onto itself", target);
+                continue;
+            }
+
+            // A path the launcher resolved before it checked it is bound
+            // without following a link, and a failure is fatal. (`/` is
+            // refused by the write plan.)
+            if source == target
+                && target_path.parent().is_some()
+                && self.launch_options.granted_paths.holds(target_path)
+                && target_path.is_dir()
+            {
+                granted_paths::bind_directory(target_path)?;
+                debug!("Bound granted directory {} onto itself", target);
                 continue;
             }
 

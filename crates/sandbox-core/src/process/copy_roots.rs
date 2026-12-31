@@ -93,7 +93,7 @@ impl ProcessManager {
             granted.extend(fs.overlay_paths.iter().map(PathBuf::from));
         }
         let own = self.own_copy_places();
-        let homes = super::credential_folders::credential_homes();
+        let homes = super::credential_folders::credential_homes()?;
         let mut places: Vec<PathBuf> = Vec::new();
         let mut add = |place: PathBuf| {
             if !places.contains(&place) {

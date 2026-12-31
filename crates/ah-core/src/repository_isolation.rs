@@ -192,6 +192,39 @@ impl RepositoryIsolation {
         vec![self.root.clone()]
     }
 
+    /// The repository's Git directories that lie outside the workspace (a
+    /// linked worktree's main repository, a submodule's superproject),
+    /// outermost only. A dynamic-mode sandbox keeps them read-only
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.3, "A linked
+    /// Git worktree").
+    pub fn metadata_outside(&self) -> Vec<PathBuf> {
+        let Some(repo) = self.repository.as_ref() else {
+            return Vec::new();
+        };
+        let mut outside: Vec<PathBuf> = Vec::new();
+        for dir in [&repo.common_dir, &repo.git_dir, &repo.objects] {
+            if dir.starts_with(&self.root) || outside.iter().any(|outer| dir.starts_with(outer)) {
+                continue;
+            }
+            outside.retain(|inner| !inner.starts_with(dir));
+            outside.push(dir.clone());
+        }
+        outside
+    }
+
+    /// The linked worktree this launch runs in, when its repository lies
+    /// outside the workspace: the worktree's own Git directory
+    /// (`<common>/worktrees/<id>`) and the common directory. `None` for any
+    /// other repository (one inside the workspace, a submodule, objects kept
+    /// elsewhere).
+    pub fn linked_worktree(&self) -> Option<(PathBuf, PathBuf)> {
+        let repo = self.repository.as_ref()?;
+        let linked = repo.git_dir.parent() == Some(repo.common_dir.join("worktrees").as_path())
+            && repo.objects == repo.common_dir.join("objects")
+            && !repo.common_dir.starts_with(&self.root);
+        linked.then(|| (repo.git_dir.clone(), repo.common_dir.clone()))
+    }
+
     /// The launch cwd in a materialized snapshot of `root`.
     pub fn cwd_in(&self, snapshot_root: &Path) -> Result<PathBuf> {
         Ok(snapshot_root.join(self.cwd.strip_prefix(&self.root)?))

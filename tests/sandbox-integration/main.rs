@@ -224,8 +224,10 @@ async fn test_sandbox_enters_fresh_namespaces() {
 }
 
 /// Static mode (agent-harbor#589): a host directory that is not a writable
-/// area rejects writes, the rw bind accepts them. Control: the same probe in
-/// dynamic mode writes the host directory, so "denied" is a real denial.
+/// area rejects writes, the rw bind accepts them. Control: the same probe in a
+/// sandbox with no filesystem policy writes the host directory, so "denied" is
+/// a real denial. (Dynamic mode seals it as well, Local-Sandboxing-on-Linux
+/// §5.4.3, so it is no control.)
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_static_mode_seals_host_paths() {
@@ -252,13 +254,7 @@ async fn test_static_mode_seals_host_paths() {
     );
     assert!(!target.exists(), "static-mode write reached the host");
 
-    run_sandboxed(
-        all_namespaces(),
-        Some(fs_with_out(out.path(), false)),
-        &script,
-    )
-    .await
-    .expect("control probe");
+    run_sandboxed(all_namespaces(), None, &script).await.expect("control probe");
     let control = std::fs::read_to_string(out.path().join("result")).expect("control result");
     assert_eq!(
         control.trim(),
@@ -364,7 +360,8 @@ async fn test_static_blacklist_hides_but_carries_sandbox_mounts() {
 /// Static mode re-opens exactly the workspace subtree: when the workspace is
 /// a plain directory (not already a mount of its own), re-opening it must not
 /// widen to the filesystem that contains it, so a sibling stays sealed.
-/// Control: the same probe in dynamic mode writes the sibling.
+/// Control: the same probe in a sandbox with no filesystem policy writes the
+/// sibling. Dynamic mode seals it like static mode (§5.4.3).
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_static_mode_reopens_only_the_workspace_subtree() {
@@ -403,16 +400,28 @@ async fn test_static_mode_reopens_only_the_workspace_subtree() {
 
     run_sandboxed(all_namespaces(), Some(fs(false)), &script)
         .await
-        .expect("control probe");
+        .expect("dynamic probe");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("result")).unwrap().trim(),
+        "denied",
+        "dynamic mode left the workspace's sibling writable"
+    );
+    assert!(
+        !sibling.exists(),
+        "a dynamic-mode write reached the workspace's sibling"
+    );
+
+    run_sandboxed(all_namespaces(), None, &script).await.expect("control probe");
     assert_eq!(
         std::fs::read_to_string(ws.join("result")).unwrap().trim(),
         "allowed"
     );
 }
 
-/// Static mode gives the sandbox a private `/dev/shm`: a write there is
-/// visible inside and never reaches the host's. Control: dynamic mode has no
-/// private `/dev/shm`, so the same write lands on the host.
+/// Static and dynamic mode give the sandbox a private `/dev/shm`: a write
+/// there is visible inside and never reaches the host's. Control: a sandbox
+/// with no filesystem policy has no private `/dev/shm`, so the same write
+/// lands on the host.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_static_mode_private_dev_shm() {
@@ -437,13 +446,24 @@ async fn test_static_mode_private_dev_shm() {
     let _ = std::fs::remove_file(&name);
     assert!(!leaked, "static-mode /dev/shm write reached the host");
 
+    let _ = std::fs::remove_file(out.path().join("seen"));
     run_sandboxed(
         all_namespaces(),
         Some(fs_with_out(out.path(), false)),
         &script,
     )
     .await
-    .expect("control probe");
+    .expect("dynamic /dev/shm probe");
+    assert_eq!(
+        std::fs::read_to_string(out.path().join("seen")).unwrap_or_default().trim(),
+        "x",
+        "dynamic mode's private /dev/shm is not writable"
+    );
+    let leaked = std::path::Path::new(&name).exists();
+    let _ = std::fs::remove_file(&name);
+    assert!(!leaked, "dynamic-mode /dev/shm write reached the host");
+
+    run_sandboxed(all_namespaces(), None, &script).await.expect("control probe");
     let reached = std::path::Path::new(&name).exists();
     let _ = std::fs::remove_file(&name);
     assert!(
@@ -1117,8 +1137,8 @@ fn test_filesystem_config_defaults() {
 
 /// A static-mode overlay makes a host directory appear writable while the
 /// host copy stays untouched and the sandbox reads back its own write.
-/// Control: without the overlay (dynamic mode, where overlays are not
-/// applied) the same write reaches the host.
+/// Control: in a sandbox with no filesystem policy (no overlay, nothing
+/// sealed) the same write reaches the host.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_overlay() {
@@ -1153,9 +1173,7 @@ async fn test_filesystem_isolation_overlay() {
         "the overlay scratch layer is reachable from the workload"
     );
 
-    let mut fs = fs_with_out(out.path(), false);
-    fs.overlay_paths = vec![lower.path().to_string_lossy().to_string()];
-    run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("control probe");
+    run_sandboxed(all_namespaces(), None, &script).await.expect("control probe");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap().trim(),
         "modified",
@@ -1163,14 +1181,17 @@ async fn test_filesystem_isolation_overlay() {
     );
 }
 
-/// Dynamic mode honors `readonly_paths`: a configured path rejects writes.
-/// Control: the same probe without the read-only path modifies the file.
+/// Dynamic mode honors `readonly_paths`, also inside a writable area: a
+/// configured directory in the workspace rejects writes although the
+/// workspace around it is re-opened. Control: the same probe without the
+/// read-only path modifies the file.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_readonly_mount() {
     let out = scratch_dir("sbx-ro-out-");
-    let ro = scratch_dir("sbx-ro-dir-");
-    let file = ro.path().join("readonly_test.txt");
+    let ro = out.path().join("ro-dir");
+    std::fs::create_dir(&ro).unwrap();
+    let file = ro.join("readonly_test.txt");
     std::fs::write(&file, "original").unwrap();
     let script = format!(
         "if ( echo modified > {f} ) 2>/dev/null; then echo allowed > {o}/result; else echo denied > {o}/result; fi",
@@ -1178,7 +1199,7 @@ async fn test_filesystem_isolation_readonly_mount() {
         o = out.path().display()
     );
     let mut fs = fs_with_out(out.path(), false);
-    fs.readonly_paths = vec![ro.path().to_string_lossy().to_string()];
+    fs.readonly_paths = vec![ro.to_string_lossy().to_string()];
     run_sandboxed(all_namespaces(), Some(fs), &script)
         .await
         .expect("readonly probe");

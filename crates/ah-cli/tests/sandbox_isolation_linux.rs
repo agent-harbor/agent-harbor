@@ -174,8 +174,10 @@ fn value<'a>(out: &'a str, key: &str) -> Option<&'a str> {
 
 /// Invariant 4: in static mode every host path outside the writable areas
 /// rejects writes, and the writable areas that are ephemeral leave nothing on
-/// the host. Control: the same probes succeed in dynamic mode (unsealed), so
+/// the host. Control: the same probes succeed run unconfined on the host, so
 /// each "denied" is a real denial, not a probe that cannot write anywhere.
+/// (Dynamic mode seals the same paths, Local-Sandboxing-on-Linux §5.4.3, so it
+/// is no control.)
 #[test]
 fn static_mode_filesystem_default_deny() {
     let mut h = Harness::new("static_mode_filesystem_default_deny");
@@ -246,13 +248,13 @@ fn static_mode_filesystem_default_deny() {
         "workspace write did not persist",
     );
 
-    // Control: dynamic mode is unsealed, so the same probes reach the host.
-    let control = h.run("dynamic", &ws, &script);
+    // Control: unconfined, the same probes reach the host.
+    let control = h.run_on_host(&ws, &script);
     for key in ["home", "parent", "sibling", "var_tmp"] {
         let got = value(&control, key);
         h.check(
             got == Some("allowed"),
-            format!("control: probe {key} could not write even unsealed ({got:?}); the static assertion would be vacuous"),
+            format!("control: probe {key} could not write even unconfined ({got:?}); the static assertion would be vacuous"),
         );
     }
     for p in &escaped {
@@ -491,15 +493,25 @@ const SQUAT_FN: &str = "squat() { python3 -c 'import socket,sys\ns=socket.socket
 /// here) stays connectable and becomes read-only, in every posture: no bind,
 /// no unlink, no replacement. Once outside the session runtime directory
 /// (which every posture hides, so the directory must be carried across it)
-/// and once under it.
+/// and once under it; and in the home, whose dynamic-mode layer it must be
+/// carried across (a socket seen through an overlay reaches no listener):
+/// in a directory of its own, and in the state root the sandbox hides
+/// (`$AH_HOME/run/task-manager/`). Nor can the workload move the directory
+/// above the endpoint's away, to put one of its own at that path.
 #[test]
 fn ah_endpoint_directories_are_connectable_but_not_squattable() {
     let mut h = Harness::new("ah_endpoint_directories_are_connectable_but_not_squattable");
     let uid = nix::unistd::getuid().as_raw();
-    let mut dirs = vec![h.scratch.path().join("ah-sockets")];
+    // Short: a socket's path holds at most 107 bytes.
+    let state_root = h.home().join("a");
+    let mut dirs = vec![
+        h.scratch.path().join("ep/ah-sockets"),
+        h.home().join("ep/ah-sockets"),
+        state_root.join("run/task-manager"),
+    ];
     let runtime = PathBuf::from(format!("/run/user/{uid}"));
     if runtime.is_dir() {
-        dirs.push(runtime.join(format!("ah-iso-ep-{}", std::process::id())));
+        dirs.push(runtime.join(format!("ah-iso-ep-{}/s", std::process::id())));
     } else {
         h.note(format!(
             "{} absent; only the scratch endpoint runs",
@@ -507,6 +519,8 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
         ));
     }
     for dir in dirs {
+        let above = dir.parent().expect("the endpoint directory's parent").to_path_buf();
+        let moved = above.with_extension("old");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("endpoint dir");
         let sock = dir.join("tm.sock");
@@ -514,17 +528,20 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
         let script = format!(
             "{CONNECT_FN}\n{SQUAT_FN}\n{PROBE_FN}
              connect connect {sock}
-             squat squat {dir}/squatter.sock
+             squat squat {dir}/sq.sock
              probe write {dir}/planted
-             if rm -f {sock} 2>/dev/null && [ ! -e {sock} ]; then echo unlink=allowed; else echo unlink=denied; fi",
+             if rm -f {sock} 2>/dev/null && [ ! -e {sock} ]; then echo unlink=allowed; else echo unlink=denied; fi
+             if python3 -c 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' {above} {moved} 2>/dev/null; then echo rename=allowed; else echo rename=denied; fi",
             sock = sock.display(),
-            dir = dir.display()
+            dir = dir.display(),
+            above = above.display(),
+            moved = moved.display()
         );
         let ws = h.ws();
         for mode in ["static", "dynamic", DEFAULT_POSTURE] {
             let out = {
                 let mut cmd = h.sandbox_cmd(mode, &ws, &script);
-                cmd.env("AH_TASK_MANAGER_SOCKET", &sock);
+                cmd.env("AH_TASK_MANAGER_SOCKET", &sock).env("AH_HOME", &state_root);
                 let out = cmd.reliable_output().expect("spawn ah sandbox");
                 h.record("sandbox", mode, &out);
                 if !out.status.success() {
@@ -539,7 +556,7 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
                     sock.display()
                 ),
             );
-            for probe in ["squat", "write", "unlink"] {
+            for probe in ["squat", "write", "unlink", "rename"] {
                 h.check(
                     value(&out, probe) == Some("denied"),
                     format!(
@@ -553,7 +570,7 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
                 format!("{mode}: the endpoint socket was removed"),
             );
             h.check(
-                !dir.join("squatter.sock").exists() && !dir.join("planted").exists(),
+                !dir.join("sq.sock").exists() && !dir.join("planted").exists(),
                 format!(
                     "{mode}: a sandboxed process left an entry in {}",
                     dir.display()
@@ -564,12 +581,15 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
         // real denial.
         let control = h.run_on_host(&ws, &script);
         h.check(
-            value(&control, "squat") == Some("allowed")
-                && value(&control, "unlink") == Some("allowed"),
+            value(&control, "connect") == Some("ok")
+                && ["squat", "write", "unlink", "rename"]
+                    .iter()
+                    .all(|probe| value(&control, probe) == Some("allowed")),
             format!("control: the probes cannot squat even on the host ({control})"),
         );
         drop(listener);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&above);
+        let _ = std::fs::remove_dir_all(&moved);
     }
     h.note("PASS");
 }

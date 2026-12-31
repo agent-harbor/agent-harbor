@@ -256,7 +256,7 @@ as `ah sandbox` documents them.
 
 - `--mode <dynamic|static>`:
   Selects the sandbox access mode:
-  - `dynamic` (default): Meant for the interactive read allow-list, where unapproved filesystem accesses block until approved via the supervisor prompt. That supervisor is not implemented on Linux and Windows, so nothing asks today. On Linux the host stays writable wherever the caller's permissions allow, except the read-only system directories: this mode is not a write boundary ([Local-Sandboxing-on-Linux § 5.4.1](../Sandboxing/Local-Sandboxing-on-Linux.md#541-staticmode-write-policy-defaultdeny)).
+  - `dynamic` (default): Meant for the interactive read allow-list, where unapproved filesystem accesses block until approved via the supervisor prompt. That supervisor is not implemented on Linux and Windows, so nothing asks today. On Linux, a write reaches the host only in the workspace, a `--mount-rw` path, the agent's own directories and the shared build caches (the dev shell's build target and Cargo's registries). Any other write in your home, and any write in `/var/tmp`, succeeds inside the session and is gone when it ends: `git config --global`, `cargo install`, `pip install --user`, shell history, and changes to other repositories or dotfiles in the home; the launch then prints how many files it discarded. A write anywhere else fails with "read-only file system", and so does a write in the home on a host where the throwaway layer cannot be set up, which the launch reports. In a `git worktree add` worktree whose repository lies in the home, commits work, and come back to the repository when the session ends: the worktree's branch moves only on a fast-forward that nothing changed meanwhile (its index is then rebuilt from the new commit), any other tip, and the tip of another branch the session ends on, is kept under `refs/ah/kept/`, and the end line prints the command that takes it; commits on a branch the session left before it ended, and the rest of the repository's metadata, do not come back. Where that cannot be done (the repository outside the homes, no layer), a commit there fails with "read-only file system" too (pass `--mount-rw` on that repository's `.git` to keep commits). So does a write in the top directories of a home that has a mount below it, which the launch names ([Local-Sandboxing-on-Linux § 5.4.3](../Sandboxing/Local-Sandboxing-on-Linux.md#543-dynamicmode-write-policy-the-home-layer-statusapproved)).
   - `static`: Non-interactive read-only access to host tools and dependencies, blocking access to sensitive credential locations via blacklist. On Linux, writes outside the workspace and the configured writable paths fail.
 - `--allow-network <BOOL>`:
   Allow network egress (default: `no` / `false`). On Linux, unprivileged NAT egress is provided via `slirp4netns` or network namespaces.
@@ -292,7 +292,7 @@ as `ah sandbox` documents them.
 ### Filesystem Isolation & Snapshots
 
 - `--mount-rw <PATH>`:
-  Bind-mount an additional host directory as writable inside the sandbox. May be specified multiple times.
+  Bind-mount an additional host directory as writable inside the sandbox. May be specified multiple times. This is how a session keeps a directory of your home on purpose: name it before the launch (for example `--mount-rw ~/notes`), and its writes reach the host.
 - `--overlay <PATH>`:
   Mount a path with copy-on-write overlay protection, preserving the host path while recording writes to a per-session temporary scratch directory. May be specified multiple times.
 - `--blacklist <PATH>`:

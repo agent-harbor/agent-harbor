@@ -1170,7 +1170,7 @@ fn sandbox_settings(spec: &SandboxSpec, sensitive: &[PathBuf]) -> SandboxConfig 
         .hidden_paths
         .iter()
         .filter(|path| !sensitive.iter().any(|s| s == path.as_str()))
-        .map(|path| expand_home(path.as_str()))
+        .flat_map(|path| expand_home_in_every_home(path.as_str()))
         .collect();
     let limits = SandboxLimits {
         pids_max: spec.limits.pids_max(),
@@ -1254,6 +1254,40 @@ fn expand_home(path: &str) -> String {
         (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
         _ => path.to_string(),
     }
+}
+
+/// A configured path to hide, its leading `~` / `~/` expanded against every
+/// home a sandbox hides in: `$HOME`, and the account's own home when that is
+/// another directory (`ah_domain_types::agent_harbor_state::homes_to_hide_in`).
+/// A path without `~` is returned as configured.
+fn expand_home_in_every_home(path: &str) -> Vec<String> {
+    let rest = if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/")
+    };
+    let Some(rest) = rest else {
+        return vec![path.to_string()];
+    };
+    let account_home = ah_domain_types::agent_harbor_state::account_home();
+    let homes = ah_domain_types::agent_harbor_state::homes_to_hide_in(
+        &|key| std::env::var_os(key),
+        account_home.as_deref(),
+    );
+    if homes.is_empty() {
+        return vec![expand_home(path)];
+    }
+    homes
+        .into_iter()
+        .map(|home| {
+            let home = home.to_string_lossy();
+            if rest.is_empty() {
+                home.into_owned()
+            } else {
+                format!("{}/{rest}", home.trim_end_matches('/'))
+            }
+        })
+        .collect()
 }
 
 /// The sensitive-data set a resolution hid, as the request's default gives it.

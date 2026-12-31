@@ -2134,3 +2134,159 @@ fn a_branch_for_a_sandboxed_session_is_refused_before_the_copy() {
         harness.fail(format!("a person's own branch must be made: {errors}"));
     }
 }
+
+/// A folder given by a link takes what is written by the link's name, and it
+/// arrives in the folder outside: with the link in the state root, which is
+/// covered, and with the link in an ordinary folder.
+#[test]
+fn a_folder_given_by_a_link_is_written_by_both_names() {
+    let harness = Harness::new("written-link", true);
+    let folder = harness.path("data/big");
+    std::fs::create_dir_all(&folder).expect("folder");
+    for (place, link) in ["ah/linked", "data/linked"].into_iter().enumerate() {
+        let linked = harness.path(link);
+        std::os::unix::fs::symlink(&folder, &linked).expect("link");
+        let given = linked.to_str().expect("a UTF-8 path");
+        for launcher in BOTH {
+            for mode in [Vec::new(), STATIC.to_vec()] {
+                let number = format!("{place}-{launcher:?}-{}", mode.len());
+                let by_link = format!("by-link-{number}");
+                let by_path = format!("by-path-{number}");
+                let script = format!(
+                    "echo x > {}\necho x > {}\n",
+                    quoted(&linked.join(&by_link)),
+                    quoted(&folder.join(&by_path))
+                );
+                let mut flags = vec!["--mount-rw", given];
+                flags.extend(&mode);
+                harness.launch(launcher, &harness.workspace(), &flags, &script);
+                for name in [&by_link, &by_path] {
+                    if !folder.join(name).is_file() {
+                        harness.fail(format!(
+                            "{launcher:?} {flags:?}: {name} did not arrive in the folder"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A link that is changed after the launch checked it changes nothing: the
+/// sandbox may write to the folder the link led to at the check, and not to
+/// the one it leads to when the sandbox is built. The hook of the repository
+/// changes the link, when the launch makes its worktree: after the check and
+/// before the sandbox.
+#[test]
+fn a_link_changed_after_the_check_does_not_change_the_grant() {
+    let harness = Harness::new("swapped-link", true);
+    let checked = harness.path("data/checked");
+    let other = harness.path("data/other");
+    for folder in [&checked, &other] {
+        std::fs::create_dir_all(folder).expect("folder");
+    }
+    let linked = harness.path("data/linked");
+    harness.configure(&format!("[sandbox]\nrw-paths = [{linked:?}]\n"));
+    for launcher in BOTH {
+        let _ = std::fs::remove_file(&linked);
+        std::os::unix::fs::symlink(&checked, &linked).expect("link");
+        let workspace = harness.workspace();
+        let copied = harness.mark_copies(&workspace);
+        let hook = workspace.join(".git/hooks/post-checkout");
+        let mut text = std::fs::read_to_string(&hook).expect("hook");
+        text.push_str(&format!("ln -sfn {} {}\n", quoted(&other), quoted(&linked)));
+        std::fs::write(&hook, text).expect("hook that changes the link");
+
+        let name = |by: &str| format!("{launcher:?}-{by}");
+        let script = format!(
+            "echo x > {}\necho x > {}\necho x > {}\n",
+            quoted(&checked.join(name("checked"))),
+            quoted(&other.join(name("other"))),
+            quoted(&linked.join(name("link")))
+        );
+        harness.launch_on_a_copy(launcher, &workspace, &script, &|_| ());
+
+        // Without these two the launch would prove nothing.
+        if !copied.exists() || std::fs::read_link(&linked).ok().as_ref() != Some(&other) {
+            harness.fail(format!(
+                "{launcher:?}: the link was not changed during the launch"
+            ));
+        }
+        if !checked.join(name("checked")).is_file() {
+            harness.fail(format!(
+                "{launcher:?}: the folder that was checked is not granted"
+            ));
+        }
+        let arrived: Vec<_> = std::fs::read_dir(&other).expect("the other folder").collect();
+        if !arrived.is_empty() {
+            harness.fail(format!(
+                "{launcher:?}: the folder the link was changed to is granted: {arrived:?}"
+            ));
+        }
+    }
+}
+
+/// A folder that is itself replaced by a link after the launch checked it is
+/// not granted: the launch is refused, and says why. The hook of the
+/// repository replaces it, as in
+/// [`a_link_changed_after_the_check_does_not_change_the_grant`], which shows
+/// that such a launch otherwise starts.
+#[test]
+fn a_folder_replaced_by_a_link_after_the_check_refuses_the_launch() {
+    let harness = Harness::new("replaced-folder", true);
+    let other = harness.path("data/other");
+    std::fs::create_dir_all(&other).expect("the other folder");
+    for launcher in BOTH {
+        let checked = harness.path(&format!("data/checked-{launcher:?}"));
+        std::fs::create_dir_all(&checked).expect("folder");
+        harness.configure(&format!("[sandbox]\nrw-paths = [{checked:?}]\n"));
+        let workspace = harness.workspace();
+        let copied = harness.mark_copies(&workspace);
+        let hook = workspace.join(".git/hooks/post-checkout");
+        let mut text = std::fs::read_to_string(&hook).expect("hook");
+        text.push_str(&format!(
+            "[ -L {0} ] || {{ mv {0} {1} && ln -s {2} {0}; }}\n",
+            quoted(&checked),
+            quoted(&checked.with_extension("moved")),
+            quoted(&other)
+        ));
+        std::fs::write(&hook, text).expect("hook that replaces the folder");
+
+        let ran = other.join(format!("ran-{launcher:?}"));
+        let script = format!(": > {}", quoted(&ran));
+        let output = harness.launch_on_a_copy(launcher, &workspace, &script, &|_| ());
+
+        // Without these two the launch would prove nothing.
+        if !copied.exists() || std::fs::read_link(&checked).ok().as_ref() != Some(&other) {
+            harness.fail(format!(
+                "{launcher:?}: the folder was not replaced during the launch"
+            ));
+        }
+        let arrived: Vec<_> = std::fs::read_dir(&other).expect("the other folder").collect();
+        if !arrived.is_empty() {
+            harness.fail(format!(
+                "{launcher:?}: the folder that took its place is granted: {arrived:?}"
+            ));
+        }
+        // Binding the folder refuses a link too, so the text tells which check
+        // refused.
+        let reason = "was replaced after it was checked";
+        harness.check_refusal(launcher, &[], &ran, &output, reason);
+    }
+}
+
+/// A link that lies in a credential folder is refused, wherever it leads.
+#[test]
+fn a_link_in_a_credential_folder_is_refused() {
+    let harness = Harness::new("credential-link", true);
+    let folder = harness.path("data/big");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let credentials = harness.path("home/.kube");
+    std::fs::create_dir_all(&credentials).expect("credential folder");
+    let link = credentials.join("linked");
+    std::os::unix::fs::symlink(&folder, &link).expect("link");
+    let flags = ["--mount-rw", link.to_str().expect("a UTF-8 path")];
+    for launcher in BOTH {
+        harness.refused(launcher, &flags, IN_A_CREDENTIAL_FOLDER, &|_| ());
+    }
+}

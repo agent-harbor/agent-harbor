@@ -155,7 +155,7 @@ fn ah_bin() -> PathBuf {
 /// leave `ah daemon serve --daemon-child` running.
 struct Launch {
     root: tempfile::TempDir,
-    _agent_side: tempfile::TempDir,
+    agent_side: tempfile::TempDir,
     ah_home: PathBuf,
     work: PathBuf,
     bin: PathBuf,
@@ -257,7 +257,7 @@ impl Launch {
             operator_route: agent_side.path().join("operator-route.txt"),
             log: agent_side.path().join("ah.log"),
             root,
-            _agent_side: agent_side,
+            agent_side,
             ah_home,
             work,
             bin,
@@ -354,7 +354,13 @@ impl Launch {
     fn command(&self, sandbox: bool) -> Command {
         let mut command = Command::new(ah_bin());
         command.arg("claude").arg("--non-interactive").arg("--no-viewer");
-        if !sandbox {
+        if sandbox {
+            // The agent side is outside the workspace: a sandboxed agent's
+            // observations reach the host only through a writable area
+            // (Local-Sandboxing-on-Linux §5.4.3), as an operator would keep
+            // a directory with `--mount-rw`.
+            command.arg("--mount-rw").arg(self.agent_side.path());
+        } else {
             command.arg("--no-sandbox");
         }
         command
@@ -794,11 +800,11 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 /// the task-manager socket's mount, and removing only that one all leave the
 /// suite green. The arm's sandbox is the dynamic posture here, because that is
 /// `--sandbox-mode`'s default and this fixture does not set it (milestone S4 of
-/// specs/Agent-Safety-Prompts.md made the posture a flag; it was hardcoded to
-/// `static_mode: false` when this note was written). In the dynamic posture a
-/// `mount_rw` entry is a self-bind of a path to itself and nothing is sealed.
-/// The mount is for the private `/tmp` — `mount_private_tmp_carrying_mounts`
-/// carries bind targets under `/tmp` across the tmpfs — so it matters when the
+/// specs/Agent-Safety-Prompts.md made the posture a flag). The dynamic posture
+/// seals the tree outside its writable areas, so the fixture keeps the agent
+/// side with `--mount-rw`. The socket directory's mount is for the private
+/// `/tmp` — `mount_private_tmp_carrying_mounts` carries bind targets under
+/// `/tmp` across the tmpfs — so it matters when the
 /// socket directory lands under the host `/tmp`, and this fixture cannot both
 /// reach that layout and repoint `AH_SOCKET_DIR` to isolate its own daemon.
 ///

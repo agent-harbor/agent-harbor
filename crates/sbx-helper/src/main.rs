@@ -311,7 +311,16 @@ async fn main() -> anyhow::Result<()> {
     // helper's own (host) namespace, and there is no host-side
     // `Sandbox::start()`: it would try to enter namespaces in this
     // multi-threaded process and set up mounts on the host.
+    let dynamic = !fs_config.static_mode;
     sandbox = sandbox.with_filesystem(fs_config);
+    // Dynamic mode is the product's (`ah sandbox`, spec §5.4.3): the tree is
+    // sealed, and a write in the homes outside the writable areas lands in
+    // a throwaway home layer.
+    if dynamic {
+        sandbox = sandbox.with_home_layer(Some(
+            sandbox_core::process::home_layer::HomeLayerConfig::from_launcher_environment(),
+        ));
+    }
 
     if args.allow_network {
         let current_pid = std::process::id();

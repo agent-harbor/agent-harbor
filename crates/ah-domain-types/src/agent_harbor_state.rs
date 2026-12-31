@@ -772,9 +772,452 @@ pub fn agent_harbor_sensitive_paths_on_host(
 }
 
 /// The sensitive-data path set of the running host, from the process
-/// environment: what every sandbox launched from this process hides.
+/// environment and the account's own home: what every sandbox launched from
+/// this process hides ([`agent_harbor_sensitive_paths_for_homes`]).
 pub fn host_agent_harbor_sensitive_paths() -> Vec<PathBuf> {
-    agent_harbor_sensitive_paths_on_host(StatePlatform::current(), &|key| std::env::var_os(key))
+    agent_harbor_sensitive_paths_for_homes(
+        StatePlatform::current(),
+        &|key| std::env::var_os(key),
+        account_home().as_deref(),
+    )
+}
+
+/// The account's own home: the home directory of the effective user's
+/// password-database entry (`getpwuid_r(geteuid())`), or `None` when there is
+/// no entry or it names no absolute directory.
+///
+/// For a caller that cannot report an error. `None` is also its answer to a
+/// lookup that failed; that is remembered, and [`account_home_for_launch`]
+/// then refuses every launch of this process, since the paths planned with
+/// this answer lack those of the account's home.
+///
+/// A process may run with a `HOME` of its own (a service given its own state
+/// directory, a test harness, a container), while the account's home, with
+/// its logins and keys, stays on disk and readable by the same user. Every
+/// set of paths a sandbox hides because they lie in a home is therefore
+/// resolved for this home as well as for `HOME`
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` § 5.2). On a server that
+/// holds the sessions of several people under one service account, the
+/// service account's home is the one this returns.
+pub fn account_home() -> Option<PathBuf> {
+    ACCOUNT_HOME.for_a_plan(look_up_account_home)
+}
+
+/// [`account_home`] for the launch of a sandbox. `Ok(None)` says that the
+/// account has no home of its own to hide in: no entry, as in a container
+/// that runs under a user number without one.
+///
+/// # Errors
+///
+/// When the password database could not be read, now or when this process
+/// planned with [`account_home`]: the account's home, with its keys, would
+/// stay visible, so the launch is refused.
+pub fn account_home_for_launch() -> std::io::Result<Option<PathBuf>> {
+    ACCOUNT_HOME.for_a_launch(look_up_account_home)
+}
+
+static ACCOUNT_HOME: AccountHomeLookup = AccountHomeLookup {
+    known: std::sync::OnceLock::new(),
+    failed: std::sync::atomic::AtomicBool::new(false),
+};
+
+/// What this process knows about the account's home.
+struct AccountHomeLookup {
+    /// The home once found, so that a later failure loses nothing.
+    known: std::sync::OnceLock<PathBuf>,
+    /// Whether a plan was made without a home because the lookup failed.
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl AccountHomeLookup {
+    fn look_up(
+        &self,
+        look_up: impl FnOnce() -> std::io::Result<Option<PathBuf>>,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if let Some(home) = self.known.get() {
+            return Ok(Some(home.clone()));
+        }
+        let found = look_up()?;
+        if let Some(home) = &found {
+            // Another thread may have been first, with the same answer.
+            let _ = self.known.set(home.clone());
+        }
+        Ok(found)
+    }
+
+    fn for_a_plan(
+        &self,
+        look_up: impl FnOnce() -> std::io::Result<Option<PathBuf>>,
+    ) -> Option<PathBuf> {
+        self.look_up(look_up).unwrap_or_else(|error| {
+            self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::warn!(%error, "the account's own home could not be looked up");
+            None
+        })
+    }
+
+    fn for_a_launch(
+        &self,
+        look_up: impl FnOnce() -> std::io::Result<Option<PathBuf>>,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other(
+                "the account's own home could not be looked up in the password database when this \
+                 process planned its sandboxes; start it again",
+            ));
+        }
+        self.look_up(look_up).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "the account's own home cannot be looked up in the password database: {error}"
+                ),
+            )
+        })
+    }
+}
+
+/// What `getpwuid_r(3)` says with the status `ret`, `home` being the
+/// directory of the entry it found. "No entry" is a status of 0 without an
+/// entry; some systems say it with `ENOENT` or `ESRCH` (its manual page, and
+/// a container without `/etc/passwd`). Every other status is a failure.
+#[cfg(unix)]
+fn account_home_answer(ret: i32, home: Option<PathBuf>) -> std::io::Result<Option<PathBuf>> {
+    match ret {
+        0 => Ok(home.filter(|home| home.is_absolute())),
+        libc::ENOENT | libc::ESRCH => Ok(None),
+        error => Err(std::io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(unix)]
+fn look_up_account_home() -> std::io::Result<Option<PathBuf>> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    look_up_home_of(unsafe { libc::geteuid() })
+}
+
+#[cfg(unix)]
+fn look_up_home_of(uid: libc::uid_t) -> std::io::Result<Option<PathBuf>> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: an all-zero passwd is a valid value to pass for getpwuid_r
+        // to fill in.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `entry`, `buf` and `result` are valid for the duration of
+        // the call, and `buf.len()` is the buffer's size; getpwuid_r is the
+        // thread-safe form.
+        let ret = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if ret == libc::ERANGE && buf.len() < 1 << 20 {
+            let doubled = buf.len() * 2;
+            buf.resize(doubled, 0);
+            continue;
+        }
+        let home = (ret == 0 && !result.is_null() && !entry.pw_dir.is_null()).then(|| {
+            // SAFETY: getpwuid_r succeeded, so `pw_dir` points to a
+            // NUL-terminated string inside `buf`, which is still alive.
+            let dir = unsafe { CStr::from_ptr(entry.pw_dir) };
+            PathBuf::from(OsStr::from_bytes(dir.to_bytes()))
+        });
+        return account_home_answer(ret, home);
+    }
+}
+
+/// On a platform without a password database, none.
+#[cfg(not(unix))]
+fn look_up_account_home() -> std::io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The XDG base variables a view with another home leaves unset, so that
+/// every path resolved through it takes that home's defaults.
+const XDG_BASE_VARIABLES: [&str; 4] = [
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+];
+
+/// `env` with `HOME` set to `home` and the XDG base variables unset
+/// ([`XDG_BASE_VARIABLES`]); every other variable as in `env`.
+pub fn env_with_home<'a>(
+    env: EnvLookup<'a>,
+    home: &'a Path,
+) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |key: &str| {
+        if key == "HOME" {
+            Some(home.as_os_str().to_os_string())
+        } else if XDG_BASE_VARIABLES.contains(&key) {
+            None
+        } else {
+            env(key)
+        }
+    }
+}
+
+/// The homes a sandbox resolves the paths it hides for: `HOME` from `env`
+/// when it is absolute, then `account_home` (the account's own home,
+/// [`account_home`]) when it is absolute and another directory. Two spellings
+/// of one directory (a trailing slash, a symbolic link) count once.
+pub fn homes_to_hide_in(env: EnvLookup<'_>, account_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let same = |a: &Path, b: &Path| {
+        a.components().eq(b.components())
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    for home in absolute_var(env, "HOME")
+        .into_iter()
+        .chain(account_home.filter(|home| home.is_absolute()).map(Path::to_path_buf))
+    {
+        if !homes.iter().any(|known| same(known, &home)) {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
+/// [`agent_harbor_sensitive_paths_on_host`] for `env`, and again for the
+/// account's own home when it is not `HOME` (`account_home`, normally
+/// [`account_home`]): there through [`env_with_home`], so the XDG defaults
+/// under that home are covered as well, whatever the XDG variables of `env`
+/// name.
+///
+/// Without the second pass, a process started with a `HOME` of its own
+/// would hide only the copies under that `HOME`, and leave the account's
+/// real home, with its logins and keys, in view of every session it starts.
+pub fn agent_harbor_sensitive_paths_for_homes(
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    account_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = agent_harbor_sensitive_paths_on_host(platform, env);
+    for home in homes_to_hide_in(env, account_home)
+        .iter()
+        .skip(usize::from(absolute_var(env, "HOME").is_some()))
+    {
+        let view = env_with_home(env, home);
+        for path in agent_harbor_sensitive_paths_on_host(platform, &view) {
+            push_unique(&mut out, path);
+        }
+    }
+    out
+}
+
+/// The state roots of [`linux_state_roots_to_hide`] that the account's own
+/// home adds when it is not `HOME` ([`homes_to_hide_in`]): its
+/// `~/.local/state/agent-harbor`, `~/.local/share/agent-harbor`,
+/// `~/.local/share/agentharbor` and `~/.agent-harbor`, each only when it
+/// exists. A sandbox hides
+/// them whole like the others, but the launcher never creates them: they lie
+/// in a home the process does not run in.
+pub fn account_home_state_roots_to_hide(
+    env: EnvLookup<'_>,
+    account_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for home in homes_to_hide_in(env, account_home)
+        .iter()
+        .skip(usize::from(absolute_var(env, "HOME").is_some()))
+    {
+        let view = env_with_home(env, home);
+        for root in linux_state_roots_to_hide(&view, None) {
+            if root.starts_with(home) && std::fs::symlink_metadata(&root).is_ok() {
+                push_unique(&mut out, root);
+            }
+        }
+    }
+    out
+}
+
+/// What a sandbox does with one path of a set it hides, once symbolic links
+/// on the way to it are resolved ([`resolve_hide_entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HideEntry {
+    /// Nothing exists at the path: nothing to cover.
+    Absent,
+    /// No symbolic link on the way: cover the path itself.
+    Plain(PathBuf),
+    /// The path resolves through a symbolic link to `target`, which is
+    /// covered (a rule-based backend denies both the path and the target).
+    Target {
+        /// The path as the set names it.
+        path: PathBuf,
+        /// Where it resolves to.
+        target: PathBuf,
+    },
+    /// The path is another name, through a symbolic link, of a place that the
+    /// same set hides by the place's own path, which is where it is covered
+    /// ([`resolve_hide_entry_in_set`]).
+    OwnEntry {
+        /// The path as the set names it.
+        path: PathBuf,
+        /// The place, an entry of the set itself.
+        target: PathBuf,
+    },
+    /// The path is a symbolic link that resolves nowhere (a dangling link
+    /// or a loop): the link's own name stays hidden where the backend can
+    /// hide a name, and the session goes on.
+    Dangling(PathBuf),
+    /// The path resolves into the Nix store, which every user of the host
+    /// may read anyway: left in view, because covering a store path breaks
+    /// the programs that share it.
+    WorldReadable {
+        /// The path as the set names it.
+        path: PathBuf,
+        /// Where it resolves to.
+        target: PathBuf,
+    },
+    /// The path resolves to a directory a session cannot run without (the
+    /// workspace, a home, or a system directory) or one that contains it:
+    /// covering it would take that away, so the start is refused with this
+    /// message, which names the link.
+    Refused(String),
+}
+
+/// The system directories a hidden link must never resolve to (or contain):
+/// covering one would break every session.
+const SYSTEM_DIRECTORIES: &[&str] = &[
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib64",
+    "/nix",
+    "/nix/store",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/var",
+    "/Applications",
+    "/Library",
+    "/System",
+    "/Users",
+    "/private",
+    "/private/etc",
+    "/private/tmp",
+    "/private/var",
+];
+
+/// Resolve one path of a hidden set before it is covered. `keep` names the
+/// directories a session needs (its workspace and the homes,
+/// [`homes_to_hide_in`]), compared with their links resolved as well.
+///
+/// - Nothing at the path: [`HideEntry::Absent`].
+/// - No symbolic link on the way (the path is its own canonical form):
+///   [`HideEntry::Plain`].
+/// - A link that resolves nowhere (dangling, a loop):
+///   [`HideEntry::Dangling`].
+/// - A target in the Nix store: [`HideEntry::WorldReadable`].
+/// - A target that is, or contains, a `keep` directory or a system
+///   directory ([`SYSTEM_DIRECTORIES`]): [`HideEntry::Refused`].
+/// - Otherwise: [`HideEntry::Target`], so the target is covered and not only
+///   the name (a rule-based backend such as Seatbelt matches the resolved
+///   path, so a rule on the link alone covers nothing).
+pub fn resolve_hide_entry(path: &Path, keep: &[PathBuf]) -> HideEntry {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        // A missing path whose parent resolves through a link is still
+        // absent: there is nothing to cover yet.
+        return HideEntry::Absent;
+    };
+    let target = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(_) if meta.file_type().is_symlink() => return HideEntry::Dangling(path.to_path_buf()),
+        Err(_) => return HideEntry::Plain(path.to_path_buf()),
+    };
+    if target == path {
+        return HideEntry::Plain(path.to_path_buf());
+    }
+    if target.starts_with("/nix/store") && target != Path::new("/nix/store") {
+        return HideEntry::WorldReadable {
+            path: path.to_path_buf(),
+            target,
+        };
+    }
+    if let Some(needed) = keep
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(SYSTEM_DIRECTORIES.iter().map(Path::new))
+        .find(|dir| is_or_lies_in(dir, &target))
+    {
+        return refused_link(path, &target, needed);
+    }
+    HideEntry::Target {
+        path: path.to_path_buf(),
+        target,
+    }
+}
+
+/// [`resolve_hide_entry`] for `path`, one entry of the hidden `set` of a
+/// launch that is given `grants` beside the directories in `keep`.
+///
+/// A grant inside a hidden place is carried across the cover by its path, so
+/// covering that place by the name a link gives it would take the grant away:
+/// refused, as for a directory in `keep`. The exception is a place that `set`
+/// also names by its own path: it is covered there, with the grants below it
+/// carried across, and this second name of it needs nothing
+/// ([`HideEntry::OwnEntry`]). A grant that is the place itself, or that is not
+/// named below the place's own path, would not stay as it should: refused.
+pub fn resolve_hide_entry_in_set(
+    path: &Path,
+    keep: &[PathBuf],
+    grants: &[PathBuf],
+    set: &[PathBuf],
+) -> HideEntry {
+    let (path, target) = match resolve_hide_entry(path, keep) {
+        HideEntry::Target { path, target } => (path, target),
+        other => return other,
+    };
+    let mut inside = grants.iter().filter(|grant| is_or_lies_in(grant, &target)).peekable();
+    if inside.peek().is_none() {
+        return HideEntry::Target { path, target };
+    }
+    let own_entry = set.contains(&target);
+    match inside.find(|grant| !own_entry || !grant.starts_with(&target) || **grant == target) {
+        Some(needed) => refused_link(&path, &target, needed),
+        None => HideEntry::OwnEntry { path, target },
+    }
+}
+
+/// Whether `dir` is `target` or lies in it, by its name or with its links
+/// resolved.
+fn is_or_lies_in(dir: &Path, target: &Path) -> bool {
+    dir.starts_with(target) || std::fs::canonicalize(dir).is_ok_and(|dir| dir.starts_with(target))
+}
+
+/// The refusal of a hidden link that leads to `needed`, or to a directory
+/// around it.
+fn refused_link(path: &Path, target: &Path, needed: &Path) -> HideEntry {
+    HideEntry::Refused(format!(
+        "refusing to start: the hidden path {} is a symbolic link (or lies under one) that \
+         resolves to {}, which is or contains {}, a directory the session needs; remove or \
+         change the link",
+        path.display(),
+        target.display(),
+        needed.display()
+    ))
 }
 
 /// The file name of the step-up factor store (SDS6), kept beside the daemon
@@ -2035,5 +2478,355 @@ mod tests {
         std::fs::write(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME), b"not a dir").expect("seed");
         ensure_connector_proposals_dir(&file_root).expect("left as is");
         assert!(file_root.join(CONNECTOR_PROPOSALS_DIR_NAME).is_file());
+    }
+
+    #[test]
+    fn env_with_home_sets_home_and_drops_the_xdg_bases() {
+        let env = env_of(&[
+            ("HOME", "/srv/svc"),
+            ("XDG_STATE_HOME", "/srv/svc/state"),
+            ("XDG_CONFIG_HOME", "/srv/svc/config"),
+            ("XDG_DATA_HOME", "/srv/svc/data"),
+            ("XDG_CACHE_HOME", "/srv/svc/cache"),
+            ("AH_HOME", "/srv/ah"),
+        ]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let view = env_with_home(&lookup, Path::new("/home/acct"));
+        assert_eq!(view("HOME"), Some(OsString::from("/home/acct")));
+        for key in XDG_BASE_VARIABLES {
+            assert_eq!(view(key), None, "{key}");
+        }
+        assert_eq!(view("AH_HOME"), Some(OsString::from("/srv/ah")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homes_to_hide_in_adds_a_distinct_account_home_once() {
+        let env = env_of(&[("HOME", "/srv/svc")]);
+        let lookup = |key: &str| env.get(key).cloned();
+        assert_eq!(
+            homes_to_hide_in(&lookup, Some(Path::new("/home/acct"))),
+            vec![PathBuf::from("/srv/svc"), PathBuf::from("/home/acct")]
+        );
+        assert_eq!(
+            homes_to_hide_in(&lookup, Some(Path::new("/srv/svc/"))),
+            vec![PathBuf::from("/srv/svc")]
+        );
+        assert_eq!(
+            homes_to_hide_in(&lookup, None),
+            vec![PathBuf::from("/srv/svc")]
+        );
+        assert_eq!(
+            homes_to_hide_in(&lookup, Some(Path::new("relative"))),
+            vec![PathBuf::from("/srv/svc")]
+        );
+        let none = env_of(&[]);
+        let none_lookup = |key: &str| none.get(key).cloned();
+        assert_eq!(
+            homes_to_hide_in(&none_lookup, Some(Path::new("/home/acct"))),
+            vec![PathBuf::from("/home/acct")]
+        );
+        // Two spellings of one directory through a link count once.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("real home");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let linked = env_of(&[("HOME", link.to_str().expect("utf-8"))]);
+        let linked_lookup = |key: &str| linked.get(key).cloned();
+        assert_eq!(homes_to_hide_in(&linked_lookup, Some(&real)), vec![link]);
+    }
+
+    #[test]
+    fn the_sensitive_set_covers_the_account_home_when_home_is_another_directory() {
+        let env = env_of(&[
+            ("HOME", "/srv/svc"),
+            ("XDG_STATE_HOME", "/srv/svc/state"),
+            ("XDG_CONFIG_HOME", "/srv/svc/config"),
+            ("XDG_DATA_HOME", "/srv/svc/data"),
+        ]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let set = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::Linux,
+            &lookup,
+            Some(Path::new("/home/acct")),
+        );
+        for expected in [
+            "/srv/svc/state/agent-harbor/state.db",
+            "/srv/svc/config/agent-harbor/keys",
+            "/home/acct/.local/state/agent-harbor/state.db",
+            "/home/acct/.local/share/agent-harbor/daemon.sqlite",
+            "/home/acct/.config/agent-harbor/keys",
+            "/home/acct/.config/agent-harbor/credentials/vault",
+        ] {
+            assert!(
+                set.contains(&PathBuf::from(expected)),
+                "missing {expected}: {set:?}"
+            );
+        }
+        // The same home twice adds nothing.
+        let same = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::Linux,
+            &lookup,
+            Some(Path::new("/srv/svc")),
+        );
+        assert_eq!(
+            same,
+            agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup)
+        );
+        let mac = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::MacOs,
+            &lookup,
+            Some(Path::new("/Users/acct")),
+        );
+        assert!(mac.contains(&PathBuf::from(
+            "/Users/acct/Library/Application Support/agent-harbor/daemon.sqlite"
+        )));
+    }
+
+    /// The oracle is `/etc/passwd` itself, read here independently of the
+    /// libc lookup; a host whose entry comes only from another database
+    /// (LDAP, systemd-homed) has none there and checks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn account_home_is_the_password_database_home_of_the_effective_user() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+            return;
+        };
+        let Some(expected) = passwd
+            .lines()
+            .map(|line| line.split(':').collect::<Vec<_>>())
+            .find(|fields| fields.len() >= 7 && fields[2] == uid)
+            .map(|fields| PathBuf::from(fields[5]))
+        else {
+            return;
+        };
+        assert_eq!(account_home(), Some(expected));
+    }
+
+    /// "No entry" is an answer, a failed lookup is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_account_lookup_is_not_an_account_without_an_entry() {
+        let home = || Some(PathBuf::from("/home/acct"));
+        assert_eq!(account_home_answer(0, home()).expect("found"), home());
+        let relative = Some(PathBuf::from("relative"));
+        for (ret, found) in [
+            (0, None),
+            (0, relative),
+            (libc::ENOENT, None),
+            (libc::ESRCH, None),
+        ] {
+            assert_eq!(account_home_answer(ret, found).expect("no entry"), None);
+        }
+        for error in [libc::EIO, libc::EMFILE, libc::ENOMEM, libc::ERANGE] {
+            let said = account_home_answer(error, None).expect_err("a failed lookup");
+            assert_eq!(said.raw_os_error(), Some(error));
+        }
+    }
+
+    /// The host's own database says "no entry" for a user number that no
+    /// host hands out, and does not fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_user_number_without_an_account_entry_has_no_home() {
+        assert_eq!(look_up_home_of(3_000_000_019).expect("no entry"), None);
+    }
+
+    /// A process whose lookup failed while it planned starts no sandbox, even
+    /// when the next lookup succeeds. One that found the home keeps it, and an
+    /// account without an entry is refused nothing.
+    #[test]
+    fn a_plan_made_without_the_account_home_refuses_the_launch() {
+        let new = || AccountHomeLookup {
+            known: std::sync::OnceLock::new(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let home = || Some(PathBuf::from("/home/acct"));
+        let fails = || Err(std::io::Error::other("planted"));
+
+        let planned_without = new();
+        assert_eq!(planned_without.for_a_plan(fails), None);
+        assert!(planned_without.for_a_launch(|| Ok(home())).is_err());
+
+        let known = new();
+        assert_eq!(known.for_a_plan(|| Ok(home())), home());
+        assert_eq!(known.for_a_plan(fails), home());
+        assert_eq!(known.for_a_launch(fails).expect("known"), home());
+
+        let no_entry = new();
+        assert_eq!(no_entry.for_a_plan(|| Ok(None)), None);
+        assert_eq!(no_entry.for_a_launch(|| Ok(None)).expect("no entry"), None);
+        assert!(no_entry.for_a_launch(fails).is_err());
+        assert_eq!(no_entry.for_a_launch(|| Ok(None)).expect("no entry"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_hide_entry_follows_links_within_the_limits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let home = root.join("home");
+        let workspace = root.join("ws");
+        let real = root.join("real-ssh");
+        for d in [&home, &workspace, &real] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let keep = vec![home.clone(), workspace.clone()];
+        let link = |name: &str, target: &Path| {
+            let path = home.join(name);
+            std::os::unix::fs::symlink(target, &path).expect("link");
+            path
+        };
+
+        assert_eq!(
+            resolve_hide_entry(&home.join("absent"), &keep),
+            HideEntry::Absent
+        );
+        assert_eq!(
+            resolve_hide_entry(&real, &keep),
+            HideEntry::Plain(real.clone())
+        );
+        let ssh = link(".ssh", &real);
+        assert_eq!(
+            resolve_hide_entry(&ssh, &keep),
+            HideEntry::Target {
+                path: ssh.clone(),
+                target: real.clone()
+            }
+        );
+        let dangling = link(".gnupg", &root.join("missing"));
+        assert_eq!(
+            resolve_hide_entry(&dangling, &keep),
+            HideEntry::Dangling(dangling.clone())
+        );
+        let looping = home.join(".kube");
+        std::os::unix::fs::symlink(&looping, &looping).expect("loop");
+        assert_eq!(
+            resolve_hide_entry(&looping, &keep),
+            HideEntry::Dangling(looping.clone())
+        );
+        for (name, target) in [
+            (".aws", workspace.clone()),
+            (".docker", home.clone()),
+            (".azure", root.clone()),
+            (".config-gcloud", PathBuf::from("/etc")),
+        ] {
+            let path = link(name, &target);
+            match resolve_hide_entry(&path, &keep) {
+                HideEntry::Refused(message) => {
+                    assert!(message.contains(name), "{message}");
+                }
+                other => panic!(
+                    "{name} -> {}: expected a refusal, got {other:?}",
+                    target.display()
+                ),
+            }
+        }
+        // A world-readable target outside the store is covered: it is judged
+        // by where it lies, never by its mode.
+        let public = root.join("public-credentials");
+        std::fs::write(&public, b"stand-in").expect("file");
+        std::fs::set_permissions(&public, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .expect("chmod");
+        let path = link(".netrc", &public);
+        assert_eq!(
+            resolve_hide_entry(&path, &keep),
+            HideEntry::Target {
+                path: path.clone(),
+                target: public.clone()
+            },
+            "a world-readable target outside the store is hidden"
+        );
+        // A store path, found without listing the store.
+        if let Some(store) = std::fs::canonicalize("/bin/sh")
+            .ok()
+            .filter(|target| target.starts_with("/nix/store/"))
+        {
+            let path = link(".npmrc", &store);
+            assert!(
+                matches!(
+                    resolve_hide_entry(&path, &keep),
+                    HideEntry::WorldReadable { .. }
+                ),
+                "a store target is left in view"
+            );
+        }
+    }
+
+    /// A second name, through a link, of a hidden place that holds a grant:
+    /// accepted only when the set hides the place by its own path too.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_hidden_place_with_a_grant_needs_the_places_own_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let home = root.join("home");
+        let homes = root.join("state/agents");
+        let own = homes.join("own");
+        for d in [&home, &own] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let link = root.join("link");
+        std::os::unix::fs::symlink(root.join("state"), &link).expect("link");
+        let linked = link.join("agents");
+        let keep = [home.clone()];
+        let resolve = |grants: &[&PathBuf], set: &[&PathBuf]| {
+            let grants: Vec<PathBuf> = grants.iter().copied().cloned().collect();
+            let set: Vec<PathBuf> = set.iter().copied().cloned().collect();
+            resolve_hide_entry_in_set(&linked, &keep, &grants, &set)
+        };
+
+        assert_eq!(
+            resolve(&[&own], &[&homes, &linked]),
+            HideEntry::OwnEntry {
+                path: linked.clone(),
+                target: homes.clone()
+            }
+        );
+        let by_link = link.join("agents/own");
+        let state = root.join("state");
+        for (case, grants, set) in [
+            ("no entry of its own", vec![&own], vec![&linked]),
+            (
+                "only the folder around it",
+                vec![&own],
+                vec![&state, &linked],
+            ),
+            (
+                "the grant is the place",
+                vec![&own, &homes],
+                vec![&homes, &linked],
+            ),
+            (
+                "a grant named by a link",
+                vec![&own, &by_link],
+                vec![&homes, &linked],
+            ),
+        ] {
+            let entry = resolve(&grants, &set);
+            assert!(
+                matches!(entry, HideEntry::Refused(_)),
+                "{case}: expected a refusal, got {entry:?}"
+            );
+        }
+        // Without a grant in it, the place is covered through the link.
+        assert_eq!(
+            resolve(&[&home], &[&linked]),
+            HideEntry::Target {
+                path: linked.clone(),
+                target: homes.clone()
+            }
+        );
+        // An entry of its own never lifts the refusal of a directory that
+        // every session needs.
+        let to_root = root.join("to-root");
+        std::os::unix::fs::symlink(&root, &to_root).expect("link");
+        assert!(matches!(
+            resolve_hide_entry_in_set(&to_root, &keep, &[], &[root.clone(), to_root.clone()]),
+            HideEntry::Refused(_)
+        ));
     }
 }
