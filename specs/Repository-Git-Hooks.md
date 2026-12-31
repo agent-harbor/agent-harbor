@@ -149,9 +149,11 @@ command. The older listed revisions are 4
 neither rule, and 3
 (`26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62`), which also
 refuses under `.repro-local`. ✓ It is
-vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge (facet-bridge v1 revision 2) and the superseded stub are
-vendored beside it the same way, each checked against its listed sha256 before
-it is written.
+vendored as `scripts/hooks/facet-dispatcher-v1.sh`. The bridge
+(facet-bridge v1 revision 5,
+`e52cde5c42c37f6267df0953537595d82a65b13a4d471ebade22cf12707696db`) and the
+superseded stub are vendored beside it the same way, each checked against its
+listed sha256 before it is written.
 
 ### Agent Harbor's facet
 
@@ -374,9 +376,25 @@ Harbor's own parts:
   the installer changes nothing and reports it.
 - **The kept body is re-checked.** On every install and every report, the
   installer checks `H/<event>.agent-harbor-v0` with the exact K5 recogniser.
-  The bridge's own run-time check reads header lines only, so a body that keeps
-  prek's header but no longer matches K5 passes it. Such a body is a failure of
-  the install or the report, named, and the installer leaves it in place.
+  Such a body that no longer matches is a failure of the install or the report,
+  named, and the installer leaves it in place. The bridge checks it at every run
+  too: it runs only a body whose sha256, with the `PREK=` value replaced by a
+  placeholder, is one of the four it lists, the two earlier templates for
+  `pre-commit` and for `pre-push`. A wrapper written for another event is
+  refused there, until an install that serves the event replaces the bridge.
+- **The bridge declares its configuration** on line 4
+  (`# facet-config: .pre-commit-config.yaml`), so no second `50-*` facet runs
+  it. The installer reads the first such line on lines 2 to 4 of every other
+  owner's `50-*` facet. A revision 2 bridge named `50-prek` or `50-pre-commit`
+  declares nothing and counts as running prek's default configuration.
+- **No T2 beside another owner's facet.** Where another `50-*` facet already runs
+  the configuration, the wrapper stays in the slot and the installer says so: its
+  own facet would not be written, so the wrapper would stay behind the bridge for
+  good, refused if the bridge does not list it and a second run if it does.
+- **A migration is whole or not at all.** When a step of it cannot be prepared,
+  the install fails and the hooks directory stays as it was.
+- **An earlier bridge in a shared hooks directory** stays while the launcher
+  cannot be written there: it still runs its kept wrapper.
 - **T3, its wrapper at `.repro-local` behind Reprobuild's earlier dispatcher:**
   the wrapper stays while the slot holds Reprobuild's earlier dispatcher,
   because there it is the one place Agent Harbor's checks run, and no
@@ -561,12 +579,16 @@ the real prek or python pre-commit also run in
   then `exit 0` is moved to `.d/.unlisted-dispatcher`, the canonical dispatcher
   is written, and every facet still runs.
 - **The bridge.**
-  - Agent Harbor's kept body (`.agent-harbor-v0`) replaced by content without
-    prek's header is refused by the bridge on `pre-commit` (exit 1, naming it)
-    and reported on `post-commit`.
-  - A replacement that keeps prek's header and then exits 0 is caught by the
-    installer's K5 re-check, on install and in the report.
-  - Every K5 rendering passes both checks.
+  - Agent Harbor's kept body (`.agent-harbor-v0`) replaced by other content is
+    refused by the bridge on `pre-commit` (exit 1, naming it) and reported on
+    `post-commit`.
+  - A replacement that keeps prek's header and then exits 0 is refused by the
+    bridge, and caught by the installer's K5 re-check, on install and in the
+    report.
+  - Every K5 rendering passes both checks: a commit and a push run each check
+    once. The same body with one line appended is refused.
+  - Another owner's bridge that declares the configuration keeps
+    `50-agent-harbor` out, of revision 5 and of revision 2.
 - **T2 and an earlier dispatcher at `.legacy`.** With Agent Harbor's wrapper in
   the slot and Reprobuild's earlier dispatcher at `.legacy` (or `.legacy.<n>`),
   the installer changes nothing. Reprobuild's lock refresh and certificate gate

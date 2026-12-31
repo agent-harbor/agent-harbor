@@ -154,7 +154,10 @@ fi
 readonly AH_FACET_DISPATCHER_SHA256=03169c54b3308cef3f9c6189505e795a05f2af1e6f7a073316df3f6c05e6a81a
 readonly AH_FACET_DISPATCHER_R3_SHA256=26bb75665553b4654f23cb2a707a0f1df51ef93b422122c1d3ee5051ba92cc62
 readonly AH_FACET_DISPATCHER_OLDER_SHA256="$AH_FACET_DISPATCHER_R3_SHA256 ecd7f422af26466bcbb34e69eaa2bedd769602821235f3c05c91ef3122b6d62c"
-readonly AH_FACET_BRIDGE_SHA256=d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14
+# The bridge: the current revision (5), hashed with its `# facet-config:` line
+# as `-`. Revision 2 (AH_FACET_BRIDGE_R2_SHA256) declares no configuration.
+readonly AH_FACET_BRIDGE_SHA256=e52cde5c42c37f6267df0953537595d82a65b13a4d471ebade22cf12707696db
+readonly AH_FACET_BRIDGE_R2_SHA256=d809ac93f2babb7e2a9106f28273ec9892664062f7e3321495488c762eddfc14
 readonly AH_FACET_SUPERSEDED_SHA256=32ea2f637c1e361e9335163c2ab5a3d7fa6798d161155040dd282bca302781e5
 
 # The events the dispatcher serves (its allowlist, copied from its text).
@@ -1317,23 +1320,25 @@ ah_hooks_is_own_facet() {
 }
 
 # The name of another owner's `50-*` facet in `.d` $1 that runs configuration
-# $2, or nothing: one that declares it (`# facet-config:` on line 2), or the
-# bridge kept for a prek or pre-commit shim (which runs the default
-# configuration and declares nothing).
+# $2, or nothing: one that declares it (the first `# facet-config:` on lines 2 to 4), or
+# a revision 2 bridge kept for a prek or pre-commit shim (which runs the
+# default configuration and declares nothing).
 ah_hooks_other_config_owner() {
-  local d="$1" config="$2" facet name owner
+  local d="$1" config="$2" facet name owner LC_ALL=C
   for facet in "$d"/50-*; do
     [ -f "$facet" ] || continue
     name="${facet##*/}"
     [ "$name" != "$AH_FACET_NAME" ] || continue
-    if [ "$(sed -n 2p "$facet" 2>/dev/null)" = "# facet-config: $config" ]; then
+    # The dispatcher's own rule: it skips any other name (50-prek.orig).
+    owner="${name#50-}"
+    case "$owner" in '' | [!a-z]* | *[!a-z0-9-]* | *-) continue ;; esac
+    if [ "$(sed -n '2,4{/^# facet-config: /{p;q;};}' "$facet" 2>/dev/null)" = "# facet-config: $config" ]; then
       printf '%s\n' "$name"
       return 0
     fi
-    owner="${name#50-}"
     case "$owner" in prek | pre-commit) ;; *) continue ;; esac
     case "$config" in .pre-commit-config.yaml | .pre-commit-config.yml) ;; *) continue ;; esac
-    if [ "$(ah_hooks_sha256 "$facet" 2>/dev/null)" = "$AH_FACET_BRIDGE_SHA256" ]; then
+    if [ "$(ah_hooks_sha256 "$facet" 2>/dev/null)" = "$AH_FACET_BRIDGE_R2_SHA256" ]; then
       printf '%s\n' "$name"
       return 0
     fi
@@ -1464,9 +1469,12 @@ ah_hooks_repair_chained() {
 # shared reason ($2: empty when one checkout runs H), the configuration ($3).
 # Where several checkouts run H, its facet is the pinned launcher, and nothing
 # is changed for the event unless the launcher is ready (ah_launcher_state).
+# A step that cannot be prepared ends the run: the stage may hold half of a
+# migration by then (the slot moved away, no dispatcher in it), and it is
+# dropped, so the hooks directory stays as it was.
 ah_hooks_event() {
   local event="$1" shared="$2" config="$3" slot d facet kind why aside legacy_kind other name report
-  local holder where chained=""
+  local holder where chained="" written
   slot="$AH_H/$event"
   d="$AH_H/$event.d"
   facet="$d/$AH_FACET_NAME"
@@ -1572,22 +1580,26 @@ ah_hooks_event() {
       fail "$event: Agent Harbor's earlier wrapper holds the slot and $event.agent-harbor-v0 exists already; it is left as it is."
       return 0
     fi
+    # The slot runs no facet while the wrapper holds it, so that facet's owner
+    # has not finished; converting it here would leave the kept wrapper behind
+    # the bridge for good, beside a facet that runs the same configuration.
+    if other="$(ah_hooks_other_config_owner "$d" "$config")"; then
+      say "$event: left as it is: Agent Harbor's earlier wrapper holds the slot, and $event.d/$other, which runs $config, does not run while the wrapper is there. Finish the install that wrote $event.d/$other, then move $slot out of the hooks directory and run this again."
+      return 0
+    fi
     if [ -n "$report" ]; then
       say "$event: would migrate Agent Harbor's earlier wrapper in the slot (T2) and write the facet-dispatcher and $AH_FACET_NAME."
       return 0
     fi
-    ah_hooks_ensure_d "$d" || {
-      fail "$event: cannot create $d"
-      return 0
-    }
+    ah_hooks_ensure_d "$d" || die "FAIL: $event: cannot create $d"
     # T2: bridge first (not run while the slot is the wrapper), then the
     # wrapper to its kept name, then the dispatcher: each a whole-file rename.
-    ah_hooks_put "$AH_HOOKS_VENDOR_DIR/facet-bridge-v1.sh" "$facet" "$d/.$AH_FACET_NAME.tmp.$$" >/dev/null &&
+    # All of it happens in the stage, where this run's facet replaces the
+    # bridge before anything reaches the hooks directory.
+    sed '4s|^# facet-config: -$|# facet-config: .pre-commit-config.yaml|' "$AH_HOOKS_VENDOR_DIR/facet-bridge-v1.sh" >"$ah_hooks_scratch/$event.bridge" &&
+      ah_hooks_put "$ah_hooks_scratch/$event.bridge" "$facet" "$d/.$AH_FACET_NAME.tmp.$$" >/dev/null &&
       mv -- "$slot" "$AH_H/$event.agent-harbor-v0" &&
-      ah_hooks_write_dispatcher "$slot" || {
-      fail "$event: the migration of the earlier wrapper (T2) failed"
-      return 0
-    }
+      ah_hooks_write_dispatcher "$slot" || die "FAIL: $event: the migration of the earlier wrapper (T2) failed"
     say "$event: migrated Agent Harbor's earlier wrapper (T2) and wrote the facet-dispatcher."
     ;;
   absent | current | older)
@@ -1600,26 +1612,17 @@ ah_hooks_event() {
         say "$event: the facet-dispatcher in $where is not executable, so no facet runs for $event; an install makes it executable (mode 0755)."
       fi
     else
-      ah_hooks_ensure_d "$d" || {
-        fail "$event: cannot create $d"
-        return 0
-      }
+      ah_hooks_ensure_d "$d" || die "FAIL: $event: cannot create $d"
       # A current dispatcher (its sha256 checked by ah_hooks_kind) whose
       # execute bit is clear is skipped by git, and with it every facet.
       if [ "$kind" = current ] && [ ! -x "$holder" ]; then
-        chmod 0755 -- "$holder" || {
-          fail "$event: cannot make the facet-dispatcher in $holder executable"
-          return 0
-        }
+        chmod 0755 -- "$holder" || die "FAIL: $event: cannot make the facet-dispatcher in $holder executable"
         say "$event: the facet-dispatcher in $where was not executable, so no facet ran; made it executable (mode 0755)."
       fi
       if [ -n "$chained" ] && [ "$kind" = older ]; then
         ah_hooks_repair_chained "$event" || return 0
       elif [ "$kind" != current ]; then
-        ah_hooks_write_dispatcher "$slot" || {
-          fail "$event: cannot write the facet-dispatcher into $slot"
-          return 0
-        }
+        ah_hooks_write_dispatcher "$slot" || die "FAIL: $event: cannot write the facet-dispatcher into $slot"
         say "$event: wrote the facet-dispatcher."
       fi
     fi
@@ -1629,34 +1632,22 @@ ah_hooks_event() {
       fail "$event: $where carries the facet-dispatcher's marker but its sha256 is not listed; an install moves it to $event.d/.unlisted-dispatcher and writes the canonical text."
       return 0
     fi
-    ah_hooks_ensure_d "$d" || {
-      fail "$event: cannot create $d"
-      return 0
-    }
+    ah_hooks_ensure_d "$d" || die "FAIL: $event: cannot create $d"
     aside="$(ah_hooks_free_unlisted "$d")"
-    mv -- "$holder" "$d/$aside" && ah_hooks_write_dispatcher "$holder" || {
-      fail "$event: cannot replace the unlisted dispatcher"
-      return 0
-    }
+    mv -- "$holder" "$d/$aside" && ah_hooks_write_dispatcher "$holder" || die "FAIL: $event: cannot replace the unlisted dispatcher"
     say "$event: WARNING: $where carried the facet-dispatcher's marker but no listed sha256; moved it, unchanged, to $event.d/$aside (never run) and wrote the canonical dispatcher. Look at it, then delete it."
     ;;
   unknown)
     if [ -n "$report" ]; then
       say "$event: would adopt the hook in the slot (unknown content) into $event.d as 8x-local, unchanged, and write the facet-dispatcher."
     else
-      ah_hooks_ensure_d "$d" || {
-        fail "$event: cannot create $d"
-        return 0
-      }
+      ah_hooks_ensure_d "$d" || die "FAIL: $event: cannot create $d"
       if [ -x "$slot" ]; then why=x; else why=-; fi
       if ! name="$(ah_hooks_free_local "$d" "$why")"; then
         refuse "$event: the hook in the slot is not one this installer knows, and $event.d has no free 80-local..89-local to adopt it into ($(cd "$d" && ls -d 8?-local .disabled-8?-local 2>/dev/null | tr '\n' ' ')). Nothing is written for $event."
         return 0
       fi
-      mv -- "$slot" "$d/$name" && ah_hooks_write_dispatcher "$slot" || {
-        fail "$event: cannot adopt the hook in the slot"
-        return 0
-      }
+      mv -- "$slot" "$d/$name" && ah_hooks_write_dispatcher "$slot" || die "FAIL: $event: cannot adopt the hook in the slot"
       say "$event: adopted the hook that was in the slot, unchanged, as $event.d/$name, and wrote the facet-dispatcher."
     fi
     ;;
@@ -1691,11 +1682,9 @@ ah_hooks_event() {
     cp -- "$ah_launcher_body" "$ah_hooks_scratch/$event.facet"
   else
     ah_hooks_render_facet "$event" "$AH_TOP" "$config" >"$ah_hooks_scratch/$event.facet"
-  fi || {
-    fail "$event: cannot render the facet"
-    return 0
-  }
-  case "$(ah_hooks_put "$ah_hooks_scratch/$event.facet" "$facet" "$d/.$AH_FACET_NAME.tmp.$$")" in
+  fi || die "FAIL: $event: cannot render the facet"
+  written="$(ah_hooks_put "$ah_hooks_scratch/$event.facet" "$facet" "$d/.$AH_FACET_NAME.tmp.$$")" || die "FAIL: $event: cannot write $facet"
+  case "$written" in
   written)
     if [ -n "$shared" ]; then
       say "$event: wrote the pinned launcher as $event.d/$AH_FACET_NAME ($ah_launcher_reason)."
@@ -1704,20 +1693,18 @@ ah_hooks_event() {
     fi
     ;;
   esac
-  [ -f "$facet" ] || {
-    fail "$event: cannot write $facet"
-    return 0
-  }
   [ -z "$chained" ] ||
     say "$event: Reprobuild's earlier dispatcher (K1) holds the slot and runs the facet-dispatcher at $event.repro-local, which runs $AH_FACET_NAME."
   # T5: its leftovers of T2, now that the real facet replaced the bridge.
   if [ -e "$AH_H/$event.agent-harbor-v0" ] && ! ah_hooks_k1_aside "$slot" >/dev/null; then
-    rm -f -- "$AH_H/$event.agent-harbor-v0" && say "$event: removed $event.agent-harbor-v0 (its facet replaced the bridge)."
+    rm -f -- "$AH_H/$event.agent-harbor-v0" || die "FAIL: $event: cannot remove $AH_H/$event.agent-harbor-v0"
+    say "$event: removed $event.agent-harbor-v0 (its facet replaced the bridge)."
   fi
   # T3: its earlier wrapper behind Reprobuild's earlier dispatcher now runs as the facet.
   if ah_hooks_is_wrapper "$AH_H/$event.repro-local"; then
-    ah_hooks_put "$AH_HOOKS_VENDOR_DIR/facet-superseded-v1.sh" "$AH_H/$event.repro-local" "$AH_H/.$event.repro-local.tmp.$$" >/dev/null &&
-      say "$event: replaced the earlier wrapper at $event.repro-local with the superseded stub (T3): it runs as $AH_FACET_NAME now."
+    ah_hooks_put "$AH_HOOKS_VENDOR_DIR/facet-superseded-v1.sh" "$AH_H/$event.repro-local" "$AH_H/.$event.repro-local.tmp.$$" >/dev/null ||
+      die "FAIL: $event: cannot replace the earlier wrapper at $AH_H/$event.repro-local"
+    say "$event: replaced the earlier wrapper at $event.repro-local with the superseded stub (T3): it runs as $AH_FACET_NAME now."
   fi
   # T4: its saved copy of Reprobuild's earlier dispatcher, after T1.
   if [ -e "$d/90-reprobuild" ]; then
