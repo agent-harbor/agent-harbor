@@ -213,7 +213,9 @@ Serves: RGH-REQ1.
   that runs the git command again with the dev shell's tools (below). A missing
   or unreadable
   configuration, and a pinned prek that is gone from the store, fail a
-  blocking event by name. A `post-*` event only reports.
+  blocking event by name; for the prek, the launcher names its path and the
+  installer that restores it, and never falls back to a prek on `PATH` or in
+  the work tree. A `post-*` event only reports.
 - **A hooks directory that is no longer shared** (its linked worktrees were
   removed) gets the single-checkout body again on the next install, written
   over the launcher. The garbage-collection root and the copy of the rows
@@ -227,15 +229,13 @@ Serves: RGH-REQ1.
 Serves: RGH-REQ1.
 
 ✓ Implemented: the installer writes it from the template and the rows, as
-below. ☐ Reprobuild's facet composition lists the earlier template and awaits
-the sha256 of the current one. Until a template is listed, `repro health`
-reports a launcher written from it `warn` (closure rows unreadable) or
-`not listed`, never `ok`.
+below. Reprobuild's facet composition lists the current template and the
+earlier one.
 
 - **The template.** Its name is `agent-harbor-prek-v2`, and it is vendored as
   `scripts/hooks/agent-harbor-prek-v2.sh`. It has two per-install lines: line
-  2, `# facet-config: <path>`, and `PREK=<store path>`. Its sha256, the one to
-  be listed, is taken with those lines written as the placeholders
+  2, `# facet-config: <path>`, and `PREK=<store path>`. Its listed
+  sha256 is taken with those lines written as the placeholders
   `# facet-config: -` and `PREK=@PREK@`:
   `0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943`. The
   one configuration path it may declare is `.pre-commit-config.yaml`.
