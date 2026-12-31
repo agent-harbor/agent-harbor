@@ -38,6 +38,12 @@ pub trait ExtensionStore {
         Vec::new()
     }
 
+    /// Why this store cannot tell whether it holds the Extension `name`: a root
+    /// or the entry of that name cannot be read. `None` when it can tell.
+    fn cannot_tell(&self, _name: &str) -> Option<ExtensionError> {
+        None
+    }
+
     /// The Extension names, sorted, that have a link in this store and no
     /// installed Extension. A link is not used ([`unused_link`] says so); a
     /// store that is not on disk has none.
@@ -132,6 +138,10 @@ impl ExtensionStore for DirExtensionStore {
             }
         }
         names.into_iter().collect()
+    }
+
+    fn cannot_tell(&self, name: &str) -> Option<ExtensionError> {
+        self.find(name).err().filter(|error| matches!(error, ExtensionError::Io { .. }))
     }
 
     fn unused_links(&self) -> Vec<String> {

@@ -2798,7 +2798,9 @@ each declares its default enablement, which is the lowest-precedence value of it
 - **Installed by default.** A built-in answers for its name wherever an installed
   Extension does — `info`, `options`, `enable`, launches and the server's task
   materialization — without `ah extensions add`. An Extension installed into the
-  store under the same name shadows the built-in and its default.
+  store under the same name shadows the built-in and its default. Where an entry of
+  that name, or the store, cannot be read, no built-in answers for the name.
+  _Pending approval._
 - **Default enablement.** A built-in's manifest declares it with
   `default_enabled = true | false` (absent: no default). The declared values form
   one configuration layer at the lowest precedence of all, below the system

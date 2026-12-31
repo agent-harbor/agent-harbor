@@ -253,7 +253,9 @@ impl BuiltinCatalog {
     /// built-in that declares `default_enabled` and is not shadowed by an
     /// Extension of the same name in `installed` (an installed copy replaces
     /// the built-in, so the built-in's default is not its default). `None`
-    /// when no built-in contributes a key.
+    /// when no built-in contributes a key. One of a name of which `installed`
+    /// cannot tell whether it holds it ([`ExtensionStore::cannot_tell`])
+    /// contributes none.
     pub fn default_enablement_document(&self, installed: &dyn ExtensionStore) -> Option<J> {
         let mut extensions = Map::new();
         for entry in self.entries.values() {
@@ -261,6 +263,15 @@ impl BuiltinCatalog {
                 continue;
             };
             if installed.extension_dir(&entry.name).is_some() {
+                continue;
+            }
+            if let Some(error) = installed.cannot_tell(&entry.name) {
+                tracing::warn!(
+                    extension = %entry.name,
+                    error = %error,
+                    "the Extension store cannot be read for this Extension; the built-in of that \
+                     name contributes no default"
+                );
                 continue;
             }
             let mut fields = Map::new();
@@ -293,7 +304,8 @@ impl BuiltinCatalog {
 
 /// An [`ExtensionStore`] over installed Extensions and the built-ins: an
 /// installed Extension wins, a built-in answers for any name the store does
-/// not hold ("installed by default").
+/// not hold ("installed by default"). Where the store cannot tell whether it
+/// holds the name ([`ExtensionStore::cannot_tell`]), no built-in answers.
 pub struct LayeredExtensionStore<'a> {
     installed: &'a dyn ExtensionStore,
     builtins: &'a BuiltinCatalog,
@@ -374,6 +386,10 @@ impl LayeredExtensionStore<'_> {
             if installed_names.contains(&entry.name) || !entry.manifest.has_category(category) {
                 continue;
             }
+            if let Some(error) = self.installed.cannot_tell(&entry.name) {
+                listing.problems.push(format!("Extension {}: {error}", entry.name));
+                continue;
+            }
             listing.entries.push(CategorizedExtension {
                 name: entry.name.clone(),
                 manifest: entry.manifest.clone(),
@@ -415,6 +431,9 @@ impl LayeredExtensionStore<'_> {
                 .map(|manifest| Some((manifest, ExtensionSource::Installed(dir.clone()))))
                 .with_context(|| format!("installed Extension {name} ({})", dir.display()));
         }
+        if let Some(error) = self.installed.cannot_tell(name) {
+            return Err(error).with_context(|| format!("Extension {name}"));
+        }
         Ok(self
             .builtins
             .get(name)
@@ -435,6 +454,10 @@ fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest> {
 }
 
 impl ExtensionStore for LayeredExtensionStore<'_> {
+    fn cannot_tell(&self, name: &str) -> Option<crate::ExtensionError> {
+        self.installed.cannot_tell(name)
+    }
+
     fn unused_links(&self) -> Vec<String> {
         self.installed.unused_links()
     }
@@ -442,13 +465,27 @@ impl ExtensionStore for LayeredExtensionStore<'_> {
     fn extension_names(&self) -> Vec<String> {
         let mut names: std::collections::BTreeSet<String> =
             self.installed.extension_names().into_iter().collect();
-        names.extend(self.builtins.entries().map(|entry| entry.name.clone()));
+        names.extend(
+            self.builtins
+                .entries()
+                .filter(|entry| self.installed.cannot_tell(&entry.name).is_none())
+                .map(|entry| entry.name.clone()),
+        );
         names.into_iter().collect()
     }
 
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return Some(dir);
+        }
+        if let Some(error) = self.installed.cannot_tell(name) {
+            tracing::warn!(
+                extension = name,
+                error = %error,
+                "the Extension store cannot be read for this Extension; no built-in of that name \
+                 is used in its place"
+            );
+            return None;
         }
         match self.builtins.materialized_dir(name) {
             Ok(dir) => dir,
@@ -517,6 +554,10 @@ impl InstalledWithBuiltins {
 }
 
 impl ExtensionStore for InstalledWithBuiltins {
+    fn cannot_tell(&self, name: &str) -> Option<crate::ExtensionError> {
+        self.installed.cannot_tell(name)
+    }
+
     fn unused_links(&self) -> Vec<String> {
         self.installed.unused_links()
     }
@@ -1221,6 +1262,37 @@ mod tests {
             Some(overlay.path().join(BUILTIN_CATEGORY).join("undeclared"))
         );
         assert_eq!(layered.extension_dir("nowhere"), None);
+    }
+
+    /// A built-in does not stand in for an entry of the store that cannot be
+    /// read, whose Extension it may shadow. Control: another built-in answers.
+    #[cfg(unix)]
+    #[test]
+    fn no_builtin_answers_for_an_entry_that_cannot_be_read() {
+        let overlay = tempfile::tempdir().expect("tempdir");
+        write_builtin(overlay.path(), "blocked", Some(true));
+        write_builtin(overlay.path(), "plain", Some(true));
+        let catalog = BuiltinCatalog::discover(&AhLib::new(None, Some(overlay.path().into())));
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("blocked"), "a file, not a folder").expect("write");
+        let store = DirExtensionStore::new(vec![root.path().to_path_buf()]);
+        let layered = LayeredExtensionStore::new(&store, &catalog);
+
+        let dir = layered.extension_dir("blocked");
+        assert_eq!(dir, None, "a built-in stands in for the entry");
+        assert!(layered.extension_dir("plain").is_some());
+        let resolved = layered.resolve("blocked");
+        assert!(resolved.is_err(), "resolved to a built-in: {resolved:?}");
+        assert!(matches!(layered.resolve("plain"), Ok(Some(_))));
+        let names = layered.extension_names();
+        assert!(!names.contains(&"blocked".to_string()), "{names:?}");
+        assert!(names.contains(&"plain".to_string()));
+        let defaults = catalog.default_enablement_document(&store).expect("some defaults");
+        assert!(
+            defaults["extensions"].get("blocked").is_none(),
+            "a default of the built-in: {defaults}"
+        );
+        assert_eq!(defaults["extensions"]["plain"]["enabled"], true);
     }
 
     /// Writes a minimal valid Workspace Template Extension `name` under
