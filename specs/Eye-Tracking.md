@@ -1,6 +1,6 @@
 ---
 title: Eye Tracking
-status: Draft
+status: Approved
 last_updated: 2026-11-23
 ---
 
