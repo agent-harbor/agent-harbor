@@ -1,0 +1,120 @@
+#+TITLE: The browser usage runtime carries the cloud launcher's reset claim, so the AL27 passive-read guard is red for a deliberate call and can no longer show an unwanted one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-25
+  :observed_in: agent-harbor @ 715daf468d (origin/agents; the claim since 3b2703eba3)
+  :area: crates/ah-cli/src/browser_usage_runtime.js, crates/ah-account-limits/tests/passive_reset_reads.rs
+  :END:
+
+* Observed
+
+  =test_al27_no_collector_or_proxy_path_claims_lists_or_reserves_a_reset=
+  (=crates/ah-account-limits/tests/passive_reset_reads.rs=) fails. It was
+  run on a tree that is =origin/agents= 715daf468d plus a change that does
+  not touch either file named above, and it was the only failure among the
+  257 tests of =ah-account-limits=. It reports one violation:
+
+  : crates/ah-cli/src/browser_usage_runtime.js:599: reset_rate_limit
+
+  That is the claim =POST …/api/organizations/<org>/reset_rate_limits= that
+  =inPageResetsClaim()= sends. The runtime's =resetsClaim()= runs it.
+
+  It has not been run on a clean 715daf468d. That it is red there was
+  established by reading:
+  - neither file differs between that commit and the tree above;
+  - 3b2703eba3 (2026-12-10, =fix(cloud): banked resets through the web
+    session; weekly-only gate=) added =inPageResetsClaim()= and
+    =resetsClaim()= to the runtime and left the guard unchanged;
+  - since then no commit on =origin/agents= has changed either file, up to
+    bfc0f73b25 (2026-12-31).
+
+* Expected
+
+  The two specs each describe their part correctly, and each part is
+  deliberate. The defect is that they share a file.
+
+  - [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]]
+    (the =web= route, CLD-REQ12, and the claim's send step) puts the claim
+    in the usage runtime. The cloud launcher runs =resetsClaim()= through
+    =ah browser run-script=, under the claim gate of CLD-REQ17.
+  - [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]],
+    § Banked resets (AL27): "This store reads and displays the resets; it
+    never spends one (AL-REQ8)."
+  - The milestone entry of the test
+    (=milestones/2026-10-21-Account-Limits-Dashboard.milestones.org=, AL27)
+    names the browser usage runtime as one of the scanned request-making
+    sources.
+
+  The account-limits browser collector
+  (=crates/ah-cli/src/daemon/browser_page_collector.rs=) runs the same
+  runtime. =browser.rs= (=prepare_browser_script=) prepends the whole of
+  =USAGE_SCRIPT_RUNTIME= to the script of every service the runtime knows
+  (=claude= among them), so the collector's page carries a
+  callable claim it never uses.
+
+  The guard should be green on =origin/agents=, and red only when a
+  collector source gains a claim, list or opt-in.
+
+* Evidence
+
+  Read on =origin/agents= 715daf468d:
+  - =crates/ah-account-limits/tests/passive_reset_reads.rs=: =ROOTS= lists
+    =crates/ah-cli/src/browser_usage_runtime.js=. =FORBIDDEN= holds
+    =reset_rate_limit=. =REFUSAL_LIST_LINES= exempts lines of
+    =llm-api-proxy/src/remote/path_policy.rs= only.
+  - =crates/ah-cli/src/browser_usage_runtime.js=: =inPageResetsClaim()=
+    builds the claim URL in a template literal holding =reset_rate_limits=.
+  - =git show --stat 3b2703eba3= lists the runtime and not the test.
+
+  To reproduce: =just test-rust-package-focused ah-account-limits
+  test_al27_no_collector_or_proxy_path_claims_lists_or_reserves_a_reset=.
+
+  While the guard is red for this line, a new and unwanted claim, list or
+  opt-in in any scanned source fails the same test. Nobody can tell that
+  red from this one, so the guard has stopped guarding.
+
+* Suggested direction
+
+  Take the claim out of the runtime, so the page the collector runs holds
+  no claim. The guard's lists stay as they are, and it goes green.
+
+  The two callers cannot be told apart by the command today: the cloud
+  launcher's web claim (=WebTransport= in =crates/ah-cli/src/cloud/resets.rs=)
+  and the collector both call =AhBrowserRunner::run_script_with_fallback=
+  with =BrowserService::Claude=, so both reach =ah browser run-script
+  --service claude= and =prepare_browser_script=. Two ways:
+
+  1. *The claim script carries the claim.* =ah_claude_cloud::web_claim_script=
+     (outside =ROOTS=) holds the in-page =POST= itself. The runtime exports
+     only what the claim needs from it: loading the account's claude.ai
+     page, which =resetsClaim()= now does through =claudeResetsPage()= and
+     the runtime's private login checks. No new flag. Preferred.
+  2. *A second script on an opt-in.* =inPageResetsClaim()= and
+     =resetsClaim()= move to a script of their own, which =run-script=
+     prepends only when a new flag asks for it and =AhBrowserRunner= passes
+     it on the web claim only. The new script needs the runtime's page
+     helpers exported, and an entry in =eslint.config.mjs=.
+
+  Either way two documents change with the code:
+  - =specs/3rd-Party-Agents/Claude-Code-Web.md=, § Design: banked resets,
+    the =web= route, which says =ah= runs "the usage runtime's
+    =resetsRead()= or =resetsClaim()="; it must then name where the claim lives;
+  - the AL27 milestone entry of the test, which reads =status: passing=.
+
+  Rejected: an exemption line in =REFUSAL_LIST_LINES= for the runtime.
+  - It turns the test green but leaves the claim callable in every page the
+    collector opens.
+  - It weakens the one source guard over the collectors' request paths.
+
+  Red test: =test_al27_no_collector_or_proxy_path_claims_lists_or_reserves_a_reset=.
+  Add two assertions to it: no =ROOTS= entry covers the file that now holds
+  the claim, and the runtime the collector loads holds no =resetsClaim=.
+
+* Related
+
+  - =specs/3rd-Party-Agents/Claude-Code-Web.md=, § Design: banked resets
+    (CLD-M10, CLD-M11)
+  - =specs/Account-Limits-Dashboard.md=, § Banked resets (AL27)
+  - =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org=, AL27
