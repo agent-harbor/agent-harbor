@@ -371,9 +371,24 @@ Harbor's own parts:
   `H/<event>.agent-harbor-v0`, and `50-agent-harbor` is the bridge until its real
   facet is written. T2 applies only when no Reprobuild earlier dispatcher (K1)
   sits at `H/<event>.legacy` or `H/<event>.legacy.<n>`. Older installers left
-  that layout, and there the wrapper runs K1 after its own checks: bridging it
+  that layout, and there the wrapper runs K1 before its own checks: bridging it
   and later removing the bridge would leave nothing that runs K1. In that layout
   the installer changes nothing and reports it.
+- **The facet-dispatcher behind its wrapper.** An older installer, run over the
+  facets, leaves the wrapper in the slot and the dispatcher at `<event>.legacy`.
+  The dispatcher goes back into the slot, and T2 applies to the wrapper. Where
+  something else already runs the configuration, the wrapper is removed instead
+  (T2b), since it would run it a second time.
+- **One dispatcher per event.** Once the slot holds the facet-dispatcher, a
+  listed revision at `<event>.legacy` or `<event>.legacy.<n>` is removed. A
+  framework run from a facet would run it again, and the dispatcher refuses that.
+  An unlisted one is a failure of the install and of the report, and stays.
+- **An adopted hook** loses its group and world write bits, at adoption and on
+  every later install, which the installer says, since the dispatcher refuses a
+  facet others can write to. A hook that another user owns is not adopted: the
+  event is refused.
+- **Reprobuild's repository hook** in the slot is another owner's known shape: it
+  is left and named.
 - **The kept body is re-checked.** On every install and every report, the
   installer checks `H/<event>.agent-harbor-v0` with the exact K5 recogniser.
   Such a body that no longer matches is a failure of the install or the report,
@@ -386,11 +401,23 @@ Harbor's own parts:
   (`# facet-config: .pre-commit-config.yaml`), so no second `50-*` facet runs
   it. The installer reads the first such line on lines 2 to 4 of every other
   owner's `50-*` facet. A revision 2 bridge named `50-prek` or `50-pre-commit`
-  declares nothing and counts as running prek's default configuration.
+  declares nothing and counts as running prek's default configuration. Two more
+  hooks count as running a configuration, the one their `--config` names or else
+  `.pre-commit-config.yaml`: a pre-commit or prek shim, or the hook of
+  Reprobuild's repository installer, at `<event>.repro-local` behind
+  Reprobuild's bridge; and an adopted `8x-local` that `exec`s a framework's
+  `hook-impl`. Beside either, `50-agent-harbor` would run the checks twice, so
+  it is not written, and the installer names the hook that runs them. A
+  configuration the installer cannot tell to be this one does not count, nor
+  does a hook that names another directory (`--cd`).
+- **A facet that is there stays current.** Where `50-agent-harbor` exists and
+  something else runs the configuration too, the installer keeps it up to date
+  and says that the checks run twice, and from where.
 - **No T2 beside another owner's facet.** Where another `50-*` facet already runs
-  the configuration, the wrapper stays in the slot and the installer says so: its
-  own facet would not be written, so the wrapper would stay behind the bridge for
-  good, refused if the bridge does not list it and a second run if it does.
+  the configuration, the wrapper stays in the slot (unless the facet-dispatcher
+  sits at `.legacy`, above) and the installer says so: its own facet would not be
+  written, so the wrapper would stay behind the bridge for good, refused if the
+  bridge does not list it and a second run if it does.
 - **A migration is whole or not at all.** When a step of it cannot be prepared,
   the install fails and the hooks directory stays as it was.
 - **An earlier bridge in a shared hooks directory** stays while the launcher
@@ -593,6 +620,17 @@ the real prek or python pre-commit also run in
   the slot and Reprobuild's earlier dispatcher at `.legacy` (or `.legacy.<n>`),
   the installer changes nothing. Reprobuild's lock refresh and certificate gate
   still run once.
+- **Older layouts.**
+  - The facet-dispatcher at `.legacy` behind the wrapper: a commit after the
+    install runs the checks once, with or without another facet that runs them.
+  - A second listed copy at `.legacy` or `.legacy.<n>` is removed; other content
+    and other names there stay. An unlisted one fails an install and a report.
+  - A group- or world-writable hook is adopted and runs. Another user's is not
+    adopted.
+  - `50-agent-harbor` stays out beside a framework hook that Reprobuild's bridge
+    runs from `.repro-local`, and beside an adopted wrapper that runs the same
+    configuration. It is written beside one that names another configuration, and
+    beside one that nothing runs.
 - **No facet before the dispatcher.** With Reprobuild's earlier dispatcher in
   the slot, the installer writes no `50-agent-harbor` and leaves the wrapper at
   `.repro-local`. A commit runs Agent Harbor's checks once, and after T1 they

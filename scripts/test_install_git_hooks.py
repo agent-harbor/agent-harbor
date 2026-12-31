@@ -395,6 +395,8 @@ def k1(event: str) -> str:
         "#!/bin/sh\n"
         "# reprobuild hook dispatcher protocol=2\n"
         "# (fixture: scripts/test_install_git_hooks.py)\n"
+        # The real one looks for a framework's shim behind it with such a pattern.
+        "is_shim() { grep -Eq '^ *exec .*prek +hook-impl ' \"$1\"; }\n"
         'd="$(cd "$(dirname "$0")" && pwd)"\n'
         f'if [ -e "$d/{event}.repro-local" ]; then "$d/{event}.repro-local" "$@" || exit $?; fi\n'
         f'if [ -e "$d/{event}.repro-managed" ]; then "$d/{event}.repro-managed" "$@" || exit $?; fi\n'
@@ -1397,6 +1399,7 @@ class MigrationTests(HookFixture):
                         after["pre-commit.d/80-local"], before["pre-commit.d/80-local"]
                     )
                     self.assertIn("80-local", result.stderr, self.log.hint())
+                    self.assert_real_facet("pre-commit")
                     continue
                 self.assertEqual(after, before, f"{label}: {self.log.hint()}")
                 self.assertFalse(any(self.hooks.glob("pre-commit.d/8?-local")), label)
@@ -1444,6 +1447,326 @@ class MigrationTests(HookFixture):
         )
         self.assertTrue(saved.exists(), "removed only after T1")
         self.assertTrue(mine.exists(), "not a temporary's name")
+
+
+class OlderLayoutTests(HookFixture):
+    """Layouts that older installers and a bare `prek install` left behind:
+    each converges, or is named, and no check is lost or runs twice."""
+
+    PREK_FACET = (
+        "#!/bin/sh\n# facet-config: .pre-commit-config.yaml\n"
+        'echo other:pre-commit >>"$AH_TEST_MARKS"\n'
+    )
+
+    def test_the_dispatcher_behind_the_wrapper_goes_back_into_the_slot(self) -> None:
+        current = VENDORED["dispatcher"].read_text(encoding="utf-8")
+        for revision, text in (("5", current), ("4", self.revision_4())):
+            for facet_there in (False, True):
+                with self.subTest(revision=revision, facet_there=facet_there):
+                    shutil.rmtree(self.hooks)
+                    self.hooks.mkdir()
+                    if facet_there:
+                        self.install()
+                    self.plant("pre-commit.legacy", text)
+                    self.plant("pre-commit", k5("pre-commit"))
+                    self.commit()
+                    self.assertEqual(
+                        self.take_marks(),
+                        ["prek:pre-commit"] * (2 if facet_there else 1),
+                        f"fixture: {self.log.hint()}",
+                    )
+                    before = self.snapshot()
+                    report = self.install("--report")
+                    self.assertIn("(T2)", report.stderr, self.log.hint())
+                    self.assertIn("would remove pre-commit.legacy,", report.stderr)
+                    self.assertEqual(self.snapshot(), before, self.log.hint())
+                    self.install()
+                    self.assert_dispatcher("pre-commit")
+                    self.assert_real_facet("pre-commit")
+                    for name in ("pre-commit.legacy", "pre-commit.agent-harbor-v0"):
+                        self.assertFalse(self.hook(name).exists(), self.log.hint())
+                    self.commit()
+                    self.assertEqual(
+                        self.take_marks(), ["prek:pre-commit"], self.log.hint()
+                    )
+
+    def test_the_wrapper_goes_where_another_facet_runs_the_configuration(self) -> None:
+        self.plant("pre-commit.d/50-prek", self.PREK_FACET)
+        self.plant("pre-commit.legacy", VENDORED["dispatcher"].read_text())
+        self.plant("pre-commit.legacy.1", VENDORED["dispatcher"].read_text())
+        self.plant("pre-commit", k5("pre-commit"))
+        self.commit()
+        self.assertEqual(
+            self.take_marks(), ["other:pre-commit", "prek:pre-commit"], self.log.hint()
+        )
+        before = self.snapshot()
+        report = self.install("--report")
+        self.assertIn("twice", report.stderr, self.log.hint())
+        self.assertEqual(self.snapshot(), before, self.log.hint())
+        self.install()
+        self.assert_dispatcher("pre-commit")
+        for name in ("legacy", "legacy.1", "agent-harbor-v0", f"d/{FACET}"):
+            self.assertFalse(self.hook(f"pre-commit.{name}").exists(), self.log.hint())
+        self.commit()
+        self.assertEqual(self.take_marks(), ["other:pre-commit"], self.log.hint())
+
+    def test_a_second_copy_of_the_dispatcher_is_removed(self) -> None:
+        dispatcher = VENDORED["dispatcher"].read_text(encoding="utf-8")
+        for slot in ("current", "absent"):
+            with self.subTest(slot=slot):
+                self.install()
+                if slot == "absent":
+                    self.hook("pre-commit").unlink()
+                copies = ("pre-commit.legacy", "pre-commit.legacy.2")
+                kept = {
+                    "pre-commit.legacy.old": dispatcher,
+                    "pre-commit.legacy.3": foreign("pre-commit"),
+                }
+                self.plant(copies[0], dispatcher)
+                self.plant(copies[1], self.older_dispatcher())
+                for name, text in kept.items():
+                    self.plant(name, text)
+                before = self.snapshot()
+                report = self.install("--report")
+                self.assertEqual(self.snapshot(), before, self.log.hint())
+                result = self.install()
+                self.assert_dispatcher("pre-commit")
+                for name in copies:
+                    self.assertIn(f"would remove {name},", report.stderr)
+                    self.assertIn(f"removed {name},", result.stderr, self.log.hint())
+                    self.assertFalse(self.hook(name).exists(), self.log.hint())
+                for name, text in kept.items():
+                    self.assertEqual(self.hook(name).read_text(), text)
+
+    def test_an_unlisted_dispatcher_at_legacy_fails_the_install(self) -> None:
+        spoof = "#!/bin/sh\n# facet-dispatcher v1 revision 99\nexit 0\n"
+        for slot in (VENDORED["dispatcher"].read_text(), k5("pre-commit")):
+            for arguments in ((), ("--report",)):
+                with self.subTest(slot=slot[:60], arguments=arguments):
+                    self.plant("pre-commit", slot)
+                    self.plant("pre-commit.legacy", spoof)
+                    result = self.install_fails(*arguments)
+                    named = [
+                        line
+                        for line in result.stderr.splitlines()
+                        if "FAIL" in line and "pre-commit.legacy" in line
+                    ]
+                    self.assertEqual(len(named), 1, self.log.hint())
+                    self.assertEqual(self.hook("pre-commit").read_text(), slot)
+                    self.assertEqual(
+                        self.hook("pre-commit.legacy").read_text(), spoof
+                    )
+
+    def test_an_adopted_hook_others_can_write_to_still_runs(self) -> None:
+        for mode in (0o775, 0o757):
+            with self.subTest(mode=oct(mode)):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                self.plant("pre-commit", foreign("pre-commit"), mode=mode)
+                self.hook("pre-commit").chmod(mode)
+                report = self.install("--report")
+                self.assertIn("write bits", report.stderr, self.log.hint())
+                result = self.install()
+                self.assertIn("write bits", result.stderr, self.log.hint())
+                adopted = self.hook("pre-commit.d/80-local")
+                self.assertEqual(adopted.read_text(), foreign("pre-commit"))
+                self.assertEqual(stat.S_IMODE(adopted.stat().st_mode), 0o755)
+                self.commit()
+                self.assertEqual(
+                    self.take_marks(), ["prek:pre-commit", "local:pre-commit"]
+                )
+
+    def test_a_hook_of_another_user_is_not_adopted(self) -> None:
+        """No second user in a test: `find` answers for the slot as it would there."""
+        real = shutil.which("find")
+        write_executable(
+            self.bin / "find",
+            "#!/bin/sh\n"
+            f'case "$1 $3" in "{self.hooks}/pre-commit -user") exit 0 ;; esac\n'
+            f'exec {real} "$@"\n',
+        )
+        self.plant("pre-commit", foreign("pre-commit"))
+        for arguments in (("--report",), ()):
+            with self.subTest(arguments=arguments):
+                result = self.install_fails(*arguments)
+                self.assertIn("not owned", result.stderr, self.log.hint())
+                self.assertEqual(
+                    self.hook("pre-commit").read_text(), foreign("pre-commit")
+                )
+                self.assertFalse(self.hook("pre-commit.d").exists(), self.log.hint())
+        self.assert_real_facet("pre-push")
+
+    def test_a_framework_hook_behind_reprobuilds_bridge_keeps_ours_out(self) -> None:
+        k6 = (
+            "#!/usr/bin/env bash\n"
+            "# git-hooks: generated by scripts/install-git-hooks.sh\n"
+            "exec prek hook-impl --config .pre-commit-config.yaml "
+            '--hook-type=pre-commit --hook-dir "${0%/*}" -- "$@"\n'
+        )
+        other_file = k6.replace(".pre-commit-config.yaml", "other.yaml")
+        self.assertNotEqual(k6, other_file)
+        subproject = k8("pre-commit").replace(' -- "$@"', ' --cd="platform" -- "$@"')
+        self.assertNotEqual(k8("pre-commit"), subproject)
+        for label, chained, ours in (
+            ("K8", k8("pre-commit"), False),
+            ("K8, of a subproject", subproject, True),
+            ("K4", K4, False),
+            ("K6", k6, False),
+            ("K6, another configuration", other_file, True),
+            ("K5, its own", k5("pre-commit"), True),
+        ):
+            with self.subTest(chained=label):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                self.plant("pre-commit", k1("pre-commit"))
+                self.plant("pre-commit.repro-managed", k2("pre-commit"))
+                self.plant("pre-commit.repro-local", chained)
+                self.reprobuild()
+                for arguments in (("--report",), ()):
+                    result = self.install(*arguments)
+                    self.assertEqual(
+                        "pre-commit.repro-local already runs" in result.stderr,
+                        not ours,
+                        self.log.hint(),
+                    )
+                self.assertEqual(self.hook(f"pre-commit.d/{FACET}").exists(), ours)
+                if label in ("K8", "K6", "K5, its own"):
+                    self.commit()
+                    self.assertEqual(
+                        self.take_marks(),
+                        ["prek:pre-commit", "managed:pre-commit"],
+                        self.log.hint(),
+                    )
+
+    def test_a_framework_hook_nothing_runs_keeps_nothing_out(self) -> None:
+        self.install()
+        self.hook(f"pre-commit.d/{FACET}").unlink()
+        self.plant("pre-commit.repro-local", k8("pre-commit"))
+        self.install()
+        self.assert_real_facet("pre-commit")
+
+        # Nor does Reprobuild's kept dispatcher without the bridge that runs it.
+        self.hook(f"pre-commit.d/{FACET}").unlink()
+        self.plant("pre-commit.reprobuild-v0", k1("pre-commit"))
+        self.install()
+        self.assert_real_facet("pre-commit")
+        self.commit()
+        self.assertEqual(self.take_marks(), ["prek:pre-commit"], self.log.hint())
+
+    def test_an_adopted_hook_made_writable_later_runs_again(self) -> None:
+        self.plant("pre-commit", foreign("pre-commit"))
+        self.install()
+        adopted = self.hook("pre-commit.d/80-local")
+        adopted.chmod(0o775)
+        self.commit(expect=1)
+        self.take_marks()
+        self.install()
+        self.assertEqual(stat.S_IMODE(adopted.stat().st_mode), 0o755)
+        self.commit()
+        self.assertEqual(
+            self.take_marks(), ["prek:pre-commit", "local:pre-commit"], self.log.hint()
+        )
+
+    def test_our_facet_stays_current_beside_another_that_runs_the_same(self) -> None:
+        """A stale facet refuses commits and says to run the installer."""
+        wrapper = k8("pre-commit").replace("# ID: ", "# My ID: ", 1)
+        for name, text in (("80-local", wrapper), ("50-prek", self.PREK_FACET)):
+            with self.subTest(other=name):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                self.install()
+                current = self.assert_real_facet("pre-commit")
+                self.plant(f"pre-commit.d/{name}", text)
+                self.plant(f"pre-commit.d/{FACET}", current + "# stale\n")
+                for arguments in (("--report",), ()):
+                    result = self.install(*arguments)
+                    self.assertIn("runs twice", result.stderr, self.log.hint())
+                    self.assertIn(name, result.stderr, self.log.hint())
+                self.assertEqual(self.assert_real_facet("pre-commit"), current)
+
+    def test_the_wrapper_beside_an_adopted_one_becomes_our_facet(self) -> None:
+        wrapper = k8("pre-commit").replace("# ID: ", "# My ID: ", 1)
+        self.plant("pre-commit.d/80-local", wrapper)
+        self.plant("pre-commit", k5("pre-commit"))
+        result = self.install()
+        self.assertIn("runs twice", result.stderr, self.log.hint())
+        self.assert_dispatcher("pre-commit")
+        self.assert_real_facet("pre-commit")
+        self.assertFalse(self.hook("pre-commit.agent-harbor-v0").exists())
+
+    def test_reprobuilds_repository_hook_is_left(self) -> None:
+        text = (
+            "#!/usr/bin/env bash\n"
+            "# git-hooks: generated by scripts/install-git-hooks.sh\n"
+            'echo repository:pre-commit >>"$AH_TEST_MARKS"\n'
+        )
+        self.plant("pre-commit", text)
+        result = self.install()
+        self.assertIn("Reprobuild's repository", result.stderr, self.log.hint())
+        self.assertEqual(self.hook("pre-commit").read_text(), text)
+        self.assertFalse(self.hook("pre-commit.d").exists(), self.log.hint())
+        self.commit()
+        self.assertEqual(self.take_marks(), ["repository:pre-commit"])
+
+    def test_which_adopted_hooks_run_the_configuration(self) -> None:
+        run = "exec prek hook-impl {} --hook-type=pre-commit -- \"$@\"\n"
+        cases = {
+            run.format(""): True,
+            run.format("--config .pre-commit-config.yaml"): True,
+            run.format("--config=./.pre-commit-config.yaml"): True,
+            run.format(f'-c "{self.repo}/.pre-commit-config.yaml"'): True,
+            "exec prek \\\n  hook-impl \\\n  --hook-type=pre-commit\n": True,
+            "ARGS=(hook-impl --hook-type=pre-commit)\n": True,
+            run.format("--config platform/.pre-commit-config.yaml"): False,
+            run.format('--config "$other"'): False,
+            run.format("-c other.yaml"): False,
+            run.format("-cother.yaml"): False,
+            run.format("-c=other.yaml"): False,
+            run.format('--hook-type=pre-commit --cd="platform"'): False,
+            run.format("-C platform"): False,
+            "exec prek \\\n  hook-impl \\\n  --config other.yaml\n": False,
+            "ARGS=(hook-impl --config=other.yaml)\n": False,
+            'echo "prek hook-impl is not used here"\n': False,
+            "# exec prek hook-impl --\n": False,
+        }
+        self.install()
+        for text, claims in cases.items():
+            with self.subTest(hook=text):
+                self.hook(f"pre-commit.d/{FACET}").unlink(missing_ok=True)
+                self.plant("pre-commit.d/80-local", "#!/bin/sh\n" + text)
+                self.install()
+                self.assertEqual(
+                    self.hook(f"pre-commit.d/{FACET}").exists(),
+                    not claims,
+                    self.log.hint(),
+                )
+
+    def test_an_adopted_framework_wrapper_is_not_run_beside_our_facet(self) -> None:
+        wrapper = k8("pre-commit").replace("# ID: ", "# My ID: ", 1)
+        elsewhere = wrapper.replace("hook-impl ", "hook-impl --config=other.yaml ", 1)
+        comment = foreign("pre-commit") + "# once ran prek hook-impl\n"
+        for label, text, ours, marks in (
+            ("the configuration", wrapper, False, ["prek:pre-commit"]),
+            ("another one", elsewhere, True, ["prek:pre-commit"] * 2),
+            ("a comment", comment, True, ["prek:pre-commit", "local:pre-commit"]),
+        ):
+            with self.subTest(runs=label):
+                shutil.rmtree(self.hooks)
+                self.hooks.mkdir()
+                self.plant("pre-commit", text)
+                for arguments in (("--report",), (), ()):
+                    result = self.install(*arguments)
+                    self.assertEqual(
+                        "already runs .pre-commit-config.yaml" in result.stderr,
+                        not ours,
+                        self.log.hint(),
+                    )
+                self.assertEqual(
+                    self.hook("pre-commit.d/80-local").read_text(), text
+                )
+                self.assertEqual(self.hook(f"pre-commit.d/{FACET}").exists(), ours)
+                self.commit()
+                self.assertEqual(self.take_marks(), marks, self.log.hint())
 
 
 class BridgeTests(HookFixture):
