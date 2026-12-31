@@ -55,9 +55,24 @@ that can decrypt a secret.
   ([Platform-Commercial.md](Platform-Commercial.md),
   [Platform-Hosted-Front-Door-and-Identity.md](../platform/specs/Platform-Hosted-Front-Door-and-Identity.md)).
   `ah login` _consumes_ it.
-- Replacing executor enrollment / mTLS identity (`ah enroll`,
-  `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
-  concern from user credentials.
+- Replacing the executor **PKI mechanism** — the mTLS identity model
+  (`ah-identity-provider`, SPIFFE/Vault/Files/Exec) is specified in
+  [Executor-Enrollment.md](Executor-Enrollment.md) and this document does not
+  change it.
+
+  **It is NOT a non-goal to replace the enrollment _step_.** `ah login` is the
+  only action a user performs on their own machine: it authenticates, syncs
+  credentials, and makes the host available as an executor, with no `ah enroll`,
+  no bootstrap token and no administrator. See the "this machine joins the
+  user's fleet" side effect under [`ah login`](#ah-login) below, normative in
+  [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
+
+  _An earlier wording of this bullet said executor enrollment was "a separate
+  concern from user credentials", which reads as "enrollment is out of scope"
+  and contradicts this document's own body sixty lines later. Corrected
+  2026-12-31 after it misled a reader into reporting that the specification
+  required a separate enrollment step._
+
 - Managing the lifecycle of the upstream secrets themselves (e.g., it does not
   decide when a GitHub token must be rotated); it stores, syncs, shares, and can
   _drive_ refresh, but the provider remains the source of truth for validity.
@@ -67,12 +82,12 @@ that can decrypt a secret.
 Agent Harbor has three pre-existing, deliberately separate credential surfaces.
 This initiative adds a fourth and wires it to the first.
 
-| Surface                                                                     | Scope                                                                                                                                  | Owner                                            | This doc                             |
-| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------ |
-| `ah credentials …` ([Credentials-Management.md](Credentials-Management.md)) | Third-party **agent** tokens (Codex, Claude, Cursor, Gemini…), stored locally, optionally AES‑256‑GCM + Argon2id encrypted per account | `ah-credentials`, `ah-cli`                       | **Extended** into a synced E2E vault |
-| Platform user auth ([Platform-Commercial.md](Platform-Commercial.md))       | Human identity for `agent-harbor.com` (email/passkey/OAuth/SSO → JWT)                                                                  | `ah-auth` (platform submodule)                   | **Consumed** by `ah login`           |
-| Executor enrollment ([Executor-Enrollment.md](Executor-Enrollment.md))      | Machine ↔ control-plane mTLS identity (SPIFFE/Vault/Files/Exec)                                                                       | `ah-identity-provider`, `ah-enroll-config`       | **Unrelated** (kept separate)        |
-| **Credential vault** (this doc)                                             | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                              |
+| Surface                                                                     | Scope                                                                                                                                  | Owner                                            | This doc                                           |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------------------- |
+| `ah credentials …` ([Credentials-Management.md](Credentials-Management.md)) | Third-party **agent** tokens (Codex, Claude, Cursor, Gemini…), stored locally, optionally AES‑256‑GCM + Argon2id encrypted per account | `ah-credentials`, `ah-cli`                       | **Extended** into a synced E2E vault               |
+| Platform user auth ([Platform-Commercial.md](Platform-Commercial.md))       | Human identity for `agent-harbor.com` (email/passkey/OAuth/SSO → JWT)                                                                  | `ah-auth` (platform submodule)                   | **Consumed** by `ah login`                         |
+| Executor enrollment ([Executor-Enrollment.md](Executor-Enrollment.md))      | Machine ↔ control-plane mTLS identity (SPIFFE/Vault/Files/Exec)                                                                        | `ah-identity-provider`, `ah-enroll-config`       | **PKI unchanged; the _trigger_ is now `ah login`** |
+| **Credential vault** (this doc)                                             | E2E-encrypted sync + team sharing of the agent tokens above                                                                            | new `ah-vault` crates + platform `ah-vault-sync` | **New**                                            |
 
 The vault is a **superset of the local registry**. When the user is not logged
 in, `ah credentials` behaves exactly as today (local-only). After `ah login`,
@@ -139,8 +154,17 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
    "Unrelated (kept separate)" about the **PKI**, not about the **trigger**:
    the mTLS identity model is still entirely separate from the user's vault
    keys, but the user-visible act that starts it is now the same `ah login`.
-   `--no-sync` does not disable it — it only skips the vault; suppress fleet
-   enrollment with `ah server remote-tasks disable` (`daemon.accept-remote-tasks`).
+   `--no-sync` does not disable it — it only skips the vault. Two configuration
+   knobs govern the behaviour, and they are orthogonal
+   ([CLI/server.md](CLI/server.md#ah-server-autostart--ah-server-remote-tasks)):
+
+   | Knob                                                                    | Decides                                                                                                                                  | Default  |
+   | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+   | `ah server remote-tasks enable\|disable` (`daemon.accept-remote-tasks`) | whether this host acts as an executor for the logged-in server                                                                           | enabled  |
+   | `ah server autostart enable\|disable\|status`                           | whether Agent Harbor starts at system start-up, so the host is an executor across reboots rather than only while a daemon happens to run | disabled |
+
+   Fleet enrollment lasts only as long as the daemon runs, so a host that should
+   be a durable executor needs `autostart` as well as `remote-tasks`.
 
 2. **Unlock or create the vault identity.** On first login the CLI generates the
    user's vault key material (see [Cryptographic Architecture](#cryptographic-architecture))
