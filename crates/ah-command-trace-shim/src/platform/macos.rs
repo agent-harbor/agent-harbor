@@ -45,8 +45,61 @@ fn hide_preload_env_if_requested() {
 
     if should_hide_preload_now(true, skip_count) {
         log_preload_hide_decision(skip_count, "hide");
+        #[cfg(not(ah_shim_own_strip_macos))]
         std::env::remove_var("DYLD_INSERT_LIBRARIES");
+        #[cfg(ah_shim_own_strip_macos)]
+        remove_own_shim_from_dyld_insert_env();
         std::env::remove_var(HIDE_PRELOAD_SKIP_COUNT_ENV);
+    }
+}
+
+/// Remove ONLY this shim's own entry from `DYLD_INSERT_LIBRARIES` (preserving
+/// every other preloaded library). macOS own-library stripping is gated behind
+/// `cfg(ah_shim_own_strip_macos)`; default builds keep standard macOS behavior.
+#[cfg(ah_shim_own_strip_macos)]
+fn remove_own_shim_from_dyld_insert_env() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(current) = std::env::var_os("DYLD_INSERT_LIBRARIES") else {
+        return;
+    };
+    let Some(own_path) = stackable_hooks::auto_propagation::own_library_path_bytes() else {
+        return;
+    };
+    let own_id = std::fs::metadata(std::ffi::OsStr::from_bytes(own_path))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    let kept: Vec<&[u8]> = current
+        .as_bytes()
+        .split(|&b| b == b':')
+        .filter(|part| !part.is_empty())
+        .filter(|part| {
+            if *part == own_path {
+                return false;
+            }
+            if let (Some(own), Ok(meta)) =
+                (own_id, std::fs::metadata(std::ffi::OsStr::from_bytes(part)))
+            {
+                return (meta.dev(), meta.ino()) != own;
+            }
+            true
+        })
+        .collect();
+    if kept.is_empty() {
+        std::env::remove_var("DYLD_INSERT_LIBRARIES");
+    } else {
+        let mut joined = Vec::new();
+        for (i, part) in kept.iter().enumerate() {
+            if i > 0 {
+                joined.push(b':');
+            }
+            joined.extend_from_slice(part);
+        }
+        std::env::set_var(
+            "DYLD_INSERT_LIBRARIES",
+            std::ffi::OsString::from_vec(joined),
+        );
     }
 }
 

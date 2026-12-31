@@ -141,36 +141,93 @@ pub(crate) fn process_is_multithreaded() -> bool {
     }
 }
 
+/// Parse the `num_threads` field (field 20, i.e. index 17 after the closing
+/// `)` of `comm`) from a `/proc/self/stat` byte stream using a bounded 256 B
+/// stack buffer, so `fork` stays well within a small thread stack budget.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn parse_linux_stat_num_threads(mut read_chunk: impl FnMut(&mut [u8]) -> isize) -> Option<u64> {
+    let mut buffer = [0u8; 256];
+    let mut after_comm = false;
+    let mut in_token = false;
+    let mut field_index: usize = 0;
+    let mut value: u64 = 0;
+    let mut has_digit = false;
+    // Track the byte offset of the last `)` seen in `comm` (a process name
+    // is at most TASK_COMM_LEN = 16 bytes, so `comm` always finishes within the
+    // first chunk of `/proc/self/stat`).
+    loop {
+        let n = read_chunk(&mut buffer);
+        if n <= 0 {
+            break;
+        }
+        let chunk = &buffer[..n as usize];
+        let slice = if !after_comm {
+            let Some(pos) = chunk.iter().rposition(|&b| b == b')') else {
+                // `comm` must appear in the first 256 bytes of `/proc/self/stat`.
+                return None;
+            };
+            after_comm = true;
+            &chunk[pos + 1..]
+        } else {
+            chunk
+        };
+
+        for &b in slice {
+            if b == b' ' || b == b'\n' || b == b'\t' {
+                if in_token {
+                    if field_index == 17 {
+                        return has_digit.then_some(value);
+                    }
+                    field_index += 1;
+                    in_token = false;
+                }
+            } else {
+                in_token = true;
+                if field_index == 17 {
+                    if !b.is_ascii_digit() {
+                        return None;
+                    }
+                    value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                    has_digit = true;
+                }
+            }
+        }
+    }
+    if in_token && field_index == 17 && has_digit {
+        Some(value)
+    } else {
+        None
+    }
+}
+
 /// The thread count from `/proc/self/stat` (proc(5): field 20,
 /// `num_threads`), or `None` when it cannot be read, or may not be
 /// ([`crate::silence`]).
 #[cfg(target_os = "linux")]
+#[inline(never)]
 fn linux_thread_count() -> Option<u64> {
     if crate::silence::is_silent() {
         return None;
     }
-    let mut buffer = [0u8; 1024];
-    // SAFETY: open/read into a stack buffer of the stated size; the
-    // descriptor is closed with the system call itself, not the C library's
-    // `close`, which the shim hooks.
-    let len = unsafe {
-        let fd = libc::open(
+    // SAFETY: open/read into a small 256 B stack buffer; the descriptor is
+    // closed with the raw system call, not the C library's `close` hook.
+    let fd = unsafe {
+        libc::open(
             c"/proc/self/stat".as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC,
-        );
-        if fd < 0 {
-            return None;
-        }
-        let len = libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len());
-        libc::syscall(libc::SYS_close, fd);
-        len
+        )
     };
-    let stat = buffer.get(..usize::try_from(len).ok()?)?;
-    // The command name (field 2) is parenthesised and may hold spaces or
-    // parentheses; the fields after the last `)` start at field 3.
-    let after_comm = stat.iter().rposition(|b| *b == b')')?;
-    let field = stat[after_comm + 1..].split(|b| *b == b' ').filter(|f| !f.is_empty()).nth(17)?;
-    std::str::from_utf8(field).ok()?.parse().ok()
+    if fd < 0 {
+        return None;
+    }
+    let result = parse_linux_stat_num_threads(|buf| unsafe {
+        libc::read(fd, buf.as_mut_ptr().cast(), buf.len())
+    });
+    unsafe {
+        libc::syscall(libc::SYS_close, fd);
+    }
+    result
 }
 
 /// Whether this process is a child the shim's `fork` hook created. Such a
@@ -545,5 +602,45 @@ mod tests {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the threaded child did not remove the variable (status {status:#x})"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_linux_stat_handles_parens_and_chunk_boundaries() {
+        let sample =
+            b"12345 (my (proc)) S 1 12345 12345 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 7 0 123456\n";
+        // Single-shot read
+        let mut off = 0usize;
+        let full = parse_linux_stat_num_threads(|buf| {
+            if off >= sample.len() {
+                return 0;
+            }
+            let take = (sample.len() - off).min(buf.len());
+            buf[..take].copy_from_slice(&sample[off..off + take]);
+            off += take;
+            take as isize
+        });
+        assert_eq!(full, Some(7));
+
+        // Chunked reads across field boundaries (first chunk covers `(comm)`).
+        let mut off2 = 0usize;
+        let mut first = true;
+        let chunked = parse_linux_stat_num_threads(|buf| {
+            if off2 >= sample.len() {
+                return 0;
+            }
+            let max_chunk = if first {
+                first = false;
+                24
+            } else {
+                5
+            };
+            let take = (sample.len() - off2).min(buf.len()).min(max_chunk);
+            buf[..take].copy_from_slice(&sample[off2..off2 + take]);
+            off2 += take;
+            take as isize
+        });
+        assert_eq!(chunked, Some(7));
+        assert!(linux_thread_count().is_some_and(|n| n >= 1));
     }
 }

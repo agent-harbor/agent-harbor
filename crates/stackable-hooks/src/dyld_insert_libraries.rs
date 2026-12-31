@@ -18,6 +18,8 @@ type MachHeader = libc::mach_header;
 extern "C" {
     fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(index: u32) -> *const MachHeader;
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), ah_shim_own_strip_macos))]
+    fn _dyld_get_image_name(index: u32) -> *const c_char;
     fn NSLookupSymbolInImage(
         image: *const MachHeader,
         symbol_name: *const c_char,
@@ -496,6 +498,32 @@ unsafe fn library_name<'a>(image: *const MachHeader) -> Option<&'a [u8]> {
 /// Whether `image` is a copy of the library named `name` ([`library_name`]).
 unsafe fn is_copy_of(image: *const MachHeader, name: &[u8]) -> bool {
     is_stackable_library(image) && library_name(image) == Some(name)
+}
+
+/// Visit the loaded filesystem paths of every copy of THIS library (matching
+/// this image's `LC_ID_DYLIB` install name), active and inactive alike. Never
+/// visits another library (whose install name differs). Allocates nothing and
+/// uses no large stack buffers.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), ah_shim_own_strip_macos))]
+pub(crate) unsafe fn visit_own_copy_paths(emit: &mut dyn FnMut(&[u8])) {
+    let this_copy = this_image();
+    let Some(my_name) = (!this_copy.is_null()).then(|| library_name(this_copy)).flatten() else {
+        return;
+    };
+    let count = _dyld_image_count();
+    for index in 0..count {
+        let header = _dyld_get_image_header(index);
+        if header.is_null() || !is_copy_of(header, my_name) {
+            continue;
+        }
+        let name = _dyld_get_image_name(index);
+        if !name.is_null() {
+            let bytes = core::ffi::CStr::from_ptr(name).to_bytes();
+            if !bytes.is_empty() {
+                emit(bytes);
+            }
+        }
+    }
 }
 
 /// The image that contains `address`, as its header.
