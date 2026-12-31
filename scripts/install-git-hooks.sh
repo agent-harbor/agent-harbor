@@ -1148,10 +1148,10 @@ ah_hooks_render_facet() {
 # there prek runs directly.
 #
 # It runs its checks only in the work tree recorded above. Run from a linked
-# worktree that shares this hooks directory, it warns and lets the commit or
-# push go on, unchecked, until Agent Harbor's pinned launcher is installed;
-# run from a moved, renamed or copied checkout, it refuses and asks for a
-# reinstall there.
+# worktree that shares this hooks directory, it refuses the commit or push and
+# asks for an install in the recorded work tree, which writes Agent Harbor's
+# pinned launcher; run from a moved, renamed or copied checkout, it refuses
+# and asks for a reinstall there.
 #
 # Do not edit: scripts/install-git-hooks.sh regenerates this file.
 
@@ -1194,13 +1194,24 @@ if [ "$ah_facet_top" != "$ah_facet_worktree" ]; then
   fi
 fi
 if [ -n "$ah_facet_linked" ]; then
-  # Interim, until Agent Harbor's pinned launcher is listed: a linked worktree
-  # sharing this hooks directory is warned, not refused, and its checks do not
-  # run (specs/Repository-Git-Hooks.md, "Body, where the hooks directory is
-  # run by more than one checkout").
-  echo "git hook $ah_facet_event: warning: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree, and git runs it in $ah_facet_top." >&2
-  echo "The hooks directory is shared by several worktrees, and Agent Harbor's pinned launcher is not installed yet, so this facet is not checking $ah_facet_top's configuration; the $ah_facet_event goes on without Agent Harbor's checks. scripts/install-git-hooks.sh --report says what applies." >&2
-  exit 0
+  # This facet names one work tree, so it cannot check another worktree that
+  # shares the hooks directory; the pinned launcher can (specs/
+  # Repository-Git-Hooks.md, "Body, where the hooks directory is run by more
+  # than one checkout"). The install that writes it is asked for where this
+  # facet came from: the other worktree may hold an older installer, which
+  # leaves this file or puts an older hook in its place, or a configuration
+  # with fewer events. A nested checkout (the `platform` submodule) has no
+  # installer of its own; its superproject's serves it.
+  ah_facet_install_root="$ah_facet_worktree"
+  while [ "$ah_facet_install_root" != / ] && [ ! -f "$ah_facet_install_root/scripts/install-git-hooks.sh" ]; do
+    ah_facet_install_root="$(dirname "$ah_facet_install_root")"
+  done
+  [ "$ah_facet_install_root" != / ] || ah_facet_install_root="$ah_facet_worktree"
+  echo "git hook $ah_facet_event: Agent Harbor's facet $0 was installed for the work tree $ah_facet_worktree only, and git runs it in $ah_facet_top, a worktree that shares the hooks directory: it cannot check that worktree's configuration." >&2
+  echo "Run scripts/install-git-hooks.sh in $ah_facet_install_root, with an up-to-date branch checked out there: it installs Agent Harbor's pinned launcher, which checks every worktree, or says what is missing." >&2
+  case "$ah_facet_event" in post-*) exit 0 ;; esac
+  echo "Then run the $ah_facet_event again." >&2
+  exit 1
 fi
 
 ah_hook_in_env=

@@ -98,12 +98,14 @@ What the installer and the report print, and what to do:
 
   With no launcher written, a `50-agent-harbor` an install wrote before the
   worktrees existed still names one work tree. A commit or push in another
-  worktree then prints a warning naming both work trees and saying that
-  Agent Harbor's pinned launcher is not installed, and goes on **without
-  Agent Harbor's checks**; run them yourself there
-  (`prek run --hook-stage pre-commit`). (A main checkout that was moved,
-  renamed or copied is not a linked worktree: its commits and pushes are
-  refused, naming the old and new path, until you run
+  worktree is then **refused**, naming both work trees: run
+  `scripts/install-git-hooks.sh` in the work tree the message names (the main
+  checkout; for a worktree of a submodule, its parent checkout), with an
+  up-to-date branch checked out there. Don't run it in the
+  refused worktree: an older branch there has an older installer. It writes
+  the launcher, or says why it cannot. (A main
+  checkout that was moved, renamed or copied is not a linked worktree: its
+  commits and pushes are refused, naming the old and new path, until you run
   `scripts/install-git-hooks.sh` in it.)
 
 - **An install from an older branch** leaves your copy of the rows as it is

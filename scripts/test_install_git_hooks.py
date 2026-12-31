@@ -1508,41 +1508,49 @@ class SharedHooksDirectoryTests(HookFixture):
         write_executable(worktree / "scripts" / "nix-env.sh", STUB_NIX_ENV)
         return worktree
 
-    def assert_interim_warning(
+    def assert_refused(
         self, result: subprocess.CompletedProcess[str], worktree: Path
     ) -> None:
-        for text in (str(self.repo), str(worktree), "warning", "pinned launcher"):
+        for text in (
+            f"installed for the work tree {self.repo} only",
+            f"git runs it in {worktree}, a worktree that shares the hooks directory",
+            f"Run scripts/install-git-hooks.sh in {self.repo}, with an up-to-date",
+        ):
             self.assertIn(text, result.stderr, self.log.hint())
-        self.assertIn("not checking", result.stderr, self.log.hint())
         # The main work tree's body is not run for the other worktree.
         self.assertEqual(self.take_marks(), [], self.log.hint())
 
-    def test_a_later_worktree_commits_and_pushes_with_the_interim_warning(
-        self,
-    ) -> None:
-        """Until the pinned launcher is listed, a mismatch warns and goes on."""
+    def test_a_later_worktree_is_refused_on_commit_and_push(self) -> None:
+        """The single-checkout body cannot check another worktree: it refuses
+        there."""
         self.install()
         worktree = self.add_worktree()
-        self.assert_interim_warning(self.commit(cwd=worktree), worktree)
-        self.assert_interim_warning(self.push(cwd=worktree), worktree)
+        self.assert_refused(self.commit(cwd=worktree, expect=1), worktree)
+        self.assert_refused(self.push(cwd=worktree, expect=1), worktree)
         # The recorded work tree still runs its checks.
         self.commit()
         self.assertEqual(self.take_marks(), ["prek:pre-commit"], self.log.hint())
 
-    @unittest.expectedFailure
-    def test_pending_the_pinned_launcher_a_later_worktree_is_refused(self) -> None:
-        """The refusal the spec keeps pending the developer's decision: where
-        no launcher could be written, whether a linked worktree's mismatch
-        blocks a commit instead of warning.
-
-        Expected to fail while the single-checkout body only warns: if the
-        decision makes it refuse, this passes, and unittest reports the
-        unexpected success so the decorator is removed with the change.
-        """
+    def test_a_post_event_in_a_later_worktree_only_reports(self) -> None:
+        """`git worktree add` exits with the status of its post-checkout."""
+        config = self.repo / ".pre-commit-config.yaml"
+        config.write_text(
+            self.config.replace("pre-push]", "pre-push, post-checkout]"),
+            encoding="utf-8",
+        )
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"])
         self.install()
-        worktree = self.add_worktree()
-        result = self.commit(cwd=worktree, expect=1)
-        self.assertIn("shared", result.stderr, self.log.hint())
+        self.commit()
+        self.take_marks()
+        worktree = self.tmp / "linked"
+        result = self.run_cmd(
+            ["git", "worktree", "add", "-q", "-b", "linked", str(worktree)]
+        )
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("git hook post-checkout", result.stderr, self.log.hint())
+        self.assertIn("shares the hooks directory", result.stderr, self.log.hint())
+        self.assertNotIn("again", result.stderr, self.log.hint())
+        self.assertEqual(self.take_marks(), [], self.log.hint())
 
     def test_without_committed_rows_a_later_worktree_is_left_by_the_installer(
         self,
@@ -1825,14 +1833,15 @@ class MovedCheckoutTests(HookFixture):
                     if how == "moved":
                         moved.rename(old)
 
-    def test_a_linked_worktree_still_gets_the_warning(self) -> None:
+    def test_a_linked_worktree_is_not_told_it_was_moved(self) -> None:
         self.install()
         self.commit()
         self.take_marks()
         worktree = self.tmp / "linked"
         self.run_ok(["git", "worktree", "add", "-q", "-b", "linked", str(worktree)])
-        result = self.commit(cwd=worktree)
+        result = self.commit(cwd=worktree, expect=1)
         self.assertIn("pinned launcher", result.stderr, self.log.hint())
+        self.assertNotIn("moved, renamed or copied", result.stderr, self.log.hint())
         self.assertEqual(self.take_marks(), [], self.log.hint())
 
 
@@ -2684,6 +2693,25 @@ class NestedCheckoutTests(HookFixture):
         calls = self.prek_calls()
         self.assertEqual(len(calls), 1, self.log.hint())
         self.assertEqual(Path(calls[0]["cwd"]), nested, self.log.hint())
+
+    def test_a_worktree_of_the_submodule_is_sent_to_the_parent_s_installer(
+        self,
+    ) -> None:
+        nested = self.nested_repo()
+        self.install()
+        self.commit(cwd=nested)
+        self.take_marks()
+        worktree = self.tmp / "nested-linked"
+        self.run_ok(
+            ["git", "worktree", "add", "-q", "-b", "linked", str(worktree)], cwd=nested
+        )
+        result = self.commit(cwd=worktree, expect=1)
+        self.assertIn(
+            f"Run scripts/install-git-hooks.sh in {self.repo}, with",
+            result.stderr,
+            self.log.hint(),
+        )
+        self.assertEqual(self.take_marks(), [], self.log.hint())
 
     def test_the_recursion_guard_makes_the_walk_depth_one(self) -> None:
         nested = self.nested_repo()
@@ -4011,9 +4039,42 @@ class LauncherInstallTests(WorktreeFixture):
         for event in LAUNCHER_EVENTS:
             self.assert_real_facet(event)
         trees = {"main": self.repo, **self.add_worktrees()}
+        # Until the installer runs again, the old body refuses the worktrees.
+        for result in (
+            self.commit(cwd=trees["wt1"], expect=1),
+            self.push(cwd=trees["wt1"], expect=1),
+        ):
+            self.assertIn(
+                f"Run scripts/install-git-hooks.sh in {self.repo}, with", result.stderr
+            )
+        self.assertEqual(self.take_marks(), [], self.log.hint())
         self.install()
         self.assert_launchers()
         self.assert_each_tree_runs_its_own_checks(trees)
+
+    def test_an_install_in_the_main_tree_serves_a_worktree_with_fewer_events(
+        self,
+    ) -> None:
+        """The refusal names the main work tree for the install: a worktree
+        whose configuration installs fewer events is served by it for all."""
+        self.install()
+        tree = self.add_worktrees()["wt1"]
+        config = tree / ".pre-commit-config.yaml"
+        text = config.read_text(encoding="utf-8")
+        fewer = text.replace(
+            "default_install_hook_types: [pre-commit, pre-push, post-commit]",
+            "default_install_hook_types: [pre-commit]",
+        )
+        self.assertNotEqual(fewer, text)
+        config.write_text(fewer, encoding="utf-8")
+        self.run_ok(["git", "add", ".pre-commit-config.yaml"], cwd=tree)
+        self.commit(cwd=tree, expect=1)
+        self.push(cwd=tree, expect=1)
+        self.assertEqual(self.take_marks(), [], self.log.hint())
+        self.install()
+        self.assert_launchers()
+        self.assert_commit_runs_own_checks(tree)
+        self.assert_push_runs_own_checks(tree)
 
     def test_a_second_install_changes_nothing_byte_for_byte(self) -> None:
         self.add_worktrees()
