@@ -11,6 +11,51 @@ view of the same history going forward.
 
 ### Breaking changes since 0.6.17
 
+- **On Linux, a folder of root's in your own home now stops sandboxed
+  launches.** When a sandboxed launch must create Agent Harbor's
+  configuration or state in your home (`~/.config/agent-harbor`,
+  `~/.local/share/agent-harbor`, `~/.local/state/agent-harbor`) and a folder
+  on the way belongs to root, often `~/.local` or `~/.local/state` after a
+  command run with `sudo`, the launch is refused; it went on with a warning
+  before. The refusal names the path that could not be made, which may not
+  exist yet. Give back to your account the first folder inside your home
+  folder on that path that belongs to root (`ls -ld` shows the owner), for
+  example `sudo chown -R "$(id -u):$(id -g)" ~/.local`. Never do this to a
+  folder above your home folder.
+- **A sandbox job's `workingDirectory` must lie below a workspace root.**
+  By default the only root is the home of the server's account, without
+  folders that begin with a dot and without `~/bin`. To allow other
+  folders, name them in `sandbox-jobs.workspace-roots` in the host's
+  configuration and restart the server. A refused folder answers `400`
+  and names the field. The variables in a job's request reach the job's
+  command only.
+- **A repository can no longer place its semantic index outside `.ah/`.**
+  Another `semantic-index.db-path` in a repository's own configuration is
+  ignored and reported; your own configuration may still name any place.
+- **Unsigned extensions: a repository's `allow` alone now reads `warn`.**
+  Set `[extensions.trust] unsigned = "allow"` in your own configuration if
+  you want it. An extension's name may hold only ASCII letters, digits,
+  `-` and `_`, up to 64 characters.
+- An installed Extension is found by its name alone: its folder in the store
+  has the name in its manifest and is no link. Copy the folder of a linked
+  Extension there, or make the whole store a link.
+- The settings an Extension's setup has stored are left out, with a warning,
+  while the Extension store has an entry of its name that is not used or
+  cannot be read. The warning says what is wrong and, for an entry that is not
+  used, how to put it right or remove it. A launch in which the Extension is
+  enabled is refused, unless its entry is not used and a built-in has its name.
+- `ah extensions remove <name> --purge` fails and changes nothing when it
+  cannot delete the Extension: the Extension store has only an entry of the name
+  that is not used, the store cannot be read, or the name has a version or is
+  not an Extension's name. The error says why, and where the store is. Delete an
+  entry that is not used there.
+- **An approved connector call keeps no files.** An approved connector call
+  runs with a private home and temporary folder; files it writes there are not
+  kept after the call.
+- **A running session may not see later changes to files in your home.** A
+  running session may not see changes made from outside it to files in your
+  home, except in the workspace, the agent's own directories, the shared build
+  caches and the paths named with `--mount-rw`; start a new session to see them.
 - **Linux packages have a new signing key.** An APT or DNF/YUM host set up
   with 0.6.19 or earlier does not trust it and stops receiving updates, with
   a signature warning or error. Run the install script once more: it sets up
