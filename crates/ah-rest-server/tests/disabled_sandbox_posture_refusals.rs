@@ -135,11 +135,13 @@ async fn a_task_with_a_disabled_sandbox_and_posture_keys_is_refused_naming_them(
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     assert!(text.contains(REFUSAL), "{text}");
     assert!(text.contains("remove sudo"), "{text}");
-    // …and a top-level `sudo` beside a sandboxed profile keeps today's behaviour.
+    // …and a top-level `sudo` beside a sandboxed profile is not refused for its
+    // posture; this server has no authentication, so it takes none from anybody.
     let mut sandboxed_sudo = task_body(workspace.path(), json!({ "profile": "local" }));
     sandboxed_sudo["sudo"] = json!({ "allow-dynamic": true });
     let (status, text) = post(&harness, "/api/v1/tasks", &sandboxed_sudo).await;
-    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(!text.contains(REFUSAL), "{text}");
 
     // `disabled` alone is the explicit request for no sandbox: accepted.
     let (status, text) = post(

@@ -6182,9 +6182,11 @@ profile it would replace another layer's. The rest of the layer loads. `ah` warn
 with the key and the layer, never the value, and `ah config --explain-security` shows
 the values and pins that were ignored. When a server loads the configuration for a
 launch, the warning goes to the server's standard error and the caller does not see
-it. The `sudo` settings of a REST request are the caller's own and count.
+it. Whether the `sudo` settings of a REST request or of a published execution profile
+count is decided at admission
+([The origin of sudo settings](Execution-Profiles.md#the-origin-of-sudo-settings)).
 
-Only `ah agent start` takes `[sudo]` from the configuration. The direct launchers
+Only `ah agent start` takes `[sudo]` from the configuration, unless a server started it. The direct launchers
 (`ah claude`, for example) take the flags and the `AH_SUDO_*` variables.
 
 ### `[ui_broker]` Section

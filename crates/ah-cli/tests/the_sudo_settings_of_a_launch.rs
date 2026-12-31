@@ -11,15 +11,21 @@
 //! - `sudo`: a script that notes its arguments, runs nothing and succeeds, as with a
 //!   ticket that is still valid. `ah` takes it from `AH_SUDO_REAL_SUDO`, before any
 //!   other place, so no case reaches the host's `sudo`.
-//! - `claude`: a script that notes the commands its broker allows. The broker is armed
-//!   before the agent starts and gives them to it.
+//! - `claude`: a script that notes the commands its broker allows, and whether it may be
+//!   asked for others. The broker is armed before the agent starts and gives them to it.
 //! - The program that the broker's shim names, which no case runs.
+//! - For a daemon, the `ah` it launches sessions with: a script that notes the sudo
+//!   settings it is handed and then runs the real one. The adapter that a daemon needs
+//!   to start does nothing.
 
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use ah_local_db::{
+    ConfigFragmentsStore, DEFAULT_TENANT_ID, Database, FragmentScope, NewConfigFragment, PoolConfig,
+};
 use ah_process_output::ReliableOutput as _;
 use ah_rest_server::task_config::{TaskConfigInputs, TaskDbLayer, TaskDbScope, TaskEnrolledSource};
 
@@ -43,8 +49,12 @@ struct Launch {
     stderr: String,
     /// The commands that the agent's broker allows.
     allowed: String,
+    /// `1` when the agent may ask its broker for other commands.
+    asks: String,
     /// The arguments of each call of the stand-in for `sudo`.
     sudo: Vec<String>,
+    /// The sudo settings that a daemon handed to each `ah` it ran.
+    handed: Vec<String>,
 }
 
 impl Launch {
@@ -54,6 +64,28 @@ impl Launch {
         assert_eq!(self.allowed, expected);
         let validated = self.sudo.iter().any(|call| call == "-v");
         assert_eq!(validated, expected != NONE, "{:?}", self.sudo);
+    }
+
+    /// The daemon handed on these settings and no others.
+    #[track_caller]
+    fn assert_handed(&self, expected: &str) {
+        assert!(!self.handed.is_empty(), "the daemon ran no `ah`");
+        assert!(
+            self.handed.iter().all(|settings| settings == expected),
+            "{:?}",
+            self.handed
+        );
+    }
+
+    /// The daemon handed on nothing of what a file or its shell allows.
+    #[track_caller]
+    fn assert_handed_nothing(&self) {
+        assert!(!self.handed.is_empty(), "the daemon ran no `ah`");
+        assert!(
+            self.handed.iter().all(|settings| !settings.contains("made-up")),
+            "{:?}",
+            self.handed
+        );
     }
 
     /// `ah` says that it ignored the value of `layer`, without the value.
@@ -129,11 +161,24 @@ impl Fixture {
                 format!(
                     "#!/bin/sh\n\
                      if [ \"$1\" = --version ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+                     echo \"${{AH_SUDO_ALLOW_DYNAMIC-{NONE}}}\" >'{}'\n\
                      echo \"${{AH_SUDO_ALLOWED_COMMANDS-{NONE}}}\" >'{}'\n",
+                    note("asks"),
                     note("allowed")
                 ),
             ),
             ("broker", "#!/bin/sh\nexit 4\n".to_string()),
+            ("adapter", "#!/bin/sh\nexit 0\n".to_string()),
+            (
+                "ah-noting",
+                format!(
+                    "#!/bin/sh\n\
+                     echo \"${{AH_SUDO_CONFIG_JSON-{NONE}}} ${{AH_SUDO_ALLOWED_COMMANDS-{NONE}}} \
+                     ${{AH_SUDO_ALLOW_DYNAMIC-{NONE}}}\" >>'{}'\nexec '{}' \"$@\"\n",
+                    note("handed"),
+                    env!("CARGO_BIN_EXE_ah")
+                ),
+            ),
         ] {
             ah_test_process_tree::write_executable(root.join("bin").join(name), text)
                 .expect("write a stand-in");
@@ -187,12 +232,13 @@ impl Fixture {
         )
     }
 
-    /// `ah` in the repository, with `arguments` and `variables`.
-    fn run(&mut self, arguments: &[&str], variables: &[(&str, &str)]) -> Launch {
+    /// `ah` in the repository, with `arguments` and `variables`, and no notes of
+    /// an earlier launch.
+    fn command(&self, arguments: &[&str], variables: &[(&str, &str)]) -> Command {
         let stand_in = self.root.join("bin/sudo");
         let text = std::fs::read_to_string(&stand_in).expect("the stand-in for sudo");
         assert!(text.contains("sudo.calls"), "it is no stand-in");
-        for note in ["sudo.calls", "allowed"] {
+        for note in ["sudo.calls", "allowed", "asks", "handed"] {
             let _ = std::fs::remove_file(self.root.join(note));
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -223,15 +269,32 @@ impl Fixture {
             .envs(variables.iter().copied())
             .env("AH_SUDO_REAL_SUDO", &stand_in)
             .stdin(Stdio::null());
-        let output = command.reliable_output().expect("run ah");
+        command
+    }
+
+    fn run(&mut self, arguments: &[&str], variables: &[(&str, &str)]) -> Launch {
+        let output = self.command(arguments, variables).reliable_output().expect("run ah");
         self.log.output(&format!("{arguments:?} {variables:?}"), &output);
+        self.launched(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    /// What the stand-ins noted about an agent that started.
+    fn launched(&self, stderr: String) -> Launch {
+        let launch = self.noted(stderr);
+        assert!(!launch.allowed.is_empty(), "the agent did not start");
+        launch
+    }
+
+    /// What the stand-ins noted.
+    fn noted(&self, stderr: String) -> Launch {
         let read = |name: &str| std::fs::read_to_string(self.root.join(name)).unwrap_or_default();
-        let allowed = read("allowed").trim().to_string();
-        assert!(!allowed.is_empty(), "the agent did not start");
+        let lines = |name: &str| read(name).lines().map(str::to_string).collect();
         Launch {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            allowed,
-            sudo: read("sudo.calls").lines().map(str::to_string).collect(),
+            stderr,
+            allowed: read("allowed").trim().to_string(),
+            asks: read("asks").trim().to_string(),
+            sudo: lines("sudo.calls"),
+            handed: lines("handed"),
         }
     }
 
@@ -244,6 +307,128 @@ impl Fixture {
         self.start(&[], &[], &[("AH_TASK_CONFIG", &file)])
     }
 
+    /// Store profile `mine` in the organization's layer, the one the daemon reads
+    /// profiles from. No daemon runs yet.
+    fn organization_profile(&self, profile: serde_json::Value) {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            let file = self.daemon.home().join("daemon.sqlite");
+            let database = Database::open_sqlite_path(&file, &PoolConfig::default())
+                .await
+                .expect("open the daemon's database");
+            ConfigFragmentsStore::for_database(&database)
+                .upsert_fragment(
+                    DEFAULT_TENANT_ID,
+                    &NewConfigFragment {
+                        scope: FragmentScope::Org,
+                        scope_key: String::new(),
+                        fragment_name: "execution-profiles".to_string(),
+                        document: serde_json::json!({ "execution-profiles": { "mine": profile } }),
+                        enforced: Vec::new(),
+                        updated_by: None,
+                    },
+                )
+                .await
+                .expect("store the profile");
+            database.pool().close().await;
+        });
+    }
+
+    /// The launch of a task that a request makes, by a daemon that was started
+    /// with `variables`; or the answer that refuses it. With a `profile` the task is
+    /// sandboxed, because settings for sudo need a sandbox, and a sandbox needs more of
+    /// the host than a test may use: the launch then counts once the daemon has handed
+    /// its settings on, whether or not the agent starts.
+    fn start_through_a_daemon(
+        &mut self,
+        variables: &[(&str, &str)],
+        profile: Option<&str>,
+    ) -> Result<Launch, String> {
+        // An earlier daemon of this test wrote to the same log.
+        let earlier = std::fs::read_to_string(self.daemon.log_file()).map_or(0, |log| log.len());
+        let started = self.root.join("daemon.stderr");
+        let file = std::fs::File::create(&started).expect("a file");
+        // A server needs one agent adapter. The stand-in takes the place of the
+        // programs it would look for on PATH.
+        let adapter = self.root.join("bin/adapter").display().to_string();
+        let arguments = [
+            "server",
+            "start",
+            "--acp-standard-agents=false",
+            "--acp-agent-cmd",
+            adapter.as_str(),
+        ];
+        let daemon = self
+            .command(&arguments, variables)
+            .env("AH_BIN", self.root.join("bin/ah-noting"))
+            .stdout(Stdio::null())
+            .stderr(file)
+            .spawn()
+            .expect("start the daemon");
+        let daemon = std::cell::RefCell::new(daemon);
+        let said = || {
+            let log = std::fs::read_to_string(self.daemon.log_file()).unwrap_or_default();
+            let new = log.get(earlier..).unwrap_or(&log);
+            std::fs::read_to_string(&started).unwrap_or_default() + new
+        };
+        let port = wait_for("the daemon's port", &said, || {
+            let ended = daemon.borrow_mut().try_wait().expect("the daemon's state");
+            assert!(ended.is_none(), "the daemon ended\n{}", said());
+            let record = ah_cli::daemon::read_pid_file_opt(&self.daemon.pid_file()).ok()??;
+            Some(record.rest?.port)
+        });
+        let mut request = serde_json::json!({
+            "prompt": "hi",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "workspace_path": self.work,
+            "working_copy_mode": "in_place",
+            "sandbox": { "profile": "disabled" },
+            "output": { "format": "text", "flavor": "native" },
+            "agents": [{
+                "agent": { "software": "claude", "version": "latest" }, "model": "sonnet",
+            }],
+        });
+        if let Some(profile) = profile {
+            request["agents"] = serde_json::json!([]);
+            request.as_object_mut().expect("an object").remove("sandbox");
+            request["executionProfile"] = serde_json::json!({ "profile": profile });
+        }
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let (status, answer) = runtime.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("a client")
+                .post(format!("http://127.0.0.1:{port}/api/v1/tasks"))
+                .json(&request)
+                .send()
+                .await
+                .expect("an answer");
+            (response.status(), response.text().await.unwrap_or_default())
+        });
+        assert!(!status.is_server_error(), "{answer}\n{}", said());
+        let launch = if status.as_u16() == 201 {
+            let noted = if profile.is_some() {
+                "handed"
+            } else {
+                "allowed"
+            };
+            wait_for("note of the launch", &said, || {
+                let note = std::fs::read_to_string(self.root.join(noted)).ok()?;
+                note.ends_with('\n').then_some(())
+            });
+            Ok(self.noted(said()))
+        } else {
+            Err(format!("{status}: {answer}\n{}", said()))
+        };
+        self.daemon.stop();
+        let mut daemon = daemon.into_inner();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        launch
+    }
+
     /// Inputs of a task in the repository.
     fn task(&self) -> TaskConfigInputs {
         TaskConfigInputs {
@@ -252,6 +437,144 @@ impl Fixture {
             ..TaskConfigInputs::empty()
         }
     }
+}
+
+/// Wait for what `check` finds. A failure says what the daemon said.
+#[track_caller]
+fn wait_for<T>(what: &str, said: &dyn Fn() -> String, check: impl Fn() -> Option<T>) -> T {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(std::time::Instant::now() < end, "no {what}\n{}", said());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A real daemon starts the task that a request makes with the settings of its
+/// contract only: not the workspace's, not the user's `[sudo]`, and not the ones in
+/// the variables of the shell that started the daemon. A profile of the organization's
+/// does allow commands.
+#[test]
+fn a_daemon_gives_a_task_neither_the_workspaces_sudo_nor_its_own() {
+    let mut fixture = Fixture::new("a_daemon_gives_a_task_neither_the_workspaces_sudo_nor_its_own");
+    fixture.agents("workspace.toml", OTHERS_PINNED);
+    git(&fixture.work, &["add", "."]);
+    git(&fixture.work, &["commit", "-q", "-m", "workspace"]);
+    let config = r#"{"allowed-commands":"made-up-shell"}"#;
+    let shell = [
+        ("AH_SUDO_ALLOWED_COMMANDS", "made-up-shell"),
+        ("AH_SUDO_ALLOW_DYNAMIC", "1"),
+        ("AH_SUDO_CONFIG_JSON", config),
+    ];
+    let profile = serde_json::json!({
+        "agents": [{
+            "agent": { "software": "claude", "version": "latest" }, "model": "sonnet",
+        }],
+        "sudo": { "allowed-commands": "made-up-organizations" },
+    });
+    fixture.organization_profile(profile);
+    for (user, named) in [("", None), (USERS, None), ("", Some("mine"))] {
+        fixture.user(user);
+        let launch = fixture.start_through_a_daemon(&shell, named).expect("a launch");
+        if named.is_some() {
+            launch.assert_handed(r#"{"allowed-commands":"made-up-organizations"} none none"#);
+        } else {
+            launch.assert_allows(NONE);
+            launch.assert_handed_nothing();
+        }
+        let start = "`[sudo]` of the configuration is not used";
+        let said: Vec<_> = launch.stderr.lines().filter(|line| line.contains(start)).collect();
+        assert_eq!(said.len(), usize::from(user == USERS), "{said:?}");
+        assert!(
+            said.iter().all(|line| !line.contains("made-up")),
+            "a value is said"
+        );
+    }
+}
+
+/// The daemon reads no profile from the user's file: a request that names one gets no
+/// sudo from it. The daemon may refuse the request or start the task without.
+#[test]
+fn a_daemon_takes_no_profile_from_the_users_file() {
+    let mut fixture = Fixture::new("a_daemon_takes_no_profile_from_the_users_file");
+    fixture.user(
+        "[execution-profiles.own]\n\
+         agents = [{ agent = { software = \"claude\", version = \"latest\" }, model = \"sonnet\" }]\n\
+         [execution-profiles.own.sudo]\nallowed-commands = \"made-up-own\"\n",
+    );
+    match fixture.start_through_a_daemon(&[], Some("own")) {
+        Ok(launch) => launch.assert_handed_nothing(),
+        Err(answer) => {
+            assert!(answer.contains("unknown-profile"), "{answer}");
+            assert!(!fixture.root.join("allowed").exists(), "an agent started");
+        }
+    }
+}
+
+/// A launch that a server settled takes nothing from the user's file.
+#[test]
+fn a_settled_launch_takes_no_sudo_from_a_file() {
+    let mut fixture = Fixture::new("a_settled_launch_takes_no_sudo_from_a_file");
+    fixture.user(USERS);
+    let given = r#"{"allowed-commands":"made-up-given"}"#;
+    let settled = ("AH_SUDO_SETTLED", "1");
+    fixture.start(&[], &[], &[settled]).assert_allows(NONE);
+    let launch = fixture.start(&[], &[], &[settled, ("AH_SUDO_CONFIG_JSON", given)]);
+    launch.assert_allows("made-up-given");
+    fixture.start(&[], &[], &[]).assert_allows("made-up-users");
+}
+
+/// The machine's `[sudo]`, which allows two commands and requests for others.
+const MACHINES: &str =
+    "[sudo]\nallow-dynamic = true\nallowed-commands = \"made-up-a, made-up-b\"\n";
+
+/// A session's launch, as a server starts it with `sudo` for its settings, on a machine whose
+/// `[sudo]` allows more: in the user's file, in the managed file, and pinned there.
+/// `check` gets each launch.
+fn on_a_machine_that_allows_more(test: &str, sudo: Option<&str>, check: impl Fn(&Launch)) {
+    let mut fixture = Fixture::new(test);
+    let managed = fixture.root.join("managed.toml");
+    let named = managed.display().to_string();
+    let pinned = format!("enforced = [\"sudo\"]\n{MACHINES}");
+    for (users, manageds) in [(MACHINES, ""), ("", MACHINES), ("", pinned.as_str())] {
+        fixture.user(users);
+        std::fs::write(&managed, manageds).expect("the managed file");
+        let mut variables = vec![("AH_MANAGED_CONFIG", named.as_str())];
+        // Control: the machine's settings count for a launch that no server decided on.
+        let own = fixture.start(&[], &[], &variables);
+        own.assert_allows("made-up-a, made-up-b");
+        assert_eq!(own.asks, "1");
+
+        variables.push(("AH_SUDO_SETTLED", "1"));
+        variables.extend(sudo.map(|sudo| ("AH_SUDO_CONFIG_JSON", sudo)));
+        check(&fixture.start(&[], &[], &variables));
+    }
+}
+
+/// Sudo that a session has explicitly off stays off on a machine that allows it. The server
+/// hands over no settings then (`a_launcher_gets_the_sudo_settings_of_its_session_and_no_others`).
+/// Falsified by taking the configuration's in their place.
+#[test]
+fn sudo_that_a_session_has_off_is_not_turned_on_by_the_machine() {
+    let test = "sudo_that_a_session_has_off_is_not_turned_on_by_the_machine";
+    on_a_machine_that_allows_more(test, None, |launch| {
+        launch.assert_allows(NONE);
+        assert_eq!(launch.asks, NONE);
+    });
+}
+
+/// A session's shorter list is not made longer by the machine's, and the session may ask for
+/// nothing else. Falsified by taking the configuration's list, or its `allow-dynamic`.
+#[test]
+fn a_sessions_shorter_list_is_not_made_longer_by_the_machine() {
+    let test = "a_sessions_shorter_list_is_not_made_longer_by_the_machine";
+    let shorter = r#"{"allowed-commands":"made-up-a"}"#;
+    on_a_machine_that_allows_more(test, Some(shorter), |launch| {
+        launch.assert_allows("made-up-a");
+        assert_eq!(launch.asks, "0");
+    });
 }
 
 #[test]

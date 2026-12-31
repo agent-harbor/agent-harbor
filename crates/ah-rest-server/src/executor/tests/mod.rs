@@ -3829,6 +3829,86 @@ async fn persist_task_contract(
     }
 }
 
+/// A session's launcher gets its settings when they allow commands, and in any
+/// case the word that there are no others.
+#[test]
+fn a_launcher_gets_the_sudo_settings_of_its_session_and_no_others() {
+    let settled = (
+        ah_config_types::sudo::SUDO_SETTLED_VAR.to_string(),
+        "1".to_string(),
+    );
+    for (sudo, expected) in [
+        (None, None),
+        (Some(serde_json::json!({ "run-as": "a" })), None),
+        // Explicitly off.
+        (
+            Some(serde_json::json!({ "allow-dynamic": false, "allowed-commands": "" })),
+            None,
+        ),
+        (
+            Some(serde_json::json!({ "allowed-commands": "made-up-command" })),
+            Some("made-up-command"),
+        ),
+    ] {
+        let sandbox: ah_rest_api_contract::SandboxConfig =
+            serde_json::from_value(serde_json::json!({ "sudo": sudo })).expect("a sandbox");
+        let stated = |name: &str| (name.to_string(), "stated".to_string());
+        let mut variables = vec![stated("AH_SUDO_CONFIG_JSON"), stated("AH_NET_CONFIG_JSON")];
+        settle_permission_vars(&mut variables, Some(&sandbox)).expect("encodes");
+        assert_eq!(variables[0], settled);
+        assert_eq!(variables.len(), 1 + usize::from(expected.is_some()));
+        let given = variables.get(1).map(|(name, value)| {
+            assert_eq!(name, "AH_SUDO_CONFIG_JSON");
+            serde_json::from_str::<ah_config_types::sudo::SudoConfig>(value).expect("settings")
+        });
+        let given = given.and_then(|given| given.allowed_commands);
+        assert_eq!(given.as_deref(), expected);
+    }
+}
+
+/// A session with sudo settings that no contract of its task has is not started
+/// (`specs/Execution-Profiles.md` § "The origin of sudo settings").
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_with_sudo_settings_outside_its_contract_is_not_started() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let tenant = TenantContext::default();
+    let template = store.create_session(&make_request()).await?.pop().expect("template");
+    let template = store.get_session(&template).await?.expect("template session");
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for with_contract in [false, true] {
+        let task = TaskId(format!("sudo-task-{with_contract}"));
+        if with_contract {
+            persist_task_contract(db.as_ref(), &task.0, serde_json::json!({}), None).await?;
+        }
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        for (commands, starts) in [("made-up-command", false), ("", true)] {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            internal.session.sandbox = Some(serde_json::from_value(serde_json::json!({
+                "sudo": { "allowed-commands": commands },
+            }))?);
+            store.cache_persisted_session(internal.clone(), Some(task.0.clone())).await?;
+            let outcome = executor.task_launch_context(&internal.session).await;
+            assert_eq!(outcome.is_ok(), starts, "{with_contract}: {outcome:?}");
+            if let Err(error) = outcome {
+                let error = format!("{error:#}");
+                assert!(error.contains("start it again"), "{error}");
+                assert!(!error.contains(commands), "{error}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// WA5 (`test_session_claimed_before_its_row_launches_under_persisted_contract`,
 /// extending the test above): a session the executor claims from the live
 /// cache before its durable row exists launches under its task's
@@ -4632,6 +4712,8 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
         "AH_SUPERVISOR_SESSION_ID".to_string(),
         "ses_parent".to_string()
     )));
+    let settled = ah_config_types::sudo::SUDO_SETTLED_VAR;
+    assert!(inputs.env_vars.contains(&(settled.to_string(), "1".to_string())));
     for unrelated in ["OPENAI_API_KEY", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"] {
         assert!(
             inputs.env_remove.iter().any(|name| name == unrelated),
@@ -16348,6 +16430,99 @@ async fn a_first_launch_never_inherits_the_daemons_telemetry_table() -> anyhow::
     let handed: ah_config_types::telemetry::OtelConfig =
         serde_json::from_str(child.get(ah_otel::TELEMETRY_OTEL_ENV).expect("session C's table"))?;
     assert_eq!(handed, expected_c);
+    Ok(())
+}
+
+/// Variables of the server's own environment that tell a launcher of sudo or
+/// network permissions, one of them a name that nothing reads (yet).
+#[cfg(unix)]
+const PLANTED: [&str; 8] = [
+    "AH_SUDO_CONFIG_JSON",
+    "AH_SUDO_SETTLED",
+    "AH_SUDO_BROKER_BIN",
+    "AH_SUDO_NOT_KNOWN_YET",
+    "AH_NET_CONFIG_JSON",
+    "AH_NET_ALLOW_DYNAMIC_DOMAINS",
+    "AH_NET_AUTO_APPROVE_DOMAINS",
+    "AH_OUTER_AND_KEPT",
+];
+
+/// Start this process's environment off with [`PLANTED`], each set to `planted`.
+#[cfg(unix)]
+fn plant_permission_variables(ah_home: &Path) -> EnvRestore {
+    let mut names = vec!["AH_HOME", "AH_BIN"];
+    names.extend(PLANTED);
+    let restore = EnvRestore::take(&names);
+    // SAFETY: the tests that use this run `serial(env)`, and restore them.
+    unsafe {
+        std::env::set_var("AH_HOME", ah_home);
+        for name in PLANTED {
+            std::env::set_var(name, "planted");
+        }
+    }
+    restore
+}
+
+/// A session sees none of [`PLANTED`] but the one that is no permission, and is
+/// told that the server settled its permissions.
+#[cfg(unix)]
+fn assert_no_planted_permission(child: &HashMap<String, String>) {
+    let planted: Vec<_> = PLANTED
+        .into_iter()
+        .filter(|name| child.get(*name).is_some_and(|value| value == "planted"))
+        .collect();
+    assert_eq!(planted, ["AH_OUTER_AND_KEPT"]);
+    let settled = child.get(ah_config_types::sudo::SUDO_SETTLED_VAR);
+    assert_eq!(settled.map(String::as_str), Some("1"));
+}
+
+/// The first launch of a session, with a stand-in `ah` that records what it was
+/// started with, because the assertion is about exactly that.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_first_launch_inherits_no_permission_variable() -> anyhow::Result<()> {
+    let ah_home = tempfile::tempdir()?;
+    let launches = tempfile::tempdir()?;
+    let _restore = plant_permission_variables(ah_home.path());
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe { std::env::set_var("AH_BIN", environment_recording_ah(launches.path())?) };
+    let sockets = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, Arc::clone(&store), None).with_socket_dir(sockets.path());
+    let workspace = tempfile::tempdir()?;
+    let mut request = make_request();
+    request.workspace_path = Some(workspace.path().to_string_lossy().into_owned());
+    request.working_copy_mode = Some("in_place".to_string());
+    let session = store.create_session(&request).await?.pop().expect("a session");
+    executor.start_task(&session).await?;
+    let child = recorded_launch_environment(launches.path(), &session).await?;
+    assert_no_planted_permission(&child);
+    Ok(())
+}
+
+/// A relaunch builds its environment in a place of its own.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_relaunch_inherits_no_permission_variable() -> anyhow::Result<()> {
+    let ah_home = tempfile::tempdir()?;
+    let _restore = plant_permission_variables(ah_home.path());
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let workspace = tempfile::tempdir()?;
+    let session = insert_session_in_workspace(&db, &store, workspace.path()).await?;
+    let launch = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::Gemini,
+        workspace.path().to_path_buf(),
+        workspace.path().join(".gemini/session.json"),
+    )
+    .with_resume_identifier("gemini-session-1");
+    let inputs = executor.resumed_launch_inputs(&session, &launch).await?;
+    let child = launched_child_environment(&inputs.env_vars, &inputs.env_remove).await;
+    assert_no_planted_permission(&child);
     Ok(())
 }
 
