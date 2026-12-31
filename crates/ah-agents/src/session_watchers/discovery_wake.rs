@@ -71,9 +71,11 @@
 //! When no watcher can be made, a path cannot be watched (the per-user inotify
 //! watch or instance limit is exhausted: `inotify_add_watch(2)` `ENOSPC`,
 //! `inotify_init1(2)` `EMFILE`), or the watcher later reports that it failed,
-//! discovery falls back to its timer for the rest of the recording, as
-//! before, and says so once: a recording that loses its watcher keeps its
-//! transcript.
+//! discovery falls back to a timer: a recording that loses its watcher keeps
+//! its transcript. The timer is temporary. Discovery tries to watch again
+//! after [`FIRST_RETRY`], then after pauses that double up to
+//! [`LONGEST_RETRY`], the daemon first and then a watcher of its own, and
+//! each fallback and each return is reported ([`DiscoveryWatchLog`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -81,9 +83,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use ah_core::task_manager_wire::TaskManagerMessage;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use super::discovery_report::{DiscoveryWatchBy, DiscoveryWatchLog, DiscoveryWatchReport};
 use super::native_watch_hub::{NativeFilesChanged, NativeWatchSubscription};
+
+/// How long after its watch failed discovery first tries to watch again.
+const FIRST_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest pause between two attempts to watch again, and how long a
+/// watch must have held for its next failure to start again from
+/// [`FIRST_RETRY`]: one that keeps failing is not made again every second.
+const LONGEST_RETRY: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How much later than its wait an attempt may come, in percent of it
+/// ([`DiscoveryWake::spreading_retries`]).
+const RETRY_SPREAD_PERCENT: u32 = 20;
 
 /// The most distinct changed paths held between two drains. Past it the
 /// paths are dropped and a full pass is asked for instead, as for a kernel
@@ -166,6 +181,43 @@ pub(crate) enum Interest {
     All,
 }
 
+/// What a failure says, in its reason, when the user's inotify watches are
+/// used up. The limit is shared by every process of the user: it says nothing
+/// of the path it was met at, and passes when some other process lets go.
+pub(crate) const WATCH_LIMIT_EXHAUSTED: &str = "the inotify watch limit is exhausted";
+
+/// The first and the longest pause between two attempts to watch after the
+/// watch limit was met. Each attempt takes the watches that are left for a
+/// moment, from whoever asks for one then, and the limit is not raised within
+/// seconds.
+pub(crate) const FIRST_LIMIT_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const LONGEST_LIMIT_RETRY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Whether `reason` is the user's watch limit.
+pub(crate) fn is_watch_limit(reason: &str) -> bool {
+    reason.contains(WATCH_LIMIT_EXHAUSTED)
+}
+
+/// Whether `reason` tells nothing new after `earlier`: the watch limit is met
+/// at another directory each time, with other counts.
+fn same_cause(earlier: &str, reason: &str) -> bool {
+    earlier == reason || (is_watch_limit(earlier) && is_watch_limit(reason))
+}
+
+/// The number of inotify watches this user may hold, here
+/// (`inotify(7)`, `user_namespaces(7)`: a user namespace can have a lower
+/// limit of its own).
+#[cfg(target_os = "linux")]
+fn watch_limit() -> Option<u64> {
+    [
+        "/proc/sys/fs/inotify/max_user_watches",
+        "/proc/sys/user/max_inotify_watches",
+    ]
+    .iter()
+    .filter_map(|file| std::fs::read_to_string(file).ok()?.trim().parse().ok())
+    .min()
+}
+
 /// A native session root, and which of its entries can hold this launch's
 /// sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +250,14 @@ pub(crate) enum WatchMode {
     Recursive,
 }
 
+/// A path that could not be watched as `mode` asks, and why.
+#[derive(Debug)]
+pub(crate) struct Unwatched {
+    pub(crate) path: PathBuf,
+    pub(crate) mode: WatchMode,
+    pub(crate) reason: String,
+}
+
 /// The paths whose changes discovery cares about.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct InterestSet {
@@ -227,6 +287,9 @@ struct Pending {
     /// Changes were lost (a kernel queue overflow): a directory created then
     /// may not be watched, so the recursive watches are walked again.
     rewalk: bool,
+    /// Paths that could not be watched, and why, while the watcher goes on
+    /// without them ([`DiscoveryWake::for_hub`]).
+    unwatched: Vec<Unwatched>,
 }
 
 /// Where changes are collected: written by the backend (the macOS/Windows
@@ -244,6 +307,8 @@ struct Shared {
     /// Every event the backend received, of interest or not: what the
     /// watches cost (one kernel or FSEvents delivery each).
     events: Arc<AtomicU64>,
+    /// Whether a path that cannot be watched leaves the others watched.
+    path_by_path: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -264,6 +329,7 @@ impl Shared {
             wake: tokio::sync::Notify::new(),
             interest: RwLock::new(interest),
             events,
+            path_by_path: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -330,9 +396,20 @@ impl Shared {
         self.wake.notify_one();
     }
 
+    /// Record that `path` cannot be watched: the end of the whole watcher,
+    /// unless its owner deals with each path ([`DiscoveryWake::for_hub`]).
+    fn note_unwatched(&self, path: PathBuf, mode: WatchMode, reason: String) {
+        if self.path_by_path.load(Ordering::Relaxed) {
+            self.lock().unwatched.push(Unwatched { path, mode, reason });
+            self.wake.notify_one();
+        } else {
+            self.note_failure(reason);
+        }
+    }
+
     fn ready(&self) -> bool {
         let pending = self.lock();
-        !pending.changes.is_empty() || pending.failed.is_some()
+        !pending.changes.is_empty() || pending.failed.is_some() || !pending.unwatched.is_empty()
     }
 }
 
@@ -480,10 +557,14 @@ mod backend {
                     Err(WatchError::NotFound)
                 }
                 Err(error) if error.raw_os_error() == Some(libc::ENOSPC) => {
+                    let limit = super::watch_limit()
+                        .map_or_else(|| "unknown".to_owned(), |limit| limit.to_string());
                     Err(WatchError::Failed(format!(
-                        "cannot watch {}: the inotify watch limit is exhausted \
-                         (fs.inotify.max_user_watches)",
-                        path.display()
+                        "cannot watch {}: {} (fs.inotify.max_user_watches = {limit}, shared by \
+                         all processes of this user; this watcher holds {})",
+                        path.display(),
+                        super::WATCH_LIMIT_EXHAUSTED,
+                        self.by_wd.len()
                     )))
                 }
                 Err(error) => Err(WatchError::Failed(format!(
@@ -588,6 +669,13 @@ mod backend {
                 shared.note(directory, ChangeKind::Structure);
                 return;
             }
+            if mask.contains(EventMask::MOVE_SELF) {
+                // The watch goes with the directory, which this path no
+                // longer names: whatever is there now is watched anew.
+                self.unwatch(&directory, WatchMode::Recursive);
+                shared.note(directory, ChangeKind::Structure);
+                return;
+            }
             let path = match name {
                 Some(name) => directory.join(name),
                 None => directory,
@@ -602,7 +690,7 @@ mod backend {
                 if mask.intersects(EventMask::CREATE | EventMask::MOVED_TO) {
                     if let Err(WatchError::Failed(reason)) = self.watch(&path, WatchMode::Recursive)
                     {
-                        shared.note_failure(reason);
+                        shared.note_unwatched(path.clone(), WatchMode::Recursive, reason);
                     }
                 }
             }
@@ -1333,7 +1421,7 @@ mod backend {
 /// The change source of one discovery loop. See the module documentation.
 pub(crate) struct DiscoveryWake {
     shared: Arc<Shared>,
-    /// `None` once discovery runs on its timer.
+    /// `None` while discovery runs on its timer or the daemon watches.
     backend: Option<backend::Backend>,
     /// What is watched now, and how.
     watched: HashMap<PathBuf, WatchMode>,
@@ -1343,8 +1431,24 @@ pub(crate) struct DiscoveryWake {
     /// Claude Code spelled otherwise): watched too, from then on.
     learned: HashMap<PathBuf, Vec<String>>,
     side_dirs: Vec<PathBuf>,
-    /// Why discovery runs on its timer, once it does.
-    fallback: Option<String>,
+    /// Why discovery runs on its timer, while it does.
+    fallback: Option<Fallback>,
+    /// The fallback an attempt to watch again is trying to end.
+    retrying: Option<Fallback>,
+    /// The pause before the attempt that follows the next failure.
+    retry_wait: std::time::Duration,
+    /// Whether attempts are put off by a random part of their wait
+    /// ([`Self::spreading_retries`]).
+    spreads_retries: bool,
+    /// When discovery last began to watch.
+    watching_since: tokio::time::Instant,
+    /// A reason no watcher can be made (a test of the fallback).
+    force_polling: Option<String>,
+    /// Where each fallback and each return is reported.
+    reports: DiscoveryWatchLog,
+    /// Whether a path that cannot be watched leaves the others watched, and
+    /// the owner deals with it and reports it ([`Self::for_hub`]).
+    path_by_path: bool,
     /// The daemon's native-watch hub, while it watches for this discovery
     /// in place of its own watcher (`specs/AHR-Event-Fusion.md`
     /// § "Discovery wakeups through the daemon").
@@ -1354,6 +1458,15 @@ pub(crate) struct DiscoveryWake {
     coverage_epoch: u64,
     /// The interest last set on [`Shared`].
     interest: InterestSet,
+}
+
+/// Why, since when and for how long still discovery runs on its timer.
+#[derive(Debug)]
+struct Fallback {
+    reason: String,
+    since: tokio::time::Instant,
+    retry_at: tokio::time::Instant,
+    failed_attempts: u32,
 }
 
 /// A subscription to the daemon's native-watch hub: its connection's reader
@@ -1394,15 +1507,27 @@ impl DiscoveryWake {
     /// discovery reads (`side_dirs`: Claude Code's `<config dir>/sessions`).
     /// No watch is added until [`Self::ensure_watches`]. `force_polling`
     /// names a reason to use the timer from the start (a test of the
-    /// fallback). `events` counts every event the watches receive. On Linux
-    /// and macOS this must run inside a Tokio runtime.
+    /// fallback): no watcher can be made then, now or later. `events` counts
+    /// every event the watches receive. On Linux and macOS this must run
+    /// inside a Tokio runtime.
     pub(crate) fn new(
         roots: &[DiscoveryRoot],
         side_dirs: &[PathBuf],
         force_polling: Option<String>,
         events: Arc<AtomicU64>,
     ) -> Self {
-        let mut wake = Self {
+        let mut wake = Self::unstarted(roots, side_dirs, force_polling, events);
+        wake.start();
+        wake
+    }
+
+    fn unstarted(
+        roots: &[DiscoveryRoot],
+        side_dirs: &[PathBuf],
+        force_polling: Option<String>,
+        events: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
             shared: Arc::new(Shared::counting(InterestSet::default(), events)),
             backend: None,
             watched: HashMap::new(),
@@ -1410,23 +1535,117 @@ impl DiscoveryWake {
             learned: HashMap::new(),
             side_dirs: side_dirs.to_vec(),
             fallback: None,
+            retrying: None,
+            retry_wait: FIRST_RETRY,
+            spreads_retries: false,
+            watching_since: tokio::time::Instant::now(),
+            force_polling,
+            reports: DiscoveryWatchLog::default(),
+            path_by_path: false,
             daemon: None,
             coverage_epoch: 0,
             interest: InterestSet::default(),
-        };
-        let interest = wake.interest(&[]);
-        wake.set_interest(interest);
-        match force_polling {
-            Some(reason) => wake.fallback = Some(reason),
-            None => match backend::Backend::new(&wake.shared) {
-                Ok(backend) => wake.backend = Some(backend),
-                Err(error) => {
-                    wake.fallback = Some(format!("cannot create a file-system watcher: {error}"));
-                }
-            },
         }
-        wake.warn_fallback();
+    }
+
+    /// The watcher of the daemon's hub, which watches for many recorders: a
+    /// path that cannot be watched is given back by
+    /// [`Self::take_unwatched`], and the others stay watched. It has no timer
+    /// to fall back to, and its owner reports what fails.
+    pub(crate) fn for_hub(force_polling: Option<String>) -> Self {
+        let mut wake = Self::unstarted(&[], &[], force_polling, Arc::default());
+        wake.path_by_path = true;
+        wake.shared.path_by_path.store(true, Ordering::Relaxed);
+        wake.start();
         wake
+    }
+
+    fn start(&mut self) {
+        let interest = self.interest(&[]);
+        self.set_interest(interest);
+        self.make_backend();
+    }
+
+    /// Take the paths that could not be watched since the last call, each
+    /// with the reason.
+    pub(crate) fn take_unwatched(&mut self) -> Vec<Unwatched> {
+        std::mem::take(&mut self.shared.lock().unwatched)
+    }
+
+    pub(crate) fn has_unwatched(&self) -> bool {
+        !self.shared.lock().unwatched.is_empty()
+    }
+
+    /// Walk the recursive watches again with the next
+    /// [`Self::ensure_watches`], for directories that could not be watched
+    /// before.
+    pub(crate) fn walk_again(&mut self) {
+        self.shared.lock().rewalk = true;
+    }
+
+    /// What would be watched for `roots` and `side_dirs` alone.
+    fn targets_of(
+        &mut self,
+        roots: &[DiscoveryRoot],
+        side_dirs: &[PathBuf],
+    ) -> HashMap<PathBuf, WatchMode> {
+        let own_roots = std::mem::replace(&mut self.roots, roots.to_vec());
+        let own_dirs = std::mem::replace(&mut self.side_dirs, side_dirs.to_vec());
+        let (targets, _) = self.targets();
+        self.roots = own_roots;
+        self.side_dirs = own_dirs;
+        targets
+    }
+
+    /// Whether watching `roots` and `side_dirs` alone needs the watch that
+    /// failed.
+    pub(crate) fn needs(
+        &mut self,
+        roots: &[DiscoveryRoot],
+        side_dirs: &[PathBuf],
+        failed: &Unwatched,
+    ) -> bool {
+        self.targets_of(roots, side_dirs).iter().any(|(path, mode)| {
+            (*path == failed.path && *mode >= failed.mode)
+                || (*mode == WatchMode::Recursive
+                    && *path != failed.path
+                    && failed.path.starts_with(path))
+        })
+    }
+
+    /// Whether watching `roots` and `side_dirs` too needs more watches than
+    /// there are.
+    pub(crate) fn lacks(&mut self, roots: &[DiscoveryRoot], side_dirs: &[PathBuf]) -> bool {
+        let targets = self.targets_of(roots, side_dirs);
+        targets.iter().any(|(path, mode)| {
+            !self.watched.iter().any(|(watched, how)| {
+                (watched == path && how >= mode)
+                    || (*how == WatchMode::Recursive && path.starts_with(watched))
+            })
+        })
+    }
+
+    /// Report each fallback and each return to `reports`, the ones made so
+    /// far included.
+    pub(crate) fn reporting_to(mut self, reports: DiscoveryWatchLog) -> Self {
+        for report in self.reports.drain() {
+            reports.push(report);
+        }
+        self.reports = reports;
+        self
+    }
+
+    /// Make this discovery's own watcher, or fall back to the timer.
+    fn make_backend(&mut self) {
+        let made = match &self.force_polling {
+            Some(reason) => Err(reason.clone()),
+            None => backend::Backend::new(&self.shared)
+                .map_err(|error| format!("cannot create a file-system watcher: {error}")),
+        };
+        match made {
+            Ok(backend) => self.backend = Some(backend),
+            Err(reason) => self.fall_back(reason),
+        }
     }
 
     /// Changes whenever the watch begins to cover something it did not: a
@@ -1453,6 +1672,24 @@ impl DiscoveryWake {
     /// Whether discovery must run on its timer.
     pub(crate) fn polling(&self) -> bool {
         self.fallback.is_some()
+    }
+
+    /// Why discovery runs on its timer, while it does.
+    pub(crate) fn fallback_reason(&self) -> Option<&str> {
+        self.fallback.as_ref().map(|fallback| fallback.reason.as_str())
+    }
+
+    /// When a discovery on its timer tries to watch again; `None` while it
+    /// watches.
+    pub(crate) fn retry_at(&self) -> Option<tokio::time::Instant> {
+        self.fallback.as_ref().map(|fallback| fallback.retry_at)
+    }
+
+    /// Whether an attempt to watch again is due: the daemon is asked first
+    /// ([`Self::subscribe_to_daemon`]), and [`Self::ensure_watches`] then
+    /// makes a watcher of its own.
+    pub(crate) fn retry_due(&self) -> bool {
+        self.retry_at().is_some_and(|at| tokio::time::Instant::now() >= at)
     }
 
     /// Whether `path` is watched now (by the daemon, a path this discovery
@@ -1496,28 +1733,59 @@ impl DiscoveryWake {
         self.learned.values().map(Vec::len).sum()
     }
 
+    /// Ask the daemon at each of `sockets` in turn to watch for this
+    /// discovery ([`Self::subscribe_to_daemon`]), until one does, for
+    /// `ALL_ANSWER_WITHIN` at most: no pass runs meanwhile. `Err` says why
+    /// each did not.
+    pub(crate) async fn subscribe_to_a_daemon(
+        &mut self,
+        sockets: &[PathBuf],
+        session_id: &str,
+    ) -> Result<(), String> {
+        const ALL_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(7);
+        let deadline = tokio::time::Instant::now() + ALL_ANSWER_WITHIN;
+        let mut refused = Vec::new();
+        for socket in sockets {
+            let asked = self.subscribe_to_daemon(socket, session_id);
+            match tokio::time::timeout_at(deadline, asked).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(reason)) => refused.push(format!("{}: {reason}", socket.display())),
+                Err(_) => {
+                    refused.push(format!("{}: no time was left to ask it", socket.display()));
+                    break;
+                }
+            }
+        }
+        Err(refused.join("; "))
+    }
+
     /// Ask the daemon's native-watch hub, at the task-manager socket
     /// `socket`, to watch for this discovery. On success its own watcher is
     /// released: the hub's watches are in place when it accepts, so a pass
     /// run after this sees what came before and the hub reports what comes
     /// after. `Err` (no daemon, one that predates the protocol or cannot
-    /// watch, a slow answer) leaves this discovery watching for itself.
+    /// watch, a slow answer) leaves this discovery watching for itself, or on
+    /// its timer.
     pub(crate) async fn subscribe_to_daemon(
         &mut self,
         socket: &Path,
         session_id: &str,
     ) -> Result<(), String> {
         const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
-        if self.daemon_watching() || self.polling() {
+        if self.daemon_watching() {
             return Ok(());
         }
-        let mut stream = tokio::time::timeout(ANSWER_WITHIN, ah_ipc::connect(socket))
+        let mut stream = tokio::time::timeout(ANSWER_WITHIN, ah_ipc::connect_trusted(socket))
             .await
             .map_err(|_| "connecting to the daemon timed out".to_owned())?
             .map_err(|error| format!("cannot connect to the daemon: {error}"))?;
-        TaskManagerMessage::RegisterNativeWatchSubscriber(self.subscription(session_id).to_wire())
-            .write_to(&mut stream)
+        let request = TaskManagerMessage::RegisterNativeWatchSubscriber(
+            self.subscription(session_id).to_wire(),
+        );
+        let request = request.write_to(&mut stream);
+        tokio::time::timeout(ANSWER_WITHIN, request)
             .await
+            .map_err(|_| "sending the subscription timed out".to_owned())?
             .map_err(|error| format!("cannot subscribe: {error}"))?;
         let answer =
             tokio::time::timeout(ANSWER_WITHIN, TaskManagerMessage::read_from(&mut stream))
@@ -1591,6 +1859,14 @@ impl DiscoveryWake {
             reader,
             writer,
         });
+        // A failure the watcher just released had reported is not the
+        // daemon's: left there, it would start passes without end.
+        self.shared.lock().failed = None;
+        if let Some(fallback) = self.fallback.take() {
+            self.returned(&fallback, DiscoveryWatchBy::Daemon);
+        } else {
+            self.watching_since = tokio::time::Instant::now();
+        }
         Ok(())
     }
 
@@ -1631,26 +1907,98 @@ impl DiscoveryWake {
         }
     }
 
-    fn warn_fallback(&self) {
-        if let Some(reason) = &self.fallback {
-            warn!(
-                %reason,
-                "recorder session watcher: native session roots cannot be watched for changes; \
-                 discovery rescans them on a timer for the rest of this recording"
-            );
-        }
+    /// Put each attempt to watch again off by a random part of its wait, up
+    /// to [`RETRY_SPREAD_PERCENT`]: recorders whose watches failed together
+    /// (a met watch limit is the user's, not one recorder's) would otherwise
+    /// all try together, each taking a part of the watches that are left.
+    pub(crate) fn spreading_retries(mut self) -> Self {
+        self.spreads_retries = true;
+        self
     }
 
+    fn retry_shift(&self, wait: std::time::Duration) -> std::time::Duration {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        if !self.spreads_retries {
+            return std::time::Duration::ZERO;
+        }
+        // Seeded by the system for each process, and another for each call.
+        let random = std::hash::RandomState::new().build_hasher().finish();
+        let share = u32::try_from(random % 1001).unwrap_or(0);
+        wait * RETRY_SPREAD_PERCENT / 100 * share / 1000
+    }
+
+    /// Run on the timer from now on, because of `reason`, until an attempt
+    /// to watch again succeeds.
     fn fall_back(&mut self, reason: String) {
         if self.polling() {
             return;
         }
+        let now = tokio::time::Instant::now();
         // Dropping the backend releases every watch it holds.
         self.backend = None;
         self.watched.clear();
+        self.shared.lock().failed = None;
         self.coverage_epoch += 1;
-        self.fallback = Some(reason);
-        self.warn_fallback();
+        let failed_attempt = self.retrying.take();
+        if failed_attempt.is_none() && now - self.watching_since > LONGEST_RETRY {
+            self.retry_wait = FIRST_RETRY;
+        }
+        let (first, longest) = if is_watch_limit(&reason) {
+            (FIRST_LIMIT_RETRY, LONGEST_LIMIT_RETRY)
+        } else {
+            (FIRST_RETRY, LONGEST_RETRY)
+        };
+        let wait = self.retry_wait.clamp(first, longest);
+        let retry_at = now + wait + self.retry_shift(wait);
+        self.retry_wait = (wait * 2).min(longest);
+        let known = failed_attempt
+            .as_ref()
+            .is_some_and(|earlier| same_cause(&earlier.reason, &reason));
+        let fallback = Fallback {
+            reason,
+            since: failed_attempt.as_ref().map_or(now, |earlier| earlier.since),
+            retry_at,
+            failed_attempts: failed_attempt.map_or(0, |earlier| earlier.failed_attempts + 1),
+        };
+        // A failed attempt is news only when it failed for another reason.
+        if !known && self.path_by_path {
+            debug!(reason = %fallback.reason, "native session roots cannot be watched");
+        } else if !known {
+            warn!(
+                reason = %fallback.reason,
+                failed_attempts = fallback.failed_attempts,
+                "recorder session watcher: native session roots cannot be watched for changes; \
+                 discovery rescans them on a timer until they can be"
+            );
+            self.reports.push(DiscoveryWatchReport {
+                by: DiscoveryWatchBy::Timer,
+                reason: fallback.reason.clone(),
+                failed_attempts: fallback.failed_attempts,
+                on_timer: None,
+            });
+        }
+        self.fallback = Some(fallback);
+    }
+
+    /// Discovery watches again, `by` its own watcher or the daemon, after
+    /// `fallback`.
+    fn returned(&mut self, fallback: &Fallback, by: DiscoveryWatchBy) {
+        let now = tokio::time::Instant::now();
+        self.watching_since = now;
+        let on_timer = now - fallback.since;
+        info!(
+            ?by,
+            reason = %fallback.reason,
+            failed_attempts = fallback.failed_attempts,
+            ?on_timer,
+            "recorder session watcher: native session roots are watched for changes again"
+        );
+        self.reports.push(DiscoveryWatchReport {
+            by,
+            reason: fallback.reason.clone(),
+            failed_attempts: fallback.failed_attempts,
+            on_timer: Some(on_timer),
+        });
     }
 
     /// The names of a narrowed root's entries that hold this launch's
@@ -1769,7 +2117,15 @@ impl DiscoveryWake {
     /// A directory created while the watches were being added (`mkdir -p` of
     /// a root) changes what should be watched, so the targets are looked at
     /// again until they hold still (a few rounds at most).
+    ///
+    /// On the timer, this is where a due attempt to watch again is made:
+    /// every watch added, discovery watches again; one that cannot be, and it
+    /// stays on its timer until the next attempt.
     pub(crate) fn ensure_watches(&mut self) {
+        if self.retry_due() {
+            self.retrying = self.fallback.take();
+            self.make_backend();
+        }
         for _ in 0..4 {
             if !self.ensure_watches_once() {
                 break;
@@ -1780,14 +2136,25 @@ impl DiscoveryWake {
                 self.fall_back(reason);
             }
         }
+        // Not taken by a failure: every watch is in place.
+        if let Some(fallback) = self.retrying.take() {
+            self.coverage_epoch += 1;
+            self.returned(&fallback, DiscoveryWatchBy::OwnWatch);
+        }
     }
 
     /// One round of [`Self::ensure_watches`]: whether it changed a watch.
     fn ensure_watches_once(&mut self) -> bool {
         if self.polling() {
+            // A late report of the watcher that was given up is not news:
+            // left standing, it would end every pause of the timer.
+            self.shared.lock().failed = None;
             return false;
         }
         if self.daemon_watching() {
+            // A late report of the watcher it replaced (its callback thread's)
+            // is not its own.
+            self.shared.lock().failed = None;
             // The hub watches; a learned project directory is sent to it,
             // and the interest stays this discovery's own.
             let learned = self.learned_count();
@@ -1815,12 +2182,9 @@ impl DiscoveryWake {
             warn!("recorder session watcher: lost the daemon's native watch; watching for itself");
             self.daemon = None;
             self.coverage_epoch += 1;
-            match backend::Backend::new(&self.shared) {
-                Ok(backend) => self.backend = Some(backend),
-                Err(error) => {
-                    self.fall_back(format!("cannot create a file-system watcher: {error}"));
-                    return false;
-                }
+            self.make_backend();
+            if self.polling() {
+                return false;
             }
         }
         let failed = self.shared.lock().failed.clone();
@@ -1835,34 +2199,12 @@ impl DiscoveryWake {
             // A watch the kernel dropped (its directory was removed, perhaps
             // recreated since) is added again.
             self.watched.retain(|path, _| backend.is_watching(path));
-            // After lost changes the recursive watches are walked again: a
-            // directory whose creation was lost is watched only by a new
-            // walk. Re-adding a watched directory keeps its watch.
-            let rewalk = std::mem::take(&mut self.shared.lock().rewalk);
-            if rewalk {
-                self.coverage_epoch += 1;
-                for (path, mode) in &self.watched {
-                    if *mode != WatchMode::Recursive {
-                        continue;
-                    }
-                    match backend.watch(path, *mode) {
-                        Ok(()) | Err(WatchError::NotFound) => {}
-                        Err(WatchError::Failed(reason)) => {
-                            self.shared.note_failure(reason);
-                            return false;
-                        }
-                    }
-                }
-            }
         }
         let (targets, found) = self.targets();
         // Interest first: a change in a directory about to be watched is
         // one discovery cares about as soon as it can be reported.
         let interest = self.interest(&found);
         self.set_interest(interest);
-        if targets == self.watched {
-            return false;
-        }
         let Some(backend) = self.backend.as_mut() else {
             return false;
         };
@@ -1872,13 +2214,60 @@ impl DiscoveryWake {
             .filter(|(path, mode)| targets.get(*path) != Some(*mode))
             .map(|(path, mode)| (path.clone(), *mode))
             .collect::<Vec<_>>();
+        // A path watched in another way from now on loses its queued events
+        // with its old watch.
+        if stale.iter().any(|(path, was)| {
+            targets.iter().any(|(target, mode)| {
+                target == path
+                    || (*mode == WatchMode::Recursive && path.starts_with(target))
+                    || (*was == WatchMode::Recursive && target.starts_with(path))
+            })
+        }) {
+            self.shared.lock().changes.rescan = true;
+        }
         for (path, mode) in stale {
             backend.unwatch(&path, mode);
             self.watched.remove(&path);
         }
+        // After lost changes the recursive watches are walked again: a
+        // directory whose creation was lost is watched only by a new walk.
+        // Re-adding a watched directory keeps its watch. What is no longer
+        // asked for was released first: its watches may be needed here.
+        let rewalk = std::mem::take(&mut self.shared.lock().rewalk);
+        if rewalk {
+            self.coverage_epoch += 1;
+            for (path, mode) in &self.watched {
+                if *mode != WatchMode::Recursive {
+                    continue;
+                }
+                match backend.watch(path, *mode) {
+                    Ok(()) | Err(WatchError::NotFound) => {}
+                    Err(WatchError::Failed(reason)) => {
+                        self.shared.note_unwatched(path.clone(), *mode, reason);
+                        if !self.path_by_path {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if targets == self.watched {
+            return false;
+        }
+        let unwatched = self
+            .shared
+            .lock()
+            .unwatched
+            .iter()
+            .map(|unwatched| unwatched.path.clone())
+            .collect::<Vec<_>>();
+        // In one order each time: which path fails first is then the same at
+        // every attempt, and reported once.
+        let mut targets = targets.into_iter().collect::<Vec<_>>();
+        targets.sort_unstable();
         let mut fallback = None;
         for (path, mode) in targets {
-            if self.watched.contains_key(&path) {
+            if self.watched.contains_key(&path) || unwatched.contains(&path) {
                 continue;
             }
             match backend.watch(&path, mode) {
@@ -1891,6 +2280,11 @@ impl DiscoveryWake {
                 // Removed since `targets` looked: its parent's watch reports
                 // whatever replaces it, and the next pass looks again.
                 Err(WatchError::NotFound) => {}
+                Err(WatchError::Failed(reason)) if self.path_by_path => {
+                    // What it got of a recursive watch is given back.
+                    backend.unwatch(&path, mode);
+                    self.shared.note_unwatched(path, mode, reason);
+                }
                 Err(WatchError::Failed(reason)) => {
                     fallback = Some(reason);
                     break;
@@ -1939,15 +2333,22 @@ impl DiscoveryWake {
             if let Some(backend) = self.backend.as_mut() {
                 let _ = tokio::time::timeout(timeout, backend.next()).await;
             } else if self.daemon.is_some() {
-                // The daemon link's reader notes nudges from its own task.
+                // The daemon link's reader notes nudges from its own task. A
+                // wake-up with nothing to act on is an old one, stored for a
+                // change already taken.
                 let shared = Arc::clone(&self.shared);
-                let notified = shared.wake.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if shared.ready() {
-                    return;
-                }
-                let _ = tokio::time::timeout(timeout, notified).await;
+                let _ = tokio::time::timeout(timeout, async {
+                    loop {
+                        let notified = shared.wake.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if shared.ready() {
+                            return;
+                        }
+                        notified.await;
+                    }
+                })
+                .await;
             } else {
                 tokio::time::sleep(timeout).await;
             }
@@ -2674,5 +3075,158 @@ mod tests {
             Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
         );
         assert!(shared.lock().failed.is_some());
+    }
+
+    /// The user's watch limit is met at another directory each time. It is
+    /// reported once, and tried again after minutes, not seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_met_watch_limit_is_reported_once_and_tried_again_after_minutes() {
+        let limit = |path: u32| Some(format!("cannot watch /{path}: {WATCH_LIMIT_EXHAUSTED}"));
+        let reports = DiscoveryWatchLog::default();
+        let mut wake =
+            DiscoveryWake::new(&[], &[], limit(0), Arc::default()).reporting_to(reports.clone());
+        let started = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        for path in 1..=6 {
+            wake.force_polling = limit(path);
+            let due = wake.retry_at().expect("still on the timer");
+            tokio::time::sleep_until(due).await;
+            wake.ensure_watches();
+            attempts.push((due - started).as_secs() / 60);
+        }
+        assert_eq!(attempts, [1, 3, 7, 15, 30, 45]);
+        let reported = reports.drain();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        wake.force_polling = None;
+        tokio::time::sleep_until(wake.retry_at().expect("on the timer")).await;
+        wake.ensure_watches();
+        assert!(
+            !wake.polling(),
+            "it did not return when there were watches again"
+        );
+    }
+
+    /// A discovery on its timer tries to watch again after 1 s, 2 s, 4 s and
+    /// so on up to two minutes, never sooner, and reports the fallback once
+    /// however often an attempt fails for the same reason
+    /// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups", "Fallback").
+    /// `force_polling` stands for a watcher that can never be made: the real
+    /// failures (`EMFILE`, the per-user limits) cannot be held for minutes in
+    /// a test process without breaking its other tests.
+    #[tokio::test(start_paused = true)]
+    async fn attempts_to_watch_again_grow_apart_and_are_reported_once() {
+        let reports = DiscoveryWatchLog::default();
+        let mut wake = DiscoveryWake::new(&[], &[], Some("no watcher".into()), Arc::default())
+            .reporting_to(reports.clone());
+        let started = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        while attempts.len() < 9 {
+            let due = wake.retry_at().expect("still on the timer");
+            tokio::time::sleep_until(due - std::time::Duration::from_millis(1)).await;
+            wake.ensure_watches();
+            assert_eq!(wake.retry_at(), Some(due), "no attempt before it is due");
+            tokio::time::sleep_until(due).await;
+            wake.ensure_watches();
+            attempts.push((due - started).as_secs());
+        }
+        assert_eq!(attempts, [1, 3, 7, 15, 31, 63, 127, 247, 367]);
+        let reported = reports.drain();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0].by, DiscoveryWatchBy::Timer);
+        assert_eq!(reported[0].reason, "no watcher");
+
+        // It can be made again.
+        wake.force_polling = None;
+        tokio::time::sleep_until(wake.retry_at().expect("on the timer")).await;
+        wake.ensure_watches();
+        assert!(!wake.polling());
+        let reported = reports.drain();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        let payload: serde_json::Value = serde_json::from_str(&reported[0].payload()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "watching": true, "by": "own-watch", "reason": "no watcher",
+                "failed_attempts": 9, "timer_ms": 487_000
+            })
+        );
+
+        // A watch that fails again soon does not start over at one second;
+        // one that held does.
+        wake.shared.note_failure("gone".into());
+        wake.ensure_watches();
+        let wait = |wake: &DiscoveryWake| {
+            wake.retry_at().expect("on the timer") - tokio::time::Instant::now()
+        };
+        assert_eq!(wait(&wake), LONGEST_RETRY);
+        assert!(!wake.has_failed(), "the failure was acted on");
+        tokio::time::sleep(LONGEST_RETRY).await;
+        wake.ensure_watches();
+        assert!(!wake.polling());
+        tokio::time::sleep(LONGEST_RETRY * 2).await;
+        wake.shared.note_failure("gone".into());
+        wake.ensure_watches();
+        assert_eq!(wait(&wake), FIRST_RETRY);
+    }
+
+    /// Recorders whose watches failed at one moment do not all try again at
+    /// one moment.
+    #[tokio::test(start_paused = true)]
+    async fn attempts_of_recorders_that_failed_together_are_spread() {
+        let started = tokio::time::Instant::now();
+        let limit = format!("{WATCH_LIMIT_EXHAUSTED} (test)");
+        let waits = (0..32)
+            .map(|_| {
+                let mut wake =
+                    DiscoveryWake::unstarted(&[], &[], Some(limit.clone()), Arc::default())
+                        .spreading_retries();
+                wake.start();
+                wake.ensure_watches();
+                wake.retry_at().expect("on the timer") - started
+            })
+            .collect::<Vec<_>>();
+        let longest = FIRST_LIMIT_RETRY * (100 + RETRY_SPREAD_PERCENT) / 100;
+        assert!(
+            waits.iter().all(|wait| (FIRST_LIMIT_RETRY..=longest).contains(wait)),
+            "{waits:?}"
+        );
+        let distinct = waits.iter().collect::<std::collections::HashSet<_>>().len();
+        assert!(distinct > 16, "they try together: {waits:?}");
+    }
+
+    /// A failure its own watcher reported just before the daemon took over
+    /// is not the daemon's: left standing, it ended every wait at once, and
+    /// passes ran without end under a working watch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_failure_before_the_daemon_took_over_does_not_outlast_it() {
+        use crate::session_watchers::native_watch_hub::{
+            NativeWatchHub, serve_native_watch_subscriber,
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("projects");
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = temp.path().join("tm.sock");
+        let mut listener = ah_ipc::IpcListener::bind(&socket).unwrap();
+        let hub = NativeWatchHub::spawn();
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            if let Ok(TaskManagerMessage::RegisterNativeWatchSubscriber(first)) =
+                TaskManagerMessage::read_from(&mut stream).await
+            {
+                let _ = serve_native_watch_subscriber(&hub, stream, &first).await;
+            }
+        });
+        let mut wake = DiscoveryWake::new(&[DiscoveryRoot::whole(root)], &[], None, Arc::default());
+        wake.shared.note_failure("the watcher failed".into());
+        wake.subscribe_to_daemon(&socket, "test").await.unwrap();
+        wake.ensure_watches();
+        assert!(wake.daemon_watching() && !wake.polling());
+        assert!(!wake.has_failed());
+        let _ = wake.take_changes();
+        let waited = std::time::Instant::now();
+        wake.changed_within(Duration::from_millis(500)).await;
+        assert!(waited.elapsed() >= Duration::from_millis(400), "{waited:?}");
+        daemon.abort();
     }
 }

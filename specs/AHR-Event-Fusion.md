@@ -793,7 +793,8 @@ Design (serves the requirements above):
     now only.
 - **Timers that remain** are deadlines of the discovery's own state, each
   bounded: a candidate this recording would follow whose identity proof
-  needs a consecutive pass, and a new top-level transcript waiting for its
+  needs a consecutive pass (a waiting sub-agent whose parent has just been
+  followed is one), and a new top-level transcript waiting for its
   registration (at most 5 s), are passed at 150 ms; a deferred registry
   lookup at its 1 s interval, and, when the registry cannot be watched (a
   symlink, no watcher), its lookups for the first 60 s after the pin;
@@ -850,7 +851,7 @@ Design (serves the requirements above):
   the watch begins to cover something it did not (a watch added or walked
   again, a wider interest, the daemon taking over or giving back the watch:
   a change made there before was not reported), on every pass of a
-  discovery that runs on its timer, and with the safety rescan. A file
+  discovery while it runs on its timer, and with the safety rescan. A file
   under a root that the watch does not cover (another workspace's project
   directory in Claude Code's narrowed `projects`) is found by the safety
   rescan, as its changes never woke a pass either.
@@ -861,10 +862,65 @@ Design (serves the requirements above):
   is watched. A watched directory beside the roots that is removed and
   recreated is watched again on the next pass.
 - **Fallback.** When the roots cannot be watched (no watcher can be made,
-  the per-user inotify watch or instance limit is exhausted, or the watcher
-  reports a failure later), discovery warns once and runs on its 150 ms
-  timer for the rest of the recording, as before: a recorder that cannot
-  watch keeps its transcript.
+  the per-user inotify watch or instance limit or the process's open-file
+  limit is exhausted, or the watcher reports a failure later), discovery runs
+  on a timer until they can be again: a recorder that cannot watch keeps its
+  transcript. The timer is temporary, since the requirement above holds for a
+  recorder whose watch failed once as for any other:
+  - _It tries to watch again_ 1 s after the failure, then 2 s, 4 s and so on
+    after each attempt, up to the safety rescan's interval (2 minutes). An
+    attempt asks the daemon first
+    ([§ Discovery wakeups through the daemon](#discovery-wakeups-through-the-daemon))
+    and then makes a watcher of its own. A watch that then fails again
+    continues the growing interval, unless it had held for longer than the
+    longest interval: a watcher that keeps failing is not made once a second.
+    Each attempt comes up to a fifth of its wait later, at random, so that
+    recorders whose watches failed together do not try again together.
+  - _A met watch limit is tried again after minutes_ (inotify's `ENOSPC`, whose
+    limit all processes of the user share): after 1 minute, then twice as long
+    each time, up to 15 minutes, by a recorder and by the daemon's hub alike.
+    Each attempt takes the watches that are left for a moment, from whoever asks
+    for one then. What is watched already stays watched. The limit is logged
+    once until it has passed, with the setting's name
+    (`fs.inotify.max_user_watches`), its value and the number of watches this
+    watcher holds.
+  - _On its return_ discovery walks its roots whole once, and once more 1 s
+    later, as whenever its watch begins to cover something new, and nudges
+    every followed file's watcher. A source it follows stays followed, so
+    what was written meanwhile is forwarded once. Passes then run on changes
+    only.
+  - _The pause between timer passes grows_ while nothing changes: 150 ms after
+    a pass that saw a new or changed candidate of this recording's, then twice
+    as long after each pass that saw none, up to 5 s
+    (`DISCOVERY_TIMER_MAX_PAUSE`). Other sessions' writes do not shorten it,
+    and neither does a followed transcript that grew: that needs its reader,
+    not a walk of the roots ([§ Tail wakeups](#tail-wakeups)). The deadlines above still hold, and
+    the recording's stop ends the pause at once.
+  - _A new session is still found at once_ where the roots are narrowed (Claude
+    Code): the project directories this launch's sessions are created in are
+    looked at every 150 ms between two passes, one `stat` each, and a change
+    starts a pass.
+  - _A short run's session map is still seen_ (rule 3): between two passes the
+    registry directory's modification time is looked at every 150 ms, and its
+    entries are read for 1 s after it moved. Where only a pass can read the
+    map (an open descriptor), a recording that follows no session yet, and may
+    not follow one the map does not name, keeps the 150 ms pause for its first
+    minute on the timer (`SHORT_RUN_PROMPT`); then the pause grows to 1 s
+    (`SHORT_RUN_MAX_PAUSE`), since each pass walks the whole store and the
+    agent may stay idle for hours. A run shorter than that may then go unseen.
+  - _Each fallback and each return is recorded_ with its reason
+    ([§ Discovery watch reports](#discovery-watch-reports)).
+- **Waiting sub-agents.** A sub-agent's transcript that satisfies the launch
+  boundary, but whose parent session this recording does not follow, waits
+  for that parent: every sub-agent another session of the home starts is one
+  (rule 3 joins a sub-agent by lineage, whatever its workspace). A waiting
+  transcript is neither held open nor read again. Each pass looks only at the
+  file's identity and creation time, and the safety rescan also at its size
+  and modification time; a file that differs is proven again. A change of its
+  data starts no pass, as for a settled rejection: its lineage is in its
+  first records. It is not rejected: once its parent is followed it is proven
+  from the start, on consecutive passes, and followed. A home where only
+  other sessions' sub-agents are candidates is not ambiguous.
 - **Resources.** Each recording holds one inotify instance on Linux, and on
   macOS one kqueue descriptor, one descriptor per entries-watched directory
   and one FSEvents stream with its run-loop thread. Only one recording runs
@@ -902,7 +958,11 @@ Design (serves the operator decision of 2026-11-25 above, and
   file-system watcher (the backends of [§ Discovery
   wakeups](#discovery-wakeups): inotify, kqueue and FSEvents, or
   `ReadDirectoryChangesW`) over every root and side directory its subscribers
-  ask for, each once, released when the last of them leaves. A root is
+  ask for, each once, released 5 minutes after the last of them left. On Linux it
+  watches the project directories its subscribers name, and a root whole only
+  for a subscriber that asks for all of it: inotify takes one watch per
+  directory of a number limited per user, and `projects` can hold more
+  directories than are left. Elsewhere a root is
   watched whole even when every subscriber narrows it: the hub is the host's
   only watcher, so each change is delivered once whatever it watches, while a
   watch narrowed to the union of the subscribers' project directories changes
@@ -922,6 +982,12 @@ Design (serves the operator decision of 2026-11-25 above, and
   recorder's control connection carries none of this, so a recorder or daemon
   of another version never sees a frame it cannot decode on the connection
   that controls the session.
+- **Where the daemon is reached.** A recorder tries the addresses its control
+  link tries, in the same order: the socket it was handed, the transition path
+  of a daemon that predates `run/`, and, in the runner of a supervised launch,
+  the daemon's stable socket (`--daemon-socket`). The socket such a runner is
+  handed belongs to its daemon's process and is gone with it; the successor
+  serves the stable one. It connects as the control link does.
 - **Nudges carry only the subscriber's changes.** The daemon sends a
   subscriber `NativeSessionFilesChanged`: the changed paths its subscription
   covers, each with its kind (data or structure), or `rescan` after lost
@@ -940,11 +1006,56 @@ Design (serves the operator decision of 2026-11-25 above, and
   predates this protocol (it fails to decode the first frame and drops the
   connection), or answers `NativeWatchUnavailable`, watches for itself as
   [§ Discovery wakeups](#discovery-wakeups) describes. A connection lost
-  later returns the recorder to its own watch until it subscribes again. A
-  recorder never runs both at once.
+  later (the daemon was replaced) returns the recorder to its own watch until
+  it subscribes again. A recorder never runs both at once. One that can do
+  neither runs on its timer and keeps trying both, as "Fallback" there
+  describes. A failure its own watcher reported before the daemon took over
+  is forgotten when the daemon does. A path the hub cannot watch
+  ends only the subscriptions that need it, at once or later: the others keep
+  their watch, in the same watcher. After it
+  met the host's watch limit it refuses what needs new watches, without trying,
+  until the next attempt is due ([§ Discovery wakeups](#discovery-wakeups),
+  "Fallback"). It goes on
+  watching for a subscriber that is gone for 5 minutes, longer than a recorder
+  waits before it asks again, unless the limit is met: a walk slower than the
+  recorder waits for its answer serves its next attempt. A refusal is
+  logged as a warning with its reason, the watch limit once until it has passed.
 - **Measured.** The hub counts its OS watches and its deliveries per
   subscriber. Its tests hold N subscribers to one watcher, and a subscriber
   to zero deliveries from other sessions' writes.
+
+#### Discovery watch reports
+
+Design (serves the requirement of 2026-11-18 above): an operator must be able
+to tell from a deployed recorder why it does not watch. Its log file cannot
+be relied on for that: a recorder started by a recorded agent inherits the
+quiet `RUST_LOG=error` a recorded child is given, which drops warnings.
+
+- Each time discovery falls back to its timer, and each time it returns to
+  watching, the recording writes a `SessionActivityObservation` named
+  `session.native.discovery-watch` to its AHR (to the recording only, as
+  `session.native.attribution` is), and the recorder logs the same as a
+  warning and an info line. The payload is:
+
+  ```json
+  {
+    "watching": false,
+    "by": "timer",
+    "reason": "cannot create a file-system watcher: Too many open files (os error 24)",
+    "failed_attempts": 0,
+    "timer_ms": null
+  }
+  ```
+
+  `by` is `timer`, `own-watch` or `daemon`: what discovery runs on from now
+  on. `reason` is why the watch failed; on a return, the reason of the
+  fallback that ends (the last one an attempt met). `failed_attempts` and
+  `timer_ms`, on a return, are how many attempts failed and how long
+  discovery ran on its timer.
+
+- An attempt that fails writes nothing unless its reason differs from the
+  last one reported, so a recorder that can never watch writes one event per
+  reason.
 
 #### Tail wakeups
 
@@ -971,8 +1082,11 @@ Design:
 - **Fallback.** A nudged watcher also looks again after
   `TAIL_NUDGE_FALLBACK` (2 s) without a nudge. That bounds the delay on a
   change the watch did not report. While discovery runs on its timer (the
-  roots cannot be watched), a watcher started then polls every 50 ms as
-  before, and each discovery pass nudges every watcher. A watcher nothing
+  roots cannot be watched), it looks at each followed file every 150 ms
+  between two passes, one `stat` each (a shared store and its write-ahead log),
+  and nudges the watcher of one that changed; each pass nudges every watcher. A
+  watcher started then is nudged like any other, so it does not go on polling
+  after discovery has returned to watching. A watcher nothing
   nudges (any consumer other than the recorder, a one-shot read) keeps the
   50 ms poll.
 - **Holds still keep their clock.** While Claude Code's causal gate holds a
