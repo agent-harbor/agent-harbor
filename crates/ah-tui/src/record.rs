@@ -10146,9 +10146,12 @@ def stop(*_):
     os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
     sys.exit(37)
-signal.signal(signal.SIGUSR1, stop)
+# Blocked before READY and then waited for: a signal sent right after READY
+# would otherwise be lost between the interpreter's last look and the pause.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
 print('READY', flush=True)
-while True: signal.pause()
+signal.sigwait({signal.SIGUSR1})
+stop()
 "#;
         let (mut recorder, rx) = PtyRecorder::spawn(
             "python3",
@@ -10239,9 +10242,12 @@ def stop(*_):
     os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
     sys.exit(35)
-signal.signal(signal.SIGTERM, stop)
+# Blocked before READY and then waited for, so a signal sent right after
+# READY is not lost.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 print('READY', flush=True)
-while True: signal.pause()
+signal.sigwait({signal.SIGTERM})
+stop()
 "#;
         let (mut recorder, rx) = PtyRecorder::spawn(
             "python3",
