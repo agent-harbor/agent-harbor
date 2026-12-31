@@ -10,6 +10,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
+
 use super::AgentStartArgs;
 
 impl AgentStartArgs {
@@ -199,6 +202,69 @@ impl AgentStartArgs {
 /// itself needs and the Extensions' egress posture.
 #[cfg(target_os = "linux")]
 impl AgentStartArgs {
+    /// Refuse a launch in the local sandbox whose working directory or given
+    /// paths lie in a credential folder, or whose workspace holds a place the
+    /// sandbox hides while a copy of it is made or shown
+    /// (`crate::credentials::sandbox_hiding::launch_places`). It runs before
+    /// the launch prepares a workspace or starts the agent. `attached` is the
+    /// branch `--branch` named, if any.
+    ///
+    /// The homes managed for agents are compared when the sandbox is built,
+    /// where the launch knows which of them is its own.
+    ///
+    /// # Errors
+    ///
+    /// When the launch is refused, naming the folder.
+    pub(super) fn check_launch_places(
+        &self,
+        attached: Option<&crate::rest_branch_cmd::AttachedBranch>,
+    ) -> anyhow::Result<()> {
+        use crate::credentials::sandbox_hiding::launch_places;
+
+        if !self.sandboxed_locally() {
+            return Ok(());
+        }
+        // The command can also start where this process is.
+        let current = std::env::current_dir().context("Failed to get current directory")?;
+        let working_dir = self.cwd.clone().unwrap_or_else(|| current.clone());
+        let granted = [
+            self.sandbox_rw_paths(),
+            self.sandbox_overlay_paths(),
+            self.mount_ro.clone(),
+        ]
+        .concat();
+        launch_places::refuse_credential_folders(&[&working_dir, &current], &granted)?;
+
+        // Inside a path-preserving branch view the launch grants the branch's
+        // copy at the provider's path whatever its working directory is
+        // (`provider_path_to_keep_visible`), so that view is judged as a
+        // workspace about to be copied even when the working directory lies
+        // outside it.
+        let kept_view = crate::branch_context::provider_path_to_keep_visible()
+            .and_then(|_| crate::branch_context::inherited_branch_view());
+        if let Some(view) = kept_view {
+            launch_places::check_entered_view(&view)?;
+        }
+
+        let view = attached.map(|branch| branch.view.clone()).or_else(|| {
+            crate::branch_context::inherited_branch_view().filter(|view| {
+                super::path_is_inside_entered_branch(&working_dir, view.visible_path())
+            })
+        });
+        if let Some(view) = view {
+            return launch_places::check_entered_view(&view);
+        }
+        if self.working_copy == super::WorkingCopyMode::InPlace
+            || super::is_already_isolated_workspace(&working_dir)
+        {
+            return Ok(());
+        }
+        // A workspace whose root cannot be found is refused by its provider,
+        // or copied from the working directory.
+        let root = ah_core::repository_isolation::workspace_root(&working_dir);
+        launch_places::refuse_copy(&root.unwrap_or(working_dir))
+    }
+
     /// The Linux `local` lowering of this launch's spec, as its backend
     /// admitted it (`None` unless the launch runs in the local sandbox).
     ///

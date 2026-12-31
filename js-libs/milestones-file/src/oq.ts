@@ -284,9 +284,15 @@ function checkoutAhLibDir(): string {
  * @throws Error naming every candidate when none exists
  */
 export function resolveAhLibAsset(relativePath: string, options: AhLibAssetOptions = {}): string {
+  // From the environment only an absolute path counts: a relative one would
+  // name a directory in whichever checkout this runs in.
+  const fromEnv = (name: string): string | undefined => {
+    const value = process.env[name];
+    return value && path.isAbsolute(value) ? value : undefined;
+  };
   const roots = [
-    options.overlayDir ?? process.env['AH_LIB_OVERLAY_DIR'],
-    options.libDir ?? process.env['AH_LIB_DIR'],
+    options.overlayDir ?? fromEnv('AH_LIB_OVERLAY_DIR'),
+    options.libDir ?? fromEnv('AH_LIB_DIR'),
     checkoutAhLibDir(),
   ].filter((root): root is string => typeof root === 'string' && root.length > 0);
   const candidates = roots.map(root => path.join(root, relativePath));

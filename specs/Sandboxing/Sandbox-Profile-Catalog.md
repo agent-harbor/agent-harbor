@@ -48,23 +48,23 @@ overrides = "any"
 
 Fields:
 
-| Field                                                                 | Values                                          | Default                 |
-| --------------------------------------------------------------------- | ----------------------------------------------- | ----------------------- |
-| `kind`                                                                | `disabled` \| `local` \| `devcontainer` \| `vm` | inherited, else `local` |
-| `extends`                                                             | another profile name                            | none                    |
-| `overrides`                                                           | `any` \| `tighten-only`                         | `tighten-only`          |
-| `network`                                                             | `none` \| `allowlist` \| `brokered` \| `host`   | `none`                  |
-| `egress-allowlist`                                                    | host patterns and CIDRs                         | `[]`                    |
-| `host-view`                                                           | `full` \| `system` \| `none`                    | `full`                  |
-| `image`, `vm-orchestrator`, `vm-guest-os`                             | as for `ah agent start`, by `kind`              | backend default         |
-| `description`                                                         | free text, shown in pickers                     | none                    |
-| `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`               |
-| `home` (☐ proposed, KBR-M12)                                          | `launcher` \| `own`                             | `launcher`              |
-| `nix-daemon` (☐ proposed, KBR-M12)                                    | `host` \| `untrusted` \| `hidden`               | `host`                  |
-| `start-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `sub-sessions`          |
-| `steer-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `refused`               |
-| `session-profiles` (☐ planned, SBP-REQ8)                              | profile names                                   | `[]`                    |
-| every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there     |
+| Field                                                                 | Values                                          | Default                           |
+| --------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------- |
+| `kind`                                                                | `disabled` \| `local` \| `devcontainer` \| `vm` | inherited, else `local`           |
+| `extends`                                                             | another profile name                            | none                              |
+| `overrides`                                                           | `any` \| `tighten-only`                         | `tighten-only`                    |
+| `network`                                                             | `none` \| `allowlist` \| `brokered` \| `host`   | `none` (built-in `local`: `host`) |
+| `egress-allowlist`                                                    | host patterns and CIDRs                         | `[]`                              |
+| `host-view`                                                           | `full` \| `system` \| `none`                    | `full`                            |
+| `image`, `vm-orchestrator`, `vm-guest-os`                             | as for `ah agent start`, by `kind`              | backend default                   |
+| `description`                                                         | free text, shown in pickers                     | none                              |
+| `agent-harbor-ui`                                                     | `allowed` \| `refused`                          | `refused`                         |
+| `home` (☐ proposed, KBR-M12)                                          | `launcher` \| `own`                             | `launcher`                        |
+| `nix-daemon` (☐ proposed, KBR-M12)                                    | `host` \| `untrusted` \| `hidden`               | `host`                            |
+| `start-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `sub-sessions`                    |
+| `steer-sessions` (☐ planned, SBP-REQ8)                                | `refused` \| `sub-sessions` \| `allowed`        | `refused`                         |
+| `session-profiles` (☐ planned, SBP-REQ8)                              | profile names                                   | `[]`                              |
+| every key of [`[sandbox]`](../Configuration.md#sandbox-configuration) | as documented there                             | as documented there               |
 
 `start-sessions`, `steer-sessions` and `session-profiles` decide what the
 workload may do with other sessions
@@ -126,15 +126,15 @@ Built-ins are embedded in `ah`, sit below the system scope, and their names are
 **reserved**: a layer that defines `[sandbox-profiles.<built-in>]` is a
 validation error. To customize one, define a new name with `extends`.
 
-| Name                                | Definition                                                                                                                                                          | `overrides`                |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| `disabled`                          | `kind = "disabled"`                                                                                                                                                 | n/a                        |
-| `local`                             | `kind = "local"`, all `[sandbox]` defaults                                                                                                                          | `any`                      |
-| `devcontainer`                      | `kind = "devcontainer"`                                                                                                                                             | `any`                      |
-| `vm`                                | `kind = "vm"`                                                                                                                                                       | `any`                      |
-| `default-tight`                     | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false`                                                             | `tighten-only`             |
-| `dev-session` (☐ proposed, KBR-M12) | `kind = "local"`, `host-view = "system"`, `mode = "static"`, `network = "host"`, `home = "own"`, `nix-daemon = "untrusted"`, `debug = true`, `allow-escape = false` | `tighten-only`             |
-| `third_party_native_minimal_v1`     | `confinement = third_party_native_minimal_v1`, per [Sandbox-Profiles § third-party confinement](../Sandbox-Profiles.md#named-versioned-confinement-profiles)        | pinned by the policy floor |
+| Name                                | Definition                                                                                                                                                                                                      | `overrides`                |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| `disabled`                          | `kind = "disabled"`                                                                                                                                                                                             | n/a                        |
+| `local`                             | `kind = "local"`, `network = "host"` ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has `none`), otherwise all `[sandbox]` defaults | `any`                      |
+| `devcontainer`                      | `kind = "devcontainer"`                                                                                                                                                                                         | `any`                      |
+| `vm`                                | `kind = "vm"`                                                                                                                                                                                                   | `any`                      |
+| `default-tight`                     | `kind = "local"`, `network = "none"`, `host-view = "system"`, `mode = "static"`, `allow-escape = false`                                                                                                         | `tighten-only`             |
+| `dev-session` (☐ proposed, KBR-M12) | `kind = "local"`, `host-view = "system"`, `mode = "static"`, `network = "host"`, `home = "own"`, `nix-daemon = "untrusted"`, `debug = true`, `allow-escape = false`                                             | `tighten-only`             |
+| `third_party_native_minimal_v1`     | `confinement = third_party_native_minimal_v1`, per [Sandbox-Profiles § third-party confinement](../Sandbox-Profiles.md#named-versioned-confinement-profiles)                                                    | pinned by the policy floor |
 
 `third_party_native_minimal_v1` is `kind = "local"` with the confinement
 profile, `network = "brokered"`, `host-view = "none"`, `mode = "static"`, and

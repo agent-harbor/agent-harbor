@@ -583,10 +583,11 @@ is restraint are in this file. Losing the `[sandbox]` profile, its `rw-paths`,
 **fails open while looking configured** — the
 session runs with whatever the remaining layers (or the defaults) permit, which
 is exactly the direction
-[Agent-Harbor-Sandboxing-Strategies.md §5) Networking](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
-rules out when it requires "**Egress off by default** (policy‑controlled) with
-simple **opt‑in** to enable": the _policy_ that controls it is this file, and a
-policy that was discarded is not a policy. Under a third-party grant the
+the restraint was written to prevent. The built-in `local` profile has the network
+open (☐ the code still has it off; [the operator's decision of 2026-12-04](Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on)),
+so a lost `allow-network = false` or a lost selection of a stricter profile gives
+the session the internet. The _policy_ that closes it is this file, and a policy
+that was discarded is not a policy. Under a third-party grant the
 [launch gate refuses](#security-critical-keys-and-the-monotonic-policy-floor)
 rather than warning, because the floor cannot certify a configuration it never
 saw. `ah config --explain-security` reports each layer's load outcome.
@@ -935,7 +936,7 @@ Each key has exactly one scope:
 | Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
-| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                                                                                                        |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer (but no workspace or repository layer for a [`sudo` table](#sudo-section)), resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                             |
 | `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
 
 Why a third scope: these keys are neither daemon-wide (a workspace may choose
@@ -947,7 +948,9 @@ questions).
 
 A scope bounds the layers a key may come from; a key may admit fewer.
 `user-config-location` stays system-only within `host`, and a security-critical
-`task` key keeps its lattice. Scope and security-criticality are independent:
+`task` key keeps its lattice. `[sudo]`, `[sandbox.sudo]` and the same tables of an
+execution profile are `task` keys that admit no workspace or repository layer, from
+a file or from the database ([`[sudo]` Section](#sudo-section)). Scope and security-criticality are independent:
 `repository-fetcher.*` keys are `host` and security-critical, and the
 `[sandbox]` keys are `task` and security-critical.
 
@@ -1036,7 +1039,7 @@ loader admitted. The complete classification is published in
 The loader applies scope admission to each layer before it applies pins and
 before the monotonic floor:
 
-1. **Scope admission.** A `host` key set in a layer its scope does not admit
+1. **Scope admission.** A key set in a layer its declaration does not admit
    is removed from that layer's document. The provenance records it as a scope
    refusal: the key, the layer (with its loaded tier, so an enrolled workspace
    file is named as such), and the key's scope.
@@ -1044,9 +1047,10 @@ before the monotonic floor:
    refused and recorded with the existing refused pins, as an untrusted
    layer's pin on a security-critical key is (`PinRefusal`). A workspace or
    database layer therefore cannot pin a `host` key and so mask the user's own
-   value. A pin on a table that contains such a key binds the rest of the
-   table and leaves that key alone; the key is recorded as refused for the
-   pin. (approval: pending: the table-pin rule.)
+   value, and a workspace or repository layer cannot pin `[sudo]`. A pin on a
+   table that contains such a key binds the rest of the table and leaves that
+   key alone; the key is recorded as refused for the pin. (approval: pending: the
+   table-pin rule.)
 3. **Ordinary merge** over the admitted values.
 4. **Monotonic policy floor** over the admitted layers, then the third-party
    grant floor, as in
@@ -1077,9 +1081,10 @@ an administrator supplies checks it first
 (`ah_config_types::key_scopes::refused_fragment_key`) and refuses a fragment
 that sets or pins a `host` key, naming the key and `--scope user`. Nothing is
 written. Deleting such a value from a scope that may not set it stays
-allowed: it is the repair. A value already stored in a database layer is
-refused at load like any other. (approval: pending: `--scope cli-config`,
-table writes, where fragment writes are checked, and deletion.)
+allowed: it is the repair. `ah config set` of a [`sudo` table](#sudo-section) in the
+`repo` or `repo-user` scope fails in the same way. A value already stored in a
+database layer is refused at load like any other. (approval: pending:
+`--scope cli-config`, table writes, where fragment writes are checked, and deletion.)
 
 #### Per-task resolution
 
@@ -2784,10 +2789,13 @@ local-boost-threshold = "10s"   # minimum prefill time for it on local inference
 recency-window = "10m"          # a duration, or "off"
 reach-margin = "auto"           # "auto" (60 s / 3 min), or a duration
 notify-before = "off"           # a duration, or "off"
+familiarity-window = "2h"       # how long a session stays familiar after an interaction
+familiarity-dwell = "20s"       # foreground time on a session's page that counts as one
 ```
 
 - `inbox.cache-boost`, `inbox.boost-threshold`, `inbox.local-boost-threshold`,
-  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`: read by
+  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`,
+  `inbox.familiarity-window`, `inbox.familiarity-dwell`: read by
   the server that orders the inbox (the local daemon, `ah server`), at its
   start. Durations use the duration syntax of `[notifications]` (`45s`, `30m`,
   `2h`). A value the server cannot use is logged, naming the key, and the
@@ -3678,7 +3686,7 @@ key named.
 
 ```toml
 [credentials]
-storage-path = "credentials"     # registry directory
+storage-path = "/srv/agent-harbor/credentials"  # registry directory; an absolute path
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
 selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
@@ -3702,7 +3710,8 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   is relative to the configuration directory
   ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
   Settings); the reader does not resolve it that way yet, so write an absolute
-  path until it does
+  path. The daemon and the Linux `local` sandbox need one: with a relative path
+  a sandboxed launch does not start
   (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
   `llm-api-proxy serve-remote --credentials-config FILE` reads
   `storage-path` and `default-accounts` from FILE
@@ -3988,6 +3997,36 @@ Overrides for the built-in Agent Harbor library assets
 `ah-lib` directory) and `ah-lib.overlay-path` (overlay layered on top). These
 correspond to the `ah-lib://` file-reference scheme's overlay chain (see
 [File references and virtual files](#file-references-and-virtual-files)).
+
+An untrusted layer — a repository's own layers (`repo`, `repo-user`), or the
+workspace file at a revision other than the enrolled one — does not set
+`ah-lib.overlay-path`. The overlay replaces the prompts and playbooks ah's loops
+give their agents, so a checkout does not choose it. Set by such a layer, the
+value is not used, and every command says so once, naming the value and the
+layer; the value of the highest trusted layer that set the key is used instead,
+if one did. A value whose layer the resolution does not record is treated the
+same way. A configured value counts only as an absolute path, from a trusted
+layer too: a relative one would name a directory in whichever checkout ah runs
+in, so it is not used and every command says so; it is never resolved against
+the working directory. `--ah-lib-overlay` may be relative to the working
+directory the person typed it in, and ah passes it on as an absolute path. The
+person names a checkout's overlay with `--ah-lib-overlay <dir>`, or sets it in
+their user configuration by its absolute path.
+
+`ah-lib.path` chooses the ah-lib whose workflow scripts, loop driver and
+prompts this ah uses ([Graph-Workflows.md § "Which scripts run"](Graph-Workflows.md#which-scripts-run)),
+so only the person's own settings set it: `--ah-lib` on the command line, or
+the key in the user's file, the machine or managed file, the organization or
+team database layer, the environment or `--config`. A repository's own layers
+(`repo`, `repo-user`), the workspace file at any revision (the enrolled one
+included), and the workspace and repository database layers do not; nor does a
+value whose layer the resolution does not record. A configured value counts
+only as an absolute path, because a relative one would name a directory in
+whichever checkout ah runs in; `--ah-lib` may be relative to the working
+directory the person typed it in. A value that does not count is not used,
+every command says so once, naming the value and the layer, and the highest
+layer that may set the key gives the value instead, if one did. No directory
+above the working directory is searched for an ah-lib.
 
 ### `[prompts]` Section
 
@@ -5916,7 +5955,7 @@ TOML keys (top-level section):
 [sandbox]
 mode = "dynamic"         # dynamic|static - Host writable as the caller's permissions allow (Linux) vs RO with blacklists
 debug = false            # Enable debugging/ptrace inside sandbox (default: false — see security note)
-allow-network = false    # Enable internet egress via slirp4netns (default: false)
+# allow-network = false  # Internet egress on or off (unset: the selected profile's network; built-in local: on, ☐ the code still has off)
 containers = false       # Allow rootless containers inside sandbox (default: false)
 vm = false               # Allow VMs inside sandbox (default: false)
 allow-kvm = false        # Expose /dev/kvm for VM acceleration (default: false)
@@ -5927,7 +5966,7 @@ blacklist-paths = []     # Always denied: reads and writes both fail with access
 mmap-exec-policy = "allow"   # allow | deny-with-allowlist | deny — executable-mmap policy
 mmap-exec-allowlist = []     # Absolute paths permitted to be mmap'd executable when policy = deny-with-allowlist
 allow-escape = true          # Permit the supervisor-mediated escape hatch (M22)
-# sudo = { ... }             # Optional embedded per-session sudo broker; see the [sudo] Section
+# sudo = { ... }             # Optional embedded per-session sudo broker; not from a workspace or repository, see the [sudo] Section
 
   [sandbox.limits]         # Every key unset by default: host-relative, see below
   pids-max = 4096        # Maximum PIDs (threads count) for fork-bomb protection
@@ -6151,6 +6190,34 @@ Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setti
 | `sudo.run-as`           | string  | Default elevation identity                                           | `root`  |
 | `sudo.use-daemon`       | boolean | Use the privileged daemon backend                                    | true    |
 | `sudo.keepalive-secs`   | u64     | Keepalive for the `sudo -n -v` backend                               | 60      |
+
+An allowed command runs as another user, `root` by default, outside the sandbox and
+without a question. So the layer decides whether a value of these keys counts, in
+`[sudo]`, in `[sandbox.sudo]`, and in `[execution-profiles.<name>.sudo]` and
+`[execution-profiles.<name>.sandbox.sudo]`, whatever the profile's name:
+
+| Layer                                                                       | Counts |
+| --------------------------------------------------------------------------- | ------ |
+| Built-in defaults, system, managed and user files                           | yes    |
+| Organization and team database layers                                       | yes    |
+| The environment, `--config` and flags of the launch                         | yes    |
+| Workspace file (`.agents/workspace.toml`), at any revision, enrolled or not | no     |
+| Repository files (`.agents/config.toml`, `.agents/config.user.toml`)        | no     |
+| Workspace and repository database layers                                    | no     |
+
+A value that does not count is removed when the layer is loaded, before pins and
+merging, and a pin on these keys from such a layer is refused
+([Enforcement at load](#enforcement-at-load)). An empty table is a value too: in a
+profile it would replace another layer's. The rest of the layer loads. `ah` warns
+with the key and the layer, never the value, and `ah config --explain-security` shows
+the values and pins that were ignored. When a server loads the configuration for a
+launch, the warning goes to the server's standard error and the caller does not see
+it. Whether the `sudo` settings of a REST request or of a published execution profile
+count is decided at admission
+([The origin of sudo settings](Execution-Profiles.md#the-origin-of-sudo-settings)).
+
+Only `ah agent start` takes `[sudo]` from the configuration, unless a server started it. The direct launchers
+(`ah claude`, for example) take the flags and the `AH_SUDO_*` variables.
 
 ### `[ui_broker]` Section
 

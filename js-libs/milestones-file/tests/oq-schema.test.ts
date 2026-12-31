@@ -213,6 +213,37 @@ describe('schema-backed admission', () => {
       }
     }));
 
+  it('test_resolve_ah_lib_asset_counts_only_absolute_environment_roots', () => {
+    // A relative AH_LIB_OVERLAY_DIR or AH_LIB_DIR would name a directory in
+    // whichever checkout this runs in; a checkout that plants both is not read.
+    const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-checkout-'));
+    const saved = {
+      cwd: process.cwd(),
+      overlay: process.env.AH_LIB_OVERLAY_DIR,
+      lib: process.env.AH_LIB_DIR,
+    };
+    try {
+      for (const root of ['overlay', 'lib']) {
+        fs.mkdirSync(path.join(checkout, root, 'specs'), { recursive: true });
+        fs.writeFileSync(path.join(checkout, root, 'specs/milestones-file.schema.toml'), 'planted');
+      }
+      process.chdir(checkout);
+      process.env.AH_LIB_OVERLAY_DIR = 'overlay';
+      process.env.AH_LIB_DIR = 'lib';
+      expect(resolveAhLibAsset('specs/milestones-file.schema.toml')).toBe(SHIPPED_SCHEMA);
+    } finally {
+      process.chdir(saved.cwd);
+      for (const [name, value] of [
+        ['AH_LIB_OVERLAY_DIR', saved.overlay],
+        ['AH_LIB_DIR', saved.lib],
+      ] as const) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name);
+        else process.env[name] = value;
+      }
+      fs.rmSync(checkout, { recursive: true, force: true });
+    }
+  });
+
   it('test_oq_validate_reports_the_schema_diagnostics_verbatim', () =>
     logged('oq-validate-report', record => {
       // The adapter returns oq's report unchanged: mode, rule order, lines.

@@ -41,6 +41,39 @@ view of the same history going forward.
   file under `[servers.<name>]` in your configuration.
 - **Telemetry export settings in a repository's `.agents/config.toml` are
   ignored.** Set them in your own configuration.
+- **`[sudo]` and `[sandbox.sudo]` in a workspace's or repository's
+  configuration are ignored**, also in an execution profile
+  (`[execution-profiles.<name>]`), with a warning that names the key and the
+  layer. This holds for `.agents/config.toml`, `.agents/config.user.toml`,
+  `.agents/workspace.toml` (enrolled or not) and the workspace's and
+  repository's settings in the database. `ah agent start`, the only command
+  that takes `[sudo]` from a file, takes it from your own, the system's or
+  the managed file or `--config`, and from your organization's or team's
+  settings. The flags and the `AH_SUDO_*` variables work as before. See
+  [Configuration](specs/Configuration.md#sudo-section).
+- **`sandbox.sudo` of an execution profile merges apart from the rest of
+  `sandbox`.** A later layer or override that sets another key of `sandbox` no
+  longer removes it; an empty `sandbox.sudo` does.
+- **A published execution profile that allows sudo commands must be published
+  again.** Its launches are refused until then, because the old revision does
+  not record where the setting came from. The server names each such profile
+  in its log when it starts. Then move its bindings to the new revision.
+- **After the upgrade, end the running sessions that may use sudo and start
+  them again.**
+- **A REST request may allow sudo commands only for a person who may publish
+  an execution profile in that team.** A session, a schedule and a request to
+  a server without REST authentication may not, and `POST /api/v1/sessions`
+  accepts no such setting. Publish a profile that allows them and name it, or
+  use `ah agent start`. See [The origin of sudo
+  settings](specs/Execution-Profiles.md#the-origin-of-sudo-settings).
+- **A session that a server starts does not use `[sudo]` of your
+  configuration.** Set it in an execution profile of your organization's or
+  team's settings and name that profile in the task; a server reads no profile
+  from your file. The server says so once, in its log and the session's, when
+  it starts a session while `[sudo]` allows commands.
+- **A server no longer passes the `AH_SUDO_*` and `AH_NET_*` variables it was
+  started with to its sessions.** This includes `AH_SUDO_BROKER_BIN`, so a
+  session finds the broker next to `ah` or on `PATH`.
 - **The install script has one route per host.** `--nix` is refused; on NixOS
   the script prints the module configuration to use. `--variant` accepts only
   `agent-harbor`.
@@ -109,6 +142,14 @@ view of the same history going forward.
 
 ### Changed
 
+- **A sandbox is not started while the registry's place is unclear.**
+  `ah sandbox` and `ah agent start` refuse to start a sandbox, and the
+  daemon refuses to read the credential registry, when
+  `credentials.storage-path` is a relative path, when a user or managed
+  configuration file cannot be read, or when an invalid one mentions
+  `storage-path`. Write `storage-path`
+  as an absolute path, or remove it to use the default place. See
+  [Credentials Management](specs/Credentials-Management.md).
 - **A voice endpoint recognises its hub by the hub link it is given.** The
   link says how the hub's certificate is checked (`#fp=` or `#public`), and
   an endpoint reaches its hub only that way; the pairing start is signed. An
@@ -197,6 +238,12 @@ view of the same history going forward.
   one whose version has a suffix, is reported without a warning; for one
   below 0.44 the output says that `zellij action list-panes` is missing and
   which version to install.
+- **The configuration keys an Extension's setup writes are the options its
+  Extension declares.** Each is `extensions.<name>.options.<option>` for an
+  option its manifest declares, and not a `secret-ref` or `json` option. A
+  plan that names any other setting is refused when it is submitted, and
+  again when it is applied. See
+  [specs/Extensions.md](specs/Extensions.md#the-setup-plan-and-its-operations).
 
 ### Added
 

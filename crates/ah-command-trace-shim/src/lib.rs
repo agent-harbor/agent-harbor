@@ -75,6 +75,9 @@ pub mod passthrough;
 /// Shared POSIX functionality
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
+/// Leaving a recorder alone that did not answer in time.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod recorder_pause;
 /// Lock-free, allocation-free state for the hooks that may run inside a
 /// signal handler (the wait family, `_exit`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -156,8 +159,41 @@ pub mod core {
     /// [`ready_socket_path`]).
     static READY_SOCKET_PATH: OnceCell<String> = OnceCell::new();
 
+    /// Lock-free pass-through switch latched in the Linux constructor when
+    /// running inside a recognised ptrace/instrumentation debugger under a
+    /// trace-only session policy (no exec veto armed;
+    /// `specs/Command-Execution-Tracing.md` § 10a). Checked at the top of
+    /// exec/fork/write/exit trace hooks with a single relaxed atomic load so
+    /// the debugger's pre-`execve` child performs no extraneous recorder I/O
+    /// or `getcwd` calls.
+    #[cfg(target_os = "linux")]
+    static ZERO_SYSCALL_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
+
+    /// Permanently enable pass-through for the current process, refusing to
+    /// enable it whenever the exec-time veto is armed in recorded session
+    /// policy (defense-in-depth gate; `specs/Command-Execution-Tracing.md` § 10a).
+    #[cfg(target_os = "linux")]
+    pub fn enable_zero_syscall_passthrough() {
+        if crate::exec_veto::config().is_some() || stackable_hooks::latched_env::armed() {
+            return;
+        }
+        ZERO_SYSCALL_PASSTHROUGH.store(true, Ordering::Release);
+    }
+
+    /// Whether exec/fork/write/exit trace hooks must immediately forward to
+    /// `call_next!` without recorder I/O, `getcwd`, locks, or allocations.
+    #[cfg(target_os = "linux")]
+    #[inline(always)]
+    pub fn zero_syscall_passthrough() -> bool {
+        ZERO_SYSCALL_PASSTHROUGH.load(Ordering::Relaxed)
+    }
+
     /// Get or initialize the shim state (thread-safe lazy initialization)
     pub fn get_or_initialize_shim_state() -> Option<&'static Mutex<ShimState>> {
+        #[cfg(target_os = "linux")]
+        if zero_syscall_passthrough() {
+            return None;
+        }
         // Use get_or_init for thread-safe lazy initialization
         Some(SHIM_STATE.get_or_init(|| shim_state_cell(initialize_shim_state())))
     }
@@ -399,5 +435,19 @@ mod tests {
                 "{asked:?} asks for the shim's log"
             );
         }
+    }
+
+    /// Defense-in-depth (§ 10a): calling `enable_zero_syscall_passthrough` when
+    /// session policy is armed must not latch pass-through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passthrough_setter_refuses_when_latched_policy_is_armed() {
+        stackable_hooks::latched_env::declare_pinned_group(&["AH_PASSTHROUGH_ARMED_TEST"], true);
+        assert!(stackable_hooks::latched_env::armed());
+        super::core::enable_zero_syscall_passthrough();
+        assert!(
+            !super::core::zero_syscall_passthrough(),
+            "passthrough must not latch when policy is armed"
+        );
     }
 }

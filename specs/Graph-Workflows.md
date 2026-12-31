@@ -48,6 +48,80 @@ Code anchors: [program driver](../ah-lib/loops/program/implement.ts),
 [SDK](../js-libs/sdk/src/index.ts), and
 [server DAG](../crates/ah-rest-server/src/task_graph.rs).
 
+### Which scripts run
+
+A workflow runs this ah's own scripts. The scripts of the repository it runs
+in never run unless the person names them. Workflow names, and the relative
+paths the routers yield to (`@run-script ah-lib/dist/loops/rigid/plan.js`),
+resolve under one root, this ah's ah-lib:
+
+1. the ah-lib the person gave it: `--ah-lib <dir>`, or `ah-lib.path` from the
+   person's own settings, by its absolute path; never from a repository's or
+   workspace's configuration
+   ([Configuration.md § "`[ah-lib]` Section"](Configuration.md#ah-lib-section));
+2. otherwise, the copy packaged with this ah (`AH_LIB_DIR`, `AH_RUNTIME_ROOT`, or
+   beside the executable, as the package launchers set it);
+3. otherwise, and only in a development build (build channel `dev`,
+   [Local-State-Channels](Local-State-Channels.md#build-channels)), the checkout
+   the binary was compiled from. On Unix, that directory must belong to the
+   person running it. A release build carries a path from its build host, which
+   somebody else could create on the person's machine. So a release build
+   without its packaged copy has no workflows of its own and runs none.
+
+The working directory is never a root. A checkout's
+`ah-lib/dist/workflows/<name>.js`, or a loop under the path a router names, does
+not run in place of the shipped one, and does not run for a name the shipped
+copy lacks. To run a checkout's own scripts, name its ah-lib:
+`ah --ah-lib <checkout>/ah-lib exec <name>`. An ah with no root (a release build
+without its packaged copy) refuses a relative path a running script yields to,
+naming it; it does not hand the path on as it stands, where the interpreter
+would look for it in the working directory.
+
+The loop driver follows the same rule. `ah implement` runs it when it keeps
+its native campaign (`--mode transparent`, or the backlog strategy), and
+`ah manager heartbeat --remote-server` runs it as well. It is the directory the
+person's own environment names in `AH_LOOP_DRIVER_DIR` (by its absolute path;
+a relative one is refused, an empty one is unset), or else this ah's own:
+`packages/loop-driver` beside the ah-lib above (in the directory that holds
+it). A `packages/loop-driver` in the working directory or in a directory above
+it does not run. `--mode transparent` copies this ah's own driver into a new
+directory of the run's own, readable by the person only, in their local data
+directory (`agent-harbor/workspace-driver/task-…`), never into the checkout;
+the copy loads the packages installed beside the driver it was copied from,
+not a `node_modules` of the checkout. An ah without a driver of its own says
+so and runs none. The driver reads the Manager's prompt templates from this
+ah's ah-lib, which `ah` names to it in `AH_LIB_DIR`, else from the ah-lib
+installed beside it; never from the working directory.
+
+A loop script finds its prompts, playbooks and the packages it installs the
+same way: in the overlay the person named (`AH_LIB_OVERLAY_DIR`, which `ah
+exec` exports), then in the ah-lib the script belongs to, then in
+`AH_LIB_DIR`. A checkout's `.ah/ah-lib-overlay`, `.ah/program-authoring`,
+`ah-lib/` or `node_modules` is not consulted. The agentic and smart
+refinement campaigns render their supervisor's prompt from this ah's ah-lib
+in the same way (the one it was given, else the copy built into the binary).
+
+The command line can name a file instead of a workflow. Only something written
+as a path counts as one: absolute, or containing a separator (`./x.js`,
+`dir/x.js`). A bare name (`loop`, `x.js`) is always a workflow name, even when
+a file of that name lies in the working directory. A workflow that runs over a
+tree the person did not write (`ah review`) takes absolute paths only. A nested
+script given by an absolute path is the running script's own choice: the
+program loop hands back its authored `.ah/program-authoring/task-loop.mjs` this
+way.
+
+The screen names every script that runs, by its full path, and where it came
+from: "shipped with this ah", "from the ah-lib given to this ah, `<dir>`",
+"named on the command line", or "named by the running script". When the
+checkout holds its own copy of a workflow that does not run, the screen names
+that copy and the `--ah-lib` that would run it.
+
+No sandbox applies to the script itself. It runs as the person, in place in
+their working tree, with the run's REST address, SDK credential and `AH_BIN`
+in its environment. Only the sub-sessions it starts carry the launcher's
+sandbox. This is why the scripts that run are chosen by the person and not by
+the tree.
+
 ## Planned Changes
 
 ### Loop modes and shipped graphs

@@ -20,8 +20,8 @@ pub const MAX_SCOPE_BYTES: usize = 4096;
 pub const ACTIVE_APP_TARGET: &str = "active-app";
 
 /// One `(kind, scope)` capability. `scope` is empty for scopeless kinds.
-/// Orders by kind declaration order, then bytewise by scope, which is the
-/// order grant arrays are encoded in.
+/// Orders by kind declaration order, then bytewise by scope. A plan encodes
+/// its grants in another order, that of their text (`model`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Grant {
     pub kind: CapabilityKind,
@@ -170,7 +170,7 @@ impl std::fmt::Display for Grant {
     }
 }
 
-/// Sorted, duplicate-free copy of `grants`: the canonical set form.
+/// Sorted, duplicate-free copy of `grants`, to compare two sets.
 pub fn sorted_unique(grants: &[Grant]) -> Vec<Grant> {
     let mut v = grants.to_vec();
     v.sort();

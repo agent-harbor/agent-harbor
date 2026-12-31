@@ -45,7 +45,7 @@
 pub mod agent_sandbox;
 pub mod agent_specific;
 pub mod agents_md;
-pub mod beneath;
+pub use ah_domain_types::beneath;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;

@@ -3,6 +3,9 @@
 
 //! Btrfs snapshot provider implementation for Agent Harbor.
 
+use ah_domain_types::fs_snapshots::{
+    BTRFS_BRANCH_PREFIX, BTRFS_SESSION_SNAPSHOT_PREFIX, BTRFS_WORKSPACE_PREFIX,
+};
 use ah_fs_snapshots_daemon::client::DaemonClient;
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotPresence,
@@ -125,7 +128,7 @@ impl BtrfsProvider {
                 snap.id
             )));
         };
-        let expected_name = format!("ah_session_snapshot_{suffix}");
+        let expected_name = format!("{BTRFS_SESSION_SNAPSHOT_PREFIX}{suffix}");
         if path.file_name() != Some(std::ffi::OsStr::new(&expected_name)) {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
                 "Btrfs snapshot {} conflicts with persisted snapshot path '{}'",
@@ -486,7 +489,8 @@ impl FsSnapshotProvider for BtrfsProvider {
                 // the agent can mutate while leaving the source tree untouched.
                 // Uses the daemon for privileged btrfs operations.
                 let unique_id = ah_fs_snapshots_traits::generate_unique_id();
-                let workspace_path = repo.with_file_name(format!("ah_workspace_{}", unique_id));
+                let workspace_path =
+                    repo.with_file_name(format!("{BTRFS_WORKSPACE_PREFIX}{unique_id}"));
 
                 self.daemon_client
                     .clone_btrfs(repo.to_str().unwrap(), workspace_path.to_str().unwrap())
@@ -516,8 +520,9 @@ impl FsSnapshotProvider for BtrfsProvider {
 
     fn snapshot_now(&self, ws: &PreparedWorkspace, label: Option<&str>) -> Result<SnapshotRef> {
         let unique_id = self.generate_unique_id();
-        let snapshot_path =
-            ws.exec_path.with_file_name(format!("ah_session_snapshot_{}", unique_id));
+        let snapshot_path = ws
+            .exec_path
+            .with_file_name(format!("{BTRFS_SESSION_SNAPSHOT_PREFIX}{unique_id}"));
 
         // Create readonly snapshot of the current workspace via daemon.
         self.daemon_client
@@ -590,8 +595,8 @@ impl FsSnapshotProvider for BtrfsProvider {
                     )
                 })?;
                 let unique_id = self.generate_unique_id();
-                let branch_path =
-                    Path::new(snapshot_path).with_file_name(format!("ah_branch_{}", unique_id));
+                let branch_path = Path::new(snapshot_path)
+                    .with_file_name(format!("{BTRFS_BRANCH_PREFIX}{unique_id}"));
                 let branch_path_str = branch_path.to_str().ok_or_else(|| {
                     ah_fs_snapshots_traits::Error::provider(format!(
                         "Btrfs branch path is not valid UTF-8: {}",

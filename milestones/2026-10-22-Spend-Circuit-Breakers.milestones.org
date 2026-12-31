@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 and M4 are completed. M5, M6 and M7 are partially_completed. Round H1 (2026-11-29) recorded the operator's answers of 2026-11-29: approved are round G1's four M5 entries (M5-1 (b), M5-2 (a) and M5-4 implementation details; the M5-5 data source, except the currency) and M7 Spec Changes A and B. The currency (G1-6: show amounts in the currency actually billed, else the user's preference, not fixed subscription-equivalent dollars) and the sessions resumed through another raised ceiling (G1-5: no hard refusal, a would-re-trip preview and the approver's choice, with a proposed wire shape) are pending Spec Changes entries; the currency must be agreed with WUI-REQ1's owner, the UX campaigns. M7-2 (a) (refuse a capped workspace with no reachable chain) is built in round O (2026-12-09) in Workspace Templates' OrgContext::with_governance_from_config: reachable is a chain role held by a person bound to an account, so a freshly applied capped template (five of the six shipped ones) resolves only once such a person is seated. Its implementer decisions, and whether init or apply seats or asks for that person and how refused existing workspaces are told, are a pending entry in that plan's M4. M7-3 (b) is built: an unacknowledged trip page escalates down the chain after [spend] breaker_escalation_after_secs (default 1800), its implementation details pending. M5 stays open for the money card (the server's plan-cost pricing, owned by the Rust/gaps agent, and the currency rule), the G1-5 build after approval, and M5-6; M6 for deliverable 3 (EP9) and the M6-3 workspace ledger scope. Round I (2026-12-04) built M7 part 2, the trip's approval (M6-2 (a)) through the REST route and the CLI, its implementation entry pending; the WebUI card waits on G1-6 and M5-6. Round J (2026-12-06) built M9, admission serialized by PostgreSQL advisory locks across server processes; its three Spec Changes entries (M9-1 the lock transaction, M9-2 SQLite, M9-3 the implementation decisions) are pending. Round K (2026-12-07) built M8 as partially_completed: the org chart's breaker is the dispatch gate's ledger measurement and each role carries its spend this month and envelope share (REST); the WebUI shows them as percentages. Its three Spec Changes entries (M8-1 the chart measures as a dispatch does, M8-2 the per-role figures, M8-3 percentages only in the WebUI) are pending, and the per-person spend (M8-2) and the spend as money (M8-3, after G1-6) wait on decisions. Round L (2026-12-07) built M10 as partially_completed: the server's turn gate of a session counts the task's own ceiling as a cap on its campaign per_campaign row, and a session that spends it parks in PausedByBudget; Spec Changes M10-1 (that cap, its thresholds and conversion) is pending, and the resume waits on decision M10-2 (no route raises a task's budget.total). No proxy installs a gate for a production session (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org). Round N (2026-12-09) wrote three pending Spec Changes entries, docs only: M5-6 (the WebUI approval path: the signed-in person's own authority, each approval confirmed by the operating system or a hosted passkey; questions M5-6-a and M5-6-b), M6-3 (the ledger's workspace scope, built as the planned M11; approved 2026-12-18 by ZK (M6-3, re-asked), with M6-3-b (a) and M6-3-c (a), no GROUP scope, answered 2026-12-17) and the session's gate in its proxy (the planned M12; questions M12-a to M12-c). Next: the history-ordering hand-over in a separate round; the operator's review of the round H1 pending entries, of M10-1 and M10-2, of the round N entries and questions, and of the round O entry in Workspace Templates M4 (seating a person at init or apply; existing refused workspaces).
-  :last_updated: 2026-12-09
+  :next_steps: M15 (2026-12-26): the operator's answer adopting Shared Principle 21 (asked as "Principle 24") is written into the spec (approved entry) with the points beyond its words listed apart (pending entry); its code follow-up makes the no-budget path cost nothing. M3 and M4 are completed. M5, M6 and M7 are partially_completed. Round H1 (2026-11-29) recorded the operator's answers of 2026-11-29: approved are round G1's four M5 entries (M5-1 (b), M5-2 (a) and M5-4 implementation details; the M5-5 data source, except the currency) and M7 Spec Changes A and B. The currency (G1-6: show amounts in the currency actually billed, else the user's preference, not fixed subscription-equivalent dollars) and the sessions resumed through another raised ceiling (G1-5: no hard refusal, a would-re-trip preview and the approver's choice, with a proposed wire shape) are pending Spec Changes entries; the currency must be agreed with WUI-REQ1's owner, the UX campaigns. M7-2 (a) (refuse a capped workspace with no reachable chain) is built in round O (2026-12-09) in Workspace Templates' OrgContext::with_governance_from_config: reachable is a chain role held by a person bound to an account, so a freshly applied capped template (five of the six shipped ones) resolves only once such a person is seated. Its implementer decisions, and whether init or apply seats or asks for that person and how refused existing workspaces are told, are a pending entry in that plan's M4. M7-3 (b) is built: an unacknowledged trip page escalates down the chain after [spend] breaker_escalation_after_secs (default 1800), its implementation details pending. M5 stays open for the money card (the server's plan-cost pricing, owned by the Rust/gaps agent, and the currency rule), the G1-5 build after approval, and M5-6; M6 for deliverable 3 (EP9) and the M6-3 workspace ledger scope. Round I (2026-12-04) built M7 part 2, the trip's approval (M6-2 (a)) through the REST route and the CLI, its implementation entry pending; the WebUI card waits on G1-6 and M5-6. Round J (2026-12-06) built M9, admission serialized by PostgreSQL advisory locks across server processes; its three Spec Changes entries (M9-1 the lock transaction, M9-2 SQLite, M9-3 the implementation decisions) are pending. Round K (2026-12-07) built M8 as partially_completed: the org chart's breaker is the dispatch gate's ledger measurement and each role carries its spend this month and envelope share (REST); the WebUI shows them as percentages. Its three Spec Changes entries (M8-1 the chart measures as a dispatch does, M8-2 the per-role figures, M8-3 percentages only in the WebUI) are pending, and the per-person spend (M8-2) and the spend as money (M8-3, after G1-6) wait on decisions. Round L (2026-12-07) built M10 as partially_completed: the server's turn gate of a session counts the task's own ceiling as a cap on its campaign per_campaign row, and a session that spends it parks in PausedByBudget; Spec Changes M10-1 (that cap, its thresholds and conversion) is pending, and the resume waits on decision M10-2 (no route raises a task's budget.total). No proxy installs a gate for a production session (issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org). Round N (2026-12-09) wrote three pending Spec Changes entries, docs only: M5-6 (the WebUI approval path: the signed-in person's own authority, each approval confirmed by the operating system or a hosted passkey; questions M5-6-a and M5-6-b), M6-3 (the ledger's workspace scope, built as the planned M11; approved 2026-12-18 by ZK (M6-3, re-asked), with M6-3-b (a) and M6-3-c (a), no GROUP scope, answered 2026-12-17) and the session's gate in its proxy (the planned M12; questions M12-a to M12-c). Next: the history-ordering hand-over in a separate round; the operator's review of the round H1 pending entries, of M10-1 and M10-2, of the round N entries and questions, and of the round O entry in Workspace Templates M4 (seating a person at init or apply; existing refused workspaces).
+  :last_updated: 2026-12-28
   :current_milestone: M7
   :manager: @fm-mgr
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
@@ -1728,7 +1728,7 @@
 *** Spec Changes
     - spec: specs/Spend-Circuit-Breakers.md
       sections: § "Boundary 1" (new subsection "The session's gate in its proxy", items 1-7, before § "Boundary 2"); § "Boundary 1" item 3 (new paragraph "The scopes a turn is recorded under", except its workspace part, which is M6's round N entry)
-      summary: (Round N) Specifies how a production session's turns are gated, which the spec did not say (the issue's notes). (1) The server that records the session builds its gate (=spend_dispatch::session_turn_gate=: scopes, the role's and branch's policy caps, the task's ceiling, the policy modes); a proxy resolves nothing itself. (2) The proxy holds a per-session gate client (=install_session_spend_gate= by API key on the base-URL path, =TlsMitmConfig.spend_gate= on the MITM path, per capture session on the remote proxy) that calls two new server routes per turn: =POST /api/v1/sessions/{id}/spend/admit= (check and pending entry in one transaction; =200= with notices, or the item 1 refusal and its signal) and =POST /api/v1/sessions/{id}/spend/settle= (usage or =usageUnknown=; the server prices and records it; idempotent). The proxy forwards the signals as today; =ah-active-proxy= settles through the same client. (3) The routes take only a per-session spend credential minted at launch, kept as a digest, revoked at the session's end, handed to the proxy (wrapper environment, =/prepare-session= on this host only since it is plain HTTP, VM local services, the remote proxy's capture session), never into the sandbox. (4) Each admission weighs the limits in force: a cached gate is rebuilt on a policy-layer write, an approval of its windows or a task-ceiling change, and at most 30 s after it was built. (5) The Manager's evaluation sessions record the session they evaluate, and their turns are recorded under the evaluated campaign, department and workspace with role =manager= (question M12-b). (6) Admission fails closed (=503 spend_gate_unavailable=); a settlement is re-sent until answered. (7) A launch no proxy can gate (=--no-monitoring=, a base-URL proxy on another machine) is refused while a cap applies (question M12-c). The scopes paragraph states the scopes a turn is recorded under (organization, department as the task's owning team's slug, workspace, campaign, role, branch; delegated agents). Grounded in code (read at 563ea19e7f1): no production caller of =install_session_spend_gate=; =spend_gate: None= in =llm-api-proxy/src/main.rs= (=run_raw_tls_mitm_launch= and =run_raw_tls_mitm=), =remote/server.rs= (one config for every capture session, so one gate cannot serve per session as built) and =ah-cli/src/server/in_vm_local_services.rs=; =/prepare-session= (=prepare_session_extended=) carries no scopes, limits or ledger; the proxies open a database only as a SQLite path (=SessionAccountBinding.database=), so a VM guest, the remote proxy and a PostgreSQL server cannot reach the ledger directly (question M12-a); the gate's limits are a snapshot when it is built (only top-ups are read live, =SpendGate::effective_limits=); the Manager's model requests run in sessions spawned per evaluation with no =sdk.role=, no budget and no link to the evaluated task (=manager_fresh_spawn=, =parentSessionId= not passed), so =session_turn_gate= would record them under the Manager session's own task and role =unknown=; =ah-active-proxy='s =settle_turn_usage= and =deliver_settled_turn= have no production caller, and =QuotaGate::record_llm_turn= is called only from tests. Driver decisions, beyond the issue: the server prices every turn (one price table for the caps and the costs), and the 30-second bound matches the release pass.
+      summary: (Round N) Specifies how a production session's turns are gated, which the spec did not say (the issue's notes). (1) The server that records the session builds its gate (=spend_dispatch::session_turn_gate=: scopes, the role's and branch's policy caps, the task's ceiling, the policy modes); a proxy resolves nothing itself. (2) The proxy holds a per-session gate client (=install_session_spend_gate= by API key on the base-URL path, =TlsMitmConfig.spend_gate= on the MITM path, per capture session on the remote proxy) that calls two new server routes per turn: =POST /api/v1/sessions/{id}/spend/admit= (check and pending entry in one transaction; =200= with notices, or the item 1 refusal and its signal) and =POST /api/v1/sessions/{id}/spend/settle= (usage or =usageUnknown=; the server prices and records it; idempotent). The proxy forwards the signals as today; =ah-active-proxy= settles through the same client. (3) The routes take only a per-session spend credential minted at launch, kept as a digest, revoked at the session's end, handed to the proxy (wrapper environment, =/prepare-session= on this host only since it is plain HTTP, VM local services, the remote proxy's capture session), never into the sandbox. (4) Each admission weighs the limits in force: a cached gate is rebuilt on a policy-layer write, an approval of its windows or a task-ceiling change, and at most 30 s after it was built. (5) The Manager's evaluation sessions record the session they evaluate, and their turns are recorded under the evaluated campaign, department and workspace with role =manager= (question M12-b). (6) Admission fails closed (=503 spend_gate_unavailable=); a settlement is re-sent until answered. (7) A launch no proxy can gate (=--no-monitoring=, a base-URL proxy on another machine) is refused while a cap applies (question M12-c). The scopes paragraph states the scopes a turn is recorded under (organization, department as the task's owning team's slug, workspace, campaign, role, branch; delegated agents). Grounded in code (read at 563ea19e7f1): no production caller of =install_session_spend_gate=; =spend_gate: None= in =llm-api-proxy/src/main.rs= (=run_raw_tls_mitm_launch= and =run_raw_tls_mitm=), =remote/server.rs= (one config for every capture session, so one gate cannot serve per session as built) and =ah-cli/src/server/in_vm_local_services.rs=; =/prepare-session= (=prepare_session_extended=) carries no scopes, limits or ledger; the proxies open a database only as a SQLite path (=SessionAccountBinding.database=), so a VM guest, the remote proxy and a PostgreSQL server cannot reach the ledger directly (question M12-a); the gate's limits are a snapshot when it is built (only top-ups are read live, =SpendGate::effective_limits=); the Manager's model requests run in sessions spawned per evaluation with no =sdk.role=, no budget and no link to the evaluated task (=manager_fresh_spawn=, =parentSessionId= not passed), so =session_turn_gate= would record them under the Manager session's own task and role =unknown=; =ah-active-proxy='s =settle_turn_usage= and =deliver_settled_turn= have no production caller, and =QuotaGate::record_llm_turn= is called only from tests. Driver decisions, beyond the issue: the server prices every turn (one price table for the caps and the costs), and the 30-second bound matches the release pass. Since 2026-12-26 the sentences of items 5 and 7 that carry the answers to M12-b and M12-c are approved under M15's Spec Changes; item 8 is pending under M15's second entry; the rest of this entry stays pending.
       commits: 2c1137269f9
       approval: pending
 
@@ -1784,6 +1784,69 @@
       falsifying_mutation: Admitting on a failed admission call forwards the turn and fails the test.
       allowed_mocks: A local provider-shaped upstream; the server is real and stopped and restarted by the test.
 
+    - test_name: test_a_start_beside_a_running_turn_is_counted_in_the_proxys_next_answer
+      description: A Manager turn of a task with a ceiling is admitted first, then a start of the same task that fits the task's ceiling only because a running Manager turn holds no reservation is admitted; after the proxy's next answer (§ "The proxy keeps a budget" item 3), whose rest of the task's ceiling counts the start's reservation, the Manager's next model request, which the start's reservation and the turn's delivered spend now put over the ceiling, is refused by its proxy with =429= of type =budget_circuit_breaker_tripped= naming the ceiling. Needs both parts: the turn's spend booked to the task and the proxy's budget built.
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: The start is admitted and its reservation is recorded, and the proxy holds an answer whose sequence number comes after it, before the turn's next request is sent.
+      negative_control: Without the start, the same next request is forwarded.
+      falsifying_mutation: An answer whose rest leaves out the reservations of admitted starts lets the next request through and fails the test.
+      allowed_mocks: A local provider-shaped upstream; the server is real.
+
+    - test_name: test_a_sessions_turns_on_two_connections_share_one_count
+      description: With the server away, a session's turn whose estimate takes the last of a cap is sent on one connection; the session's next turn, arriving on a second connection (HTTP/1.1 and HTTP/2) while the first is still in flight, is refused by the proxy with =429= of type =budget_circuit_breaker_tripped=; the same holds for a second session of the same proxy process that the cap counts (§ "The proxy keeps a budget" item 2).
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: The first turn is held in flight by the test until the second turn has been answered, and the proxy's file holds the first turn's estimate.
+      negative_control: With a cap the first turn's estimate does not use up, the second turn is forwarded.
+      falsifying_mutation: Keeping the count per connection or per session, not per cap in the process, forwards the second turn and fails the test.
+      allowed_mocks: A local provider-shaped upstream whose answer timing the test controls; the server is real and stopped by the test.
+
+    - test_name: test_the_base_url_answer_does_not_wait_for_the_usage_report
+      description: On the base-URL path a turn's answer reaches the client while its usage report to the server is still held open; the turn's usage is already in the proxy's own count, and the report lands after the answer (§ "The proxy keeps a budget" items 2 and 3).
+      status: pending
+      file: crates/llm-api-proxy/tests/local_base_url_interventions.rs
+      vacuity_guard: The test holds the usage report open and observes the full answer at the client before releasing it.
+      negative_control: Once the held report is released, the server records the turn's usage exactly once, and the session's next turn is weighed against a count that held it all along.
+      falsifying_mutation: Reporting the usage before forwarding the answer keeps the client waiting and fails the test.
+      allowed_mocks: A local provider-shaped upstream; the server is real, its usage route held open by a test hook in the server.
+
+    - test_name: test_the_websocket_answer_does_not_wait_for_the_usage_report
+      description: On the WebSocket path a turn's last answer message reaches the client while its usage report to the server is still held open; the turn's usage is already in the proxy's own count, and the report lands after the answer (§ "The proxy keeps a budget" items 2 and 3).
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: The test holds the usage report open and observes the answer's last message at the client before releasing it.
+      negative_control: Once the held report is released, the server records the turn's usage exactly once, and the session's next turn is weighed against a count that held it all along.
+      falsifying_mutation: Reporting the usage before sending the last message keeps the client waiting and fails the test.
+      allowed_mocks: A local provider-shaped upstream speaking WebSocket; the server is real, its usage route held open by a test hook in the server.
+
+    - test_name: test_a_turn_answered_before_the_proxy_stops_is_still_charged
+      description: Under a cap, the turn's estimate is written to the proxy's file before the call; the proxy is stopped after the answer reached the client and before the usage was delivered; the restarted proxy counts the turn and delivers it to the server once, at what its file holds for the turn (its final usage when that was saved before the stop, else its estimate as a turn of unknown usage), and a second delivery of it changes nothing (§ "The proxy keeps a budget" items 2 and 5).
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: The upstream, on receiving the request, finds the turn's estimate already in the proxy's file; the client holds the full answer and the server's ledger holds nothing of the turn before the proxy is stopped.
+      negative_control: Without the stop, the turn is delivered at its reported usage.
+      falsifying_mutation: Writing the estimate to the file only after the answer leaves nothing counted for the answered turn and fails the test.
+      allowed_mocks: A local provider-shaped upstream; the server is real; the proxy process is stopped by the test.
+
+    - test_name: test_a_budget_refusal_shows_its_reason_to_the_agent
+      description: A turn refused for an exhausted cap is answered =429= with the error type =budget_circuit_breaker_tripped= (§ "The proxy keeps a budget" item 2), a short error.message naming the cap and Retry-After, on HTTP and in a WebSocket error event (with "headers").
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: The upstream receives no request for the refused turn, and the refusal body carries the cap's scope and window in error.message.
+      negative_control: A turn under the cap is forwarded.
+      falsifying_mutation: Answering without the cap in error.message, or with another status or type, fails the assertions.
+      allowed_mocks: A local provider-shaped upstream; the server is real.
+
+    - test_name: test_manager_turns_spend_counts_against_the_task_ceiling
+      description: Manager turns evaluating a session of a task with a ceiling are recorded against that task; after enough turns the next Manager turn is refused by the task's ceiling because of what the earlier turns spent, naming the ceiling.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The task's spent grows by each earlier turn's recorded cost, and the refusal comes at the turn whose estimate the recorded spend puts over the ceiling, not before.
+      negative_control: With a ceiling large enough for every turn, all of them are admitted and recorded against the task.
+      falsifying_mutation: Recording the Manager's spend under its own session and not the causing task leaves the task's spent at zero, admits the turn and fails the test.
+      allowed_mocks: A scripted Manager model upstream (no real provider).
+
 *** Implementation Details
     (Populated when milestone work begins.)
 
@@ -1801,9 +1864,13 @@
 
 *** Outstanding Tasks
     - [ ] Operator approval of the round N Spec Changes entry above.
-    - [ ] Operator question M12-a (round N). How the proxy reaches the ledger. Situation: Dana's sessions run on her laptop's daemon (SQLite), her team's CI sessions run in VMs, and a customer's sessions go through the hosted remote proxy against a PostgreSQL server. (a) Every proxy asks the server per turn over the two routes (recommended: one path for all four topologies, the server keeps the ledger, the policy and the price table, and the limits are always the ones in force; a loopback round trip per turn is small beside a model call). (b) A proxy on the server's host opens the server's SQLite ledger itself, as the M3 gate does in its tests (no round trip, but the gate's limits go stale until it is rebuilt and handed over again), and only the VM guests and the remote proxy use the routes: two paths to build and test. (c) Only the direct ledger: Dana's sessions are gated, the VM and remote-proxy sessions and every session of a PostgreSQL server are not. *Recommendation: (a).*
-    - [ ] Operator question M12-b (round N). Which campaign the Manager's own model requests count against. Situation: a task with a $40 ceiling runs three implementer sessions, and the Manager evaluates them after each turn on a costly model. (a) The Manager's turns count against the evaluated task's campaign and its $40 ceiling, under the role =manager=, as the dispatch gate already admits a Manager turn into that campaign (recommended: the ceiling is the task's whole cost). (b) They count against the Manager's own evaluation session's task (one task per evaluation, no ceiling), under the role =manager=: only the organization's, department's, workspace's and the =manager= role's caps hold them. (c) They are not gated per turn: only the dispatch gate's admission of the Manager turn applies, and their spend is not settled into the ledger. *Recommendation: (a).*
-    - [ ] Operator question M12-c (round N). A session no proxy can gate. Situation: a developer launches with =--no-monitoring=, or points =--llm-api-proxy-url= at a long-running proxy on another machine (whose =/prepare-session= is plain HTTP, so it is never sent the spend credential), while the organization has a $100 daily cap. (a) The launch is refused before the agent starts while any cap applies, naming the missing gate (recommended: the spec's fail-closed stance; remote mode already refuses a launch with no proxy rather than fall back to direct access). (b) The launch runs ungated: its turns are neither refused nor recorded, and the session shows that it is ungated. (c) A gate-only proxy runs for such a launch even with monitoring off (no capture, the gate alone). *Recommendation: (a).*
+    - [ ] The proxy's budget is not installed in production without one count for each cap in the proxy process, shared by all its sessions and connections (§ "The proxy keeps a budget" item 2): without it, on HTTP/1.1 and HTTP/2 a turn on a second connection, or of a second session, can be sent on a rest another turn already took (test_a_sessions_turns_on_two_connections_share_one_count). Decided 2026-12-26 by the owning manager; fitted to the operator's decision of 2026-12-27.
+    - [ ] The base-URL and WebSocket paths: until this milestone their answer waits for the ledger write (the whole answer on the base-URL path, the last message on WebSocket); this milestone reports the usage in the background after the answer (§ "The proxy keeps a budget" item 3), with the estimate written to the proxy's file before the call (item 5), so that a stopped proxy does not lose an amount the agent already has the answer for (test_the_base_url_answer_does_not_wait_for_the_usage_report, test_the_websocket_answer_does_not_wait_for_the_usage_report, test_a_turn_answered_before_the_proxy_stops_is_still_charged). Decided 2026-12-26 by the owning manager; fitted to the operator's decision of 2026-12-27.
+    - [ ] The refusal of a used-up budget: the proxy answers =429= of type =budget_circuit_breaker_tripped= (§ "The proxy keeps a budget" item 2, the operator's decision of 2026-12-27), with a short error.message naming the cap and Retry-After, also as "headers" in a WebSocket event (test_a_budget_refusal_shows_its_reason_to_the_agent). Some agents do not show a 429's reason (Codex shows only "exceeded retry limit"); the message is still there for those that do. Retry-After is squared with parking in =PausedByBudget= rather than a blind retry loop. Decided 2026-12-26 by the owning manager; fitted to the operator's decision of 2026-12-27.
+    - [ ] Manager turns and the task's ceiling: a running turn holds no reservation, so a start admitted beside it may pass, and a task's ceiling stops new Manager turns once other work has filled it but does not bound what the turns themselves cost. Two parts are missing, both in this milestone: (1) the booking of a turn's spend to its causing task (M12-b: spec carried by M15, built here; § "The session's gate in its proxy" item 5, its M12-b sentences approved; it adds, beyond test_manager_evaluation_turns_are_settled_under_the_evaluated_campaign, the ceiling refusal), which includes telling the Manager's model call which task it works for (=ManagerLlm::respond= carries no task today; the Manager's session is not one of the task's sessions), tested by test_manager_turns_spend_counts_against_the_task_ceiling; (2) the proxy's budget built, its answer counting the reservations of admitted starts, tested by test_a_start_beside_a_running_turn_is_counted_in_the_proxys_next_answer (which needs part 1 as well). Until both are built, Shared Principle 21 is not met for Manager turns.
+    - [X] Operator question M12-a (round N). Settled by the operator's decision of 2026-12-27 (q-20261226T101027-c36406, § "The proxy keeps a budget"): the proxy keeps a budget from the server's last answer, neither (a) nor (b) below. The question as it stood after the operator's answer of 2026-12-26: how a proxy learns the total it is checked against (q-20261224T135008-815697). How the proxy reaches the ledger. Situation: Dana's sessions run on her laptop's daemon (SQLite), her team's CI sessions run in VMs, and a customer's sessions go through the hosted remote proxy against a PostgreSQL server. (a) Every proxy asks the server per turn over the two routes (recommended: one path for all four topologies, the server keeps the ledger, the policy and the price table, and the limits are always the ones in force; a loopback round trip per turn is small beside a model call). (b) A proxy on the server's host opens the server's SQLite ledger itself, as the M3 gate does in its tests (no round trip, but the gate's limits go stale until it is rebuilt and handed over again), and only the VM guests and the remote proxy use the routes: two paths to build and test. (c) Only the direct ledger: Dana's sessions are gated, the VM and remote-proxy sessions and every session of a PostgreSQL server are not. *Recommendation: (a).*
+    - [X] Operator question M12-b (round N). Answered 2026-12-26 by the operator (q-20261226T070351-1acd31, Shared Principle 21, root-task attribution): (a), as § "The session's gate in its proxy" item 5 now says; carried by M15. Which campaign the Manager's own model requests count against. Situation: a task with a $40 ceiling runs three implementer sessions, and the Manager evaluates them after each turn on a costly model. (a) The Manager's turns count against the evaluated task's campaign and its $40 ceiling, under the role =manager=, as the dispatch gate already admits a Manager turn into that campaign (recommended: the ceiling is the task's whole cost). (b) They count against the Manager's own evaluation session's task (one task per evaluation, no ceiling), under the role =manager=: only the organization's, department's, workspace's and the =manager= role's caps hold them. (c) They are not gated per turn: only the dispatch gate's admission of the Manager turn applies, and their spend is not settled into the ledger. *Recommendation: (a).*
+    - [X] Operator question M12-c (round N). Answered 2026-12-26 by the operator (q-20261226T070351-1acd31, Shared Principle 21, fail-closed refusal): (a), and a launch to which no cap applies is never refused for having no gate (item 7, item 8); carried by M15. A session no proxy can gate. Situation: a developer launches with =--no-monitoring=, or points =--llm-api-proxy-url= at a long-running proxy on another machine (whose =/prepare-session= is plain HTTP, so it is never sent the spend credential), while the organization has a $100 daily cap. (a) The launch is refused before the agent starts while any cap applies, naming the missing gate (recommended: the spec's fail-closed stance; remote mode already refuses a launch with no proxy rather than fall back to direct access). (b) The launch runs ungated: its turns are neither refused nor recorded, and the session shows that it is ungated. (c) A gate-only proxy runs for such a launch even with monitoring off (no capture, the gate alone). *Recommendation: (a).*
     - [ ] At the build: the remote proxy's capture session must carry the Agent Harbor session id and its spend credential (=CaptureSessionRequest=); the code read does not show that it carries the session id.
     - [ ] Settle before the build: § "Boundary 1" item 3 (approved) says "A proxy that starts settles the pending entries it left as =usage_unknown=". Under § "The session's gate in its proxy" the server inserts the pending entry at admission and the proxy keeps its unsent settlements only while it runs (item 6), so a proxy that stops with turns in flight leaves pending entries no restarted proxy knows about. The section does not yet say who marks them =usage_unknown= (for example the server when the session ends, or when the spend credential is revoked); add the rule to item 6 with the operator's review of this entry.
 
@@ -1822,6 +1889,12 @@
    tells the gate yet that a subscription serves a turn, so a proxied turn is
    recorded as =metered= until M14. A workspace's circuit breaker stays as
    built and counts the whole cost (question M6-3-d, M6 Outstanding Tasks).
+
+   The operator's decision of 2026-12-27 (q-20261226T154004-496ff4) replaces
+   ="quota_only"= with two units for subscription work
+   (=specs/Spend-Circuit-Breakers.md= § "Which level decides, and the unit of a
+   cap on subscription work"). What this milestone says about ="quota_only"=
+   holds only until those units are built; recording the funding stays.
 
 *** Deliverables
     - [ ] Migration (SQLite and PostgreSQL): =spend_ledger_entries.funding= (=metered= | =subscription=, existing rows =metered=) and =spend_window_rollups.subscription_microdollars= (existing rows 0).
@@ -1886,6 +1959,12 @@
    and 5, and § "Database Tables" item 1 ("Pending entries": which account a
    settlement may record, and where its funding comes from).
 
+   The operator's decision of 2026-12-27 (q-20261226T154004-496ff4) replaces
+   ="quota_only"= with two units for subscription work
+   (=specs/Spend-Circuit-Breakers.md= § "Which level decides, and the unit of a
+   cap on subscription work"). What this milestone says about ="quota_only"=
+   holds only until those units are built; recording the funding stays.
+
 *** Deliverables
     - [ ] The server's admit and settle routes tell the gate whether the turn's account is a subscription and pass its window reading (=AccountLimitStore::subscription_window_used_percent=), and the gate's policy carries the resolved =subscription_window_max_percent=.
     - [ ] The settle route records another account only when the session may use it, takes the entry's funding from the server's own record of that account, and otherwise keeps the admitted account, provider and funding and logs the ids of the session, the entry, the admitted account and the named one.
@@ -1934,3 +2013,240 @@
     - =crates/ah-spend-gate/src/lib.rs= — =SpendGate=
     - =crates/ah-llm-cost/src/spend.rs= — =TurnRequest=, =check_turn_admission=
     - =crates/ah-local-db/src/account_limits.rs= — =subscription_window_used_percent=
+
+** M15: One ledger, upfront refusal and the no-budget path (Shared Principle 21)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M11 M12
+   :END:
+
+   Added 2026-12-26 on the operator's answer of that day
+   (q-20261226T070351-1acd31): "Adopt Principle 24 with unified
+   token-equivalent caps (incl. subscriptions) + root-task attribution +
+   fail-closed refusal (Recommended)", placed both as a Shared Design
+   Principle and in the spend specs, with the comment "The budgets should be
+   highly configurable. "No budget" is a possible configuration that implies
+   minimal disruption and overhead to all code paths." Spec:
+   =specs/Spend-Circuit-Breakers.md= § "One ledger, upfront refusal, and no
+   budget" and the items it points to. The principle itself is published as
+   Shared Principle 21 with the shared design principles, not here.
+
+*** Deliverables
+    - [ ] The no-budget path: one check at the front of the dispatch path decides that no cap applies, and everything after it is skipped (no admission lock, no breaker measuring or recording, no ledger rollup read or write); a session and a launch to which no cap applies make no admission call and wait on no ledger read; a configuration that cannot be read stays refused; their turns are settled after the response; nothing is refused only because no budget is set (§ "The session's gate in its proxy" item 8).
+    - [ ] Every model or compute call is charged to the ledger under the task that initiated it: the Manager's reviews (role =manager=), supervisor and engine tasks, message chains between agents, subscription turns at their imputed API-equivalent cost and self-hosted inference; a request refused at authentication writes no entry.
+    - [ ] Caps only narrow below the organization: a Team DB or Repo layer's cap is =min= with the layers above, never a raise; a department cap never lifts the organization's (the same for the workspace's database layer, the User layer and CLI flags once its pending entry is approved).
+    - [ ] An exhausted cap refuses a new branch, a new session, a continuation and every billable turn before it starts, naming the cap (§ "Boundary 2" item 4).
+    - [ ] Subscription turns count at their imputed cost against every USD cap of the hierarchy, the workspace's and the team's included; below the Org DB layer a =quota_only= value is not applied unless the System or Org DB layer resolves it.
+    - [ ] Raising an organization-wide USD cap, or an Org DB value or an override above a System cap, needs a human principal holding the owner role, acting first-hand, checked at the write (=PUT /api/v1/spend/policies= and the override); until the owner role and how first-hand action is confirmed are decided, a human principal's own sign-in holding the approval authority.
+    - [ ] Lifetimes start at the first execution admission; queue time is not counted.
+
+*** Verification
+    - test_name: test_no_budget_adds_no_admission_call_on_the_proxy_path
+      description: A session with no cap in any layer runs turns through its proxy; the server receives no request per turn beyond the session's prepare answer, its refreshes and the usage reports, the organization's admission lock is never taken, and each turn's usage reaches the ledger after the response was forwarded.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The ledger holds exactly the turns' entries under the session's scopes, and every turn's usage was reported.
+      negative_control: The same session with a daily cap set has its turns checked against the proxy's count, and the turn that finds nothing left is refused.
+      falsifying_mutation: Asking the server before a turn when no cap applies adds a request per turn and fails the test.
+      allowed_mocks: A local provider-shaped upstream; the server, proxy, routes and ledger are real.
+
+    - test_name: test_no_budget_dispatch_takes_no_admission_lock_and_writes_no_breaker_state
+      description: Two concurrent spawnSession calls of one organization with no cap anywhere and a template workspace with no ceiling; neither waits for the other's admission (no admission lock is held, and on PostgreSQL no advisory lock), and workspace_breaker_states holds no row for the workspace afterwards.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Both sub-sessions exist; the test holds the first admission open and shows the second completes meanwhile.
+      negative_control: With a daily cap set, the second spawn waits for the first's admission and a breaker row is recorded.
+      falsifying_mutation: Taking the admission lock before the no-cap check serializes the two spawns and fails the test.
+      allowed_mocks: None. Real SQLite and ephemeral PostgreSQL.
+
+    - test_name: test_no_budget_refuses_nothing
+      description: With no cap anywhere, a launch with no proxy that can gate it (=--no-monitoring=), a dispatch into a workspace that is not zero-human, whose template sets no ceiling and whose escalation chain reaches nobody (a zero-human workspace with no chain stays refused, § "Nobody to page"), a new session, a continuation and a turn are all admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Each of the five is shown to have run (the session exists, the dispatch's sub-session started, the turn reached the upstream).
+      negative_control: Under a daily cap the organization has used up, the dispatch, the new session, the continuation are each refused with =429 budget_exhausted= and the turn with =429= of type =budget_circuit_breaker_tripped=, each naming the cap, and the launch with no gate is refused naming the missing gate.
+      falsifying_mutation: Refusing a workspace with nobody to page when it has no ceiling (the capped-only condition dropped) fails the dispatch assertion.
+      allowed_mocks: A local provider-shaped upstream for the turn; the server, launch and ledger are real.
+
+    - test_name: test_an_exhausted_cap_refuses_branch_session_continuation_and_turn_upfront
+      description: A task whose own ceiling is used up while its session is still running (not yet paused): =spawnSession=, a new session of the task, a follow-up message to that session and a turn are each refused before they start, with =429 budget_exhausted= (the turn: =429= of type =budget_circuit_breaker_tripped=), naming =campaign= =per_campaign=; once the session is paused, a follow-up gets =409 session_paused_by_budget=; a resume carrying an approval that lifts the ceiling is admitted; another task of the same organization is admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: No sub-session, no session and no upstream request is created for the refused task; the other task's turn reaches the upstream.
+      negative_control: With the ceiling raised above the spend, all four are admitted.
+      falsifying_mutation: Admitting a continuation without the cap check lets the follow-up start a turn and fails the test.
+      allowed_mocks: A local provider-shaped upstream.
+
+    - test_name: test_a_workspace_file_cannot_raise_a_cap
+      description: The organization's layer sets daily_usd = 100 unpinned and a workspace's .agents/config.toml sets 500; the effective cap is 100, reported as the organization's. The workspace file's 50 gives 50; a Team DB layer's 300 under the organization's 100 gives 100.
+      status: pending
+      file: crates/ah-org-context/src/spend_policy.rs
+      vacuity_guard: Asserts the effective value and the layer reported for each case.
+      negative_control: An unpinned soft_warn_percent set by the workspace file still wins, since it is not a cap.
+      falsifying_mutation: Letting the most local unpinned value win again for caps makes the effective cap 500 and fails the test.
+      allowed_mocks: None.
+
+    - test_name: test_an_unreadable_configuration_stays_refused_with_no_cap
+      description: With no cap set in any layer and the user configuration file unparsable, a spawnSession is refused with 500 spend-policy-unreadable and nothing is created; the front no-cap check does not treat the unknown caps as no caps.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The same spawn succeeds once the file is repaired, with no restart.
+      negative_control: With the file absent (nothing at its path) and no cap, the spawn is admitted.
+      falsifying_mutation: Treating a configuration that fails to load as no cap admits the spawn and fails the test.
+      allowed_mocks: None.
+
+    - test_name: test_a_request_refused_at_authentication_is_not_charged
+      description: A request to a session's proxy with a wrong or revoked session key is refused at authentication; no pending entry and no ledger entry is written for it, and the session's rollups are unchanged.
+      status: pending
+      file: crates/llm-api-proxy/tests/spend_gate_mitm.rs
+      vacuity_guard: A request with the right key in the same test writes exactly one entry.
+      negative_control: The authenticated request is charged.
+      falsifying_mutation: Inserting the pending entry before the authentication check writes an entry for the refused request and fails the test.
+      allowed_mocks: A local provider-shaped upstream.
+
+    - test_name: test_subscription_turns_count_against_workspace_and_team_caps
+      description: A subscription-served turn in a template workspace of a team with USD caps counts at its imputed API-equivalent cost against the workspace's and the team's USD caps, also when a Repo or User layer sets =quota_only=: the next metered turn, which the counted imputed cost puts over the cap, is refused.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The workspace and department rows grow by exactly the turn's priced cost, recorded with funding subscription, and that cost counts against the caps: the next metered turn's refusal names the workspace's cap, and, in a second round with the team's cap the tighter one, the team's cap.
+      negative_control: A metered turn of the same price is counted the same; with the System or Org DB layer resolving =quota_only=, the rows still record the subscription turn's cost but the caps weigh only metered cost, so the same next metered turn is admitted.
+      falsifying_mutation: Letting the lower layer's =quota_only= apply (to the workspace's cap, or to the team's cap only) leaves the weighed spend short of the turn's imputed cost, so the next metered turn is admitted where it must be refused, and fails the test.
+      allowed_mocks: A scripted subscription upstream.
+
+    - test_name: test_only_a_human_owner_first_hand_raises_an_org_usd_cap
+      description: Raising an organization-wide USD cap through PUT /api/v1/spend/policies and through a spend.approve override is refused for an agent's token, an API key and a delegated credential, each holding org.change and spend.approve, and accepted from a human principal's own sign-in; lowering the same cap with the agent's token is accepted.
+      status: pending
+      file: crates/ah-rest-server/tests/spend_policy_routes.rs
+      vacuity_guard: The accepted raise changes the effective cap reported by GET /api/v1/spend/policies.
+      negative_control: Lowering the cap with the agent's token is accepted.
+      falsifying_mutation: Checking only org.change at the route accepts the agent's raise and fails the test.
+      allowed_mocks: None.
+
+    - test_name: test_a_tasks_lifetime_starts_at_its_first_admitted_execution
+      description: A task queued for a while before its first dispatch is admitted reports a lifetime measured from that admission; the queue wait is not counted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The reported start equals the first admission's recorded time, which is later than the task's creation.
+      negative_control: A task admitted at once has its start at its creation's admission.
+      falsifying_mutation: Measuring from the task's creation counts the queue wait and fails the test.
+      allowed_mocks: A pinned clock for the queue wait.
+
+    - test_name: test_supervisor_and_message_chain_turns_are_charged_to_the_initiating_task
+      description: A task starts a supervisor and a message chain between two agents; their turns are recorded under that task's campaign, its workspace, team and organization, with their own roles.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: The initiating task's =per_campaign= row grows by exactly the turns' cost.
+      negative_control: A turn of an unrelated task is not counted in that row.
+      falsifying_mutation: Recording the supervisor's turns under a campaign of their own leaves the initiating task's row short and fails the test.
+      allowed_mocks: A scripted model upstream.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Goals (new "One ledger, upfront refusal, and no budget", items 1-6, except the sentences marked pending); Layered Precedence and Monotonic Tightening item 2 ("Caps only narrow below the organization", its approved part: the Repo layer only narrows, and a human owner acting first-hand raises a top-level organization or fleet dollar budget; "Role and department caps", its two new sentences); Precision and Accounting Rules item 3 ("Subscriptions count", its first sentence); Authority Check and Audit Trail (the first sentence of the human-owner note); Boundary 1 item 3 ("The initiating task", without the role and M11 clauses); The session's gate in its proxy (item 5 from "The Manager's turns count", M12-b (a); item 7 from "A launch that has no proxy to hand its gate to", M12-c (a)); Boundary 2 (new item 4, its approved part); Workspace-Template Circuit Breaker item 6 (the turn gate refuses a tripped workspace's turns)
+      summary: Carries out the operator's answer of 2026-12-26 for spend, only where the text says what the answer, Shared Principle 21's published text or the operator's M12-b and M12-c answers say: every model or compute call (sessions, the Manager's reasoning, supervisor and engine tasks, causal message chains, subscriptions at imputed cost, self-hosted inference) goes into the one ledger, charged only after authentication, attributed to the initiating task and rolled up to workspace, team and organization; a workspace file only narrows caps and a team cap never lifts the organization's; raising a top-level organization or fleet dollar budget needs a human owner acting first-hand; subscriptions count at imputed cost against the hierarchy's caps; a launch no proxy can meter is refused where a cap applies (M12-c (a)); the Manager's turns count against the evaluated task's campaign and ceiling, under the role manager (M12-b (a)); an exhausted cap refuses branch, session, continuation and turn upfront, naming it; lifetimes start at the first execution admission; "no budget" is a configuration that costs next to nothing on every path and refuses nothing for want of a budget, and a launch with no cap is not refused for having no gate.
+      commits: (this change)
+      approval: approved 2026-12-26 by operator (feedback q-20261226T070351-1acd31)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Goals (the header's open points; item 1, item 2 and item 6, their pending sentences, and item 6's whole second paragraph); Layered Precedence and Monotonic Tightening item 2 (opening sentence, "Unpinned values", "Caps only narrow below the organization" beyond its approved part and its pending note, "Modes only count more below the organization" with its open note); the M1 status of the policy routes and the PUT /api/v1/spend/policies row; Precision and Accounting Rules item 3 ("Subscriptions count", its pending note and the account-selection sentence); Authority Check and Audit Trail (the human-owner note beyond its first sentence); Boundary 1 item 3 ("The initiating task", the role and M11 clauses); The session's gate in its proxy (item 8 as a whole, with its notes); Boundary 2 item 4 (its pending part); Workspace-Template Circuit Breaker item 6 (the no-cap skip, the As-built sentence after the turn-gate sentence, the open note on creating a task) and item 7 (no measurement with no cap)
+      summary: Points beyond the answer's words, listed apart: (1) the narrowing of caps extended to the workspace's database layer, the User layer, CLI flags and hard_limit_percent; (2) which configured roles hold the owner role, how acting first-hand is confirmed (with M5-6) and the fleet budget read as the System layer's cap; until then a top-level raise needs a human principal's own sign-in; (3) a workspace setting that makes its own caps weigh metered cost only, needing a mode per cap (until then no such setting applies), and, open, whether the organization may choose quota_only at all; (4) a no-cap session's turn with no usage report is settled at the proxy's estimate; (5) the ledger without a budget: a slow or failing ledger write never fails the call; the proxy delivers usage after the answer; a new cap reaches a running session with the proxy's next answer, within 30 seconds (The session's gate in its proxy item 8). (5a) the front check may count a limit that cannot count the work, taking the lock but never refusing (Goals item 6); (6) decided by the operator on 2026-12-27 (q-20261224T140944-6fe33a): a reached ceiling does not refuse creating a task; its first agent waits. (7) Goals item 1: the supervisor and engine definition, self-hosted pricing by its price table entry and unpriced_model_policy, and that a request refused at authentication writes no ledger entry; (8) Goals item 2 and "The initiating task": the interim WTCB item 3 rule, the M11 time scope of the workspace roll-up, and the role they run as; (9) the no-budget mechanism: no admission call or lock wait, the off-path ledger write after forwarding, the unmetered-launch exception, the front check and its skip (no lock, no breaker measure or record, no rollup read, no breaker row), WTCB items 6 and 7, and the session's gate item 8 as a whole, its no-cap definition included ((5) and (5a) belong here too); (10) "Caps only narrow below the organization": the Team DB layer, raising above only by a more-trusted layer or an override, the owner as a configured role, the System (fleet) reading, the three channels, the check at the write and the System-file exception; "Unpinned values" and the item 2 opening sentence; the M1 status and the PUT row; (11) "Modes only count more below the organization" as a whole; (12) which subscription window and account serve a request are account selection's; (13) Boundary 2 item 4: "exhausted" as the hard threshold, role caps, the 429 budget_exhausted with its fields, the 409 session_paused_by_budget of a paused session, the resume with an approval; (14) WTCB item 6: until M11 and M12 a session admitted before a trip still finishes its turns; (15) Authority Check: a grant and an envelope suffice below a top-level dollar budget, the channels and the owner role, and what is not a top-level budget; (16) wording: "As built," before the proxies' turn-gate sentence of WTCB item 6. The lock and race passages of Boundary 2 item 1, its no-cap lock skip, and a Manager turn's weighing against its task's ceiling come with the starts change, which carries their marks. How a proxy with no admission learns that a cap now applies is settled by § "The proxy keeps a budget" (decision of 2026-12-27).
+      commits: (this change)
+      approval: pending
+
+*** Implementation Details
+    (Populated when milestone work begins.)
+
+*** Key Source Files
+    - =crates/ah-rest-server/src/spend_dispatch.rs= — =session_turn_gate=, =admit_dispatch=
+    - =crates/ah-rest-server/src/workspace_breaker.rs= — =measure=, the capped-workspace refusal
+    - =crates/ah-org-context/src/spend_policy.rs= — layered resolution of the caps
+    - =crates/llm-api-proxy/src/proxy.rs= and =crates/llm-api-proxy/src/mitm.rs= — the session's gate client
+    - =crates/ah-cli/src/agent/start.rs= — the launch and its gate
+
+*** Outstanding Tasks
+    - [ ] Before M15's code starts, its tests are fitted to the operator's decisions of 2026-12-27 (§ "Operator Decisions of 27 December 2026"): caps live in spend files, where no level raises another's cap (test_a_workspace_file_cannot_raise_a_cap); a broken file stops only its own scope with =503 spend_policy_unreadable=, and a =config.toml= that does not parse stops no work on account of spend (test_an_unreadable_configuration_stays_refused_with_no_cap); each level chooses the unit of its subscription caps (test_subscription_turns_count_against_workspace_and_team_caps); the proxy's estimate is kept in its own file, not as a pending entry in the server's ledger (test_a_request_refused_at_authentication_is_not_charged).
+    - [X] Operator question q-20261224T140944-6fe33a: does a reached ceiling refuse creating a task? Answered 2026-12-27 by the operator: the task is created and its first agent waits (§ "Work waits at a reached ceiling").
+    - [X] Operator question q-20261224T135008-815697 (M12-a): how a proxy learns the total it is checked against. Settled by the operator's decision of 2026-12-27 (q-20261226T101027-c36406): the proxy keeps a budget from the server's last answer.
+    - [ ] Decide which configured roles count as the operator for raising the organization's own windows (Spec Changes, pending entry).
+    - [ ] The code follow-up: make the dispatch path, the proxy gate and task creation cost nothing when no cap applies (one no-cap check at the front of the dispatch path; see the Deliverables), with the tests above.
+
+** M16: Caps have files of their own
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M11 M12
+   :END:
+
+   Added 2026-12-29 on the operator's decision of 2026-12-27
+   (q-20261226T094137-54a4ce): "We can put spending caps in a separate
+   configuration file perhaps. If such a file doesn't exist, we operate without
+   caps. If it is broken, we fail closed". Spec:
+   =specs/Spend-Circuit-Breakers.md= § "Caps have a file of their own". The
+   caps and their top-ups are two pieces of one release: this milestone closes
+   with both.
+
+*** Deliverables
+    - [ ] The reader: a level's =spend.toml= is absent, read, or broken; a broken one is named by its key or line, never by a value or a path (items 1 to 4).
+    - [ ] The ledger's scopes =server=, =user= and =repository=, and the level of the cap in every stored key that the caps create, so that the top-ups need no second migration of the same rows (items 1 and 12).
+    - [ ] The caps: each level's caps are weighed against that level's spend, none merged with another's; a department's or role's cap in a server's own file counts for each organization by itself (items 1 and 11).
+    - [ ] A broken file, and a cap left in a settings file, hold the work of that level alone, and the message names =spend.toml= (items 5, 7 and 10).
+    - [ ] The top-ups of a file's cap: an approval raises one level's cap for its window, by a person with authority over that level (item 12).
+    - [ ] A file that disappears (item 8); the sandbox keeps agents from writing a spend file (item 9); =ah config --explain spend= shows each level.
+    - [ ] The upgrade copies the role budgets of the =org= settings and leaves the old rows; the release notes say how to move a cap and how to go back (item 10).
+
+*** Verification
+    - test_name: test_each_levels_spend_file_is_weighed_by_itself
+      description: The system file caps the server at $10 a day and the user file at $50; the organization's settings cap it at $5. Work is refused at $5 by the organization's cap; with that cap removed, at $10 by the server's. The refusal names the level.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the ledger's rows of each level before each refusal, and that a dispatch below every cap is admitted.
+      negative_control: Without any spend file and any stored cap, the same spend refuses nothing.
+      falsifying_mutation: Merging the levels into the smallest cap keeps the first refusal but names the wrong level in the second, and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_a_department_cap_in_the_servers_file_counts_per_organization
+      description: Two organizations each have a team =docs=; the system file caps the department =docs= at $100 a day. One organization's =docs= uses up its $100 and is refused; the other's is admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts both teams' recorded spend, and that the first is at its cap.
+      negative_control: The server's own cap, once reached by both together, refuses both.
+      falsifying_mutation: Summing the slug over all organizations refuses the second team and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_a_broken_spend_file_holds_only_its_own_level
+      description: A repository's broken file refuses new sub-sessions in that repository with =503 spend_policy_unreadable= and holds a new task's first agent; work in another repository goes on. The repaired file counts at the next decision.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts that the task exists and its session is =queued= while the file is broken.
+      negative_control: A missing file holds nothing.
+      falsifying_mutation: Reading a broken file as an absent one admits the sub-session and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+    - test_name: test_role_budgets_hold_on_an_old_and_a_new_server_of_one_database
+      description: A server of the release before and a new one share a database whose =org= settings hold a role budget. The upgrade copies it. Once the budget is used up, both servers refuse the role's next dispatch, and the new one reports no cap in the old place.
+      status: pending
+      file: crates/ah-rest-server/tests/spend_admission_across_servers.rs
+      vacuity_guard: Asserts that the old rows are still there and that both servers admitted the role before the budget was used up.
+      negative_control: A role without a budget is admitted by both.
+      falsifying_mutation: Moving the rows instead of copying them lets the old server admit the role and fails.
+      allowed_mocks: The old server is the reader of the release before over the same database; everything else is real.
+
+    - test_name: test_a_top_up_raises_one_levels_cap_only
+      description: The system file's and the organization's daily cap have both tripped. The refusal names both. An approval for the organization's cap leaves the work refused by the server's; an approval by the owner of a single-user server for the server's cap lets it go on, and the file is unchanged.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the level stored with each approval.
+      negative_control: On a multi-tenant server an approval for the system file's cap is refused and the refusal names the file.
+      falsifying_mutation: Adding a top-up to every level of the window admits the work after the first approval and fails.
+      allowed_mocks: None. Real server, files and SQLite ledger.
+
+*** Implementation Details
+    (Populated when milestone work begins.)
+
+*** Key Source Files
+    - =crates/config-core/src/spend_file.rs= — the reader
+    - =crates/ah-domain-types/src/spend.rs= — =SpendScopeKind=
+    - =crates/ah-local-db/src/spend_ledger.rs= — the scopes, the level in the stored keys
+    - =crates/ah-rest-server/src/spend_dispatch.rs= — =scope_caps=
+    - =crates/ah-rest-server/src/budget_approval.rs= — the top-ups
+
+*** Outstanding Tasks
+    - [ ] Before the release that brings the spend files (item 10): every server of ours is checked for a cap left in a =config.toml= or in the database, and the cap is written into its =spend.toml=. The old key is removed in the switch to that release.

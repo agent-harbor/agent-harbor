@@ -47,7 +47,9 @@ Every refused attempt names APR-REQ6. A refused decision or page opening is
 recorded in the request's audit trail; a refused remote-view connection or
 heartbeat goes to the daemon's audit log (`ah_audit` events
 `novnc_person_credential_refused` and `person_credential_refused`), so a
-retrying viewer cannot grow the request's record.
+retrying viewer cannot grow the request's record. An agent session's
+credential is refused before the daemon looks at the request; that
+refusal is the event `remote_view_refused`.
 
 ## On a hosted deployment: your passkey
 

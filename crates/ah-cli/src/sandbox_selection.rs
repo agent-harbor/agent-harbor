@@ -220,12 +220,28 @@ pub struct SandboxOverrideArgs {
     /// CPU quota and period in microseconds ("400000 100000")
     #[arg(long = "cpu-max", value_name = "QUOTA PERIOD")]
     pub cpu_max: Option<String>,
+
+    /// Internal: the paths of this command line come from a configuration or
+    /// a task, not from the user; set by a program that builds the command
+    #[arg(long = "configured-paths", hide = true)]
+    pub configured_paths: bool,
 }
 
 impl SandboxOverrideArgs {
     /// Whether no override flag was given.
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// The writable and overlay paths that the user named on the command
+    /// line, as given. A path that only the configuration, a profile or the
+    /// environment sets is not among them, and none is when a program filled
+    /// this command line from such a source.
+    pub fn paths_named_by_the_user(&self) -> Vec<PathBuf> {
+        if self.configured_paths {
+            return Vec::new();
+        }
+        self.mount_rw.iter().chain(&self.overlay).cloned().collect()
     }
 
     /// The overrides as profile field overrides, in a fixed order, each
@@ -352,6 +368,9 @@ impl SandboxOverrideArgs {
         }
         if self.no_escape {
             args.push("--no-escape".into());
+        }
+        if self.configured_paths {
+            args.push("--configured-paths".into());
         }
         if let Some(policy) = self.mmap_exec_policy {
             let policy = match policy {

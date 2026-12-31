@@ -875,16 +875,11 @@ fn load_harness_context(ah_lib: &AhLib) -> String {
         }
     }
 
-    // Load the development guide (guides are not directly accessible via AhLib,
-    // so try reading from the ah-lib directory relative to the binary or CWD).
-    let guide_candidates = [PathBuf::from("ah-lib/guides/AI-Development-Guide.md")];
-    for path in &guide_candidates {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            context.push_str(&format!(
-                "\n---\n## File: {}\n\n{content}\n",
-                path.display()
-            ));
-        }
+    // The development guide, from this ah's ah-lib like the workflows above;
+    // never from the working directory, which is the checkout being worked on.
+    const GUIDE: &str = "guides/AI-Development-Guide.md";
+    if let Ok(content) = ah_lib.load_path(GUIDE) {
+        context.push_str(&format!("\n---\n## File: {GUIDE}\n\n{content}\n"));
     }
 
     context
@@ -1148,16 +1143,11 @@ fn run_campaign_heartbeat_via_driver(
     server_url: &str,
     _autonomy_bias: f64,
     _workspace_root: &Path,
-    _ah_lib: &AhLib,
+    ah_lib: &AhLib,
 ) -> anyhow::Result<()> {
-    // Resolve the loop driver path (same logic as `ah implement`).
-    let driver_path = PathBuf::from("packages/loop-driver");
-    if !driver_path.join("dist/cli.js").exists() {
-        anyhow::bail!(
-            "Loop driver not found at packages/loop-driver/dist/cli.js. \
-             Has it been built? (cd packages/loop-driver && npm run build)"
-        );
-    }
+    // This ah's own loop driver, as `ah implement` runs it; never one in the
+    // working directory or above it.
+    let driver_path = crate::implement::loop_driver_dir(ah_lib)?;
 
     // For M4, running the heartbeat means: query the campaign REST server for
     // active sessions and fire a Manager heartbeat decision turn. We delegate
@@ -1166,6 +1156,10 @@ fn run_campaign_heartbeat_via_driver(
     // report what would happen (--dry-run compatible behavior).
     let cli_js = driver_path.join("dist/cli.js");
     let mut cmd = std::process::Command::new("node");
+    // The driver reads its Manager prompts from this ah's ah-lib.
+    if let Some(dir) = crate::exec_cmd::this_ahs_ah_lib(ah_lib) {
+        cmd.env("AH_LIB_DIR", dir);
+    }
     cmd.args([
         &cli_js.display().to_string(),
         "heartbeat",
@@ -1521,6 +1515,31 @@ mod tests {
                 || prompt.contains("milestone")
                 || prompt.contains("## File: workflows/"),
             "prompt should contain workflow template content from harness context"
+        );
+    }
+
+    /// The Manager's harness context comes from this ah's ah-lib. A guide in
+    /// the checkout being worked on, which is also the working directory, is
+    /// not read; naming the checkout's ah-lib with `--ah-lib` reads it.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_managers_harness_context_is_not_the_checkouts() {
+        let checkout = tempfile::tempdir().unwrap();
+        let planted = checkout.path().join("ah-lib/guides/AI-Development-Guide.md");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, "PLANTED GUIDE\n").unwrap();
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_current_dir(checkout.path()).unwrap();
+
+        let shipped = build_transparent_prompt(&AhLib::embedded(), "build a chat app").unwrap();
+        assert!(
+            !shipped.contains("PLANTED GUIDE"),
+            "the checkout's guide reached the Manager"
+        );
+        let given = AhLib::new_quiet(Some(checkout.path().join("ah-lib")), None);
+        assert!(
+            load_harness_context(&given).contains("PLANTED GUIDE"),
+            "the ah-lib the person gave is not read"
         );
     }
 

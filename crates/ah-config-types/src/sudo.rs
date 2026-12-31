@@ -31,9 +31,16 @@
 //! 1. CLI flags (e.g. `--allow-dynamic-sudo`)
 //! 2. Environment variables (e.g. `AH_SUDO_ALLOW_DYNAMIC`)
 //! 3. CLI config file (via `--config`)
-//! 4. Repo-user config / repo config / user config / system config
+//! 4. Configuration of the user, a team, an organization or the system. A
+//!    workspace or repository layer may not set these keys
+//!    (`crate::key_scopes`).
 
 use serde::{Deserialize, Serialize};
+
+/// Set by a server for each session it starts: its settings are the ones the
+/// server decided on (`AH_SUDO_CONFIG_JSON`, or none), and `ah agent start` does
+/// not take `[sudo]` from the configuration.
+pub const SUDO_SETTLED_VAR: &str = "AH_SUDO_SETTLED";
 
 /// Configuration for the per-session sudo broker.
 ///

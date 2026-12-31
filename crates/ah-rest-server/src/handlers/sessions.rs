@@ -4919,6 +4919,15 @@ pub async fn create_session(
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
     crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
+    // A session created here has no contract that records where its sudo
+    // settings came from, so its launch would be refused
+    // (`crate::sudo_authority`).
+    let sudo = request.sandbox.as_ref().and_then(|sandbox| sandbox.sudo.as_ref());
+    if sudo.is_some_and(|sudo| sudo.is_armed()) {
+        return Err(ServerError::Forbidden(
+            "a session request may not allow sudo commands; create a task instead".to_string(),
+        ));
+    }
     // SH-AREQ2: the refusal names the rule broken, never the name sent.
     if let Some(name) = request.name.as_deref() {
         ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {
@@ -12058,7 +12067,7 @@ pub async fn pause_session(
 ///
 /// Continues a `Dormant` session from its canonical history: runs the
 /// production resume continuation recipe (`SessionForker` +
-/// `AgentExecutor::import_session` + per-agent `--resume`/`--session` flags +
+/// the agent's adapter check + per-agent `--resume`/`--session` flags +
 /// snapshot restore) via [`crate::session_delivery::resume_session_continuation`],
 /// materializing a fresh live process adopted under the same session id and
 /// flipping the persisted status to `Running`. Previously this handler only

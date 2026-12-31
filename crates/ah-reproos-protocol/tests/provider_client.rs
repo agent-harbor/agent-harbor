@@ -697,7 +697,7 @@ fn test_reproos_client_reads_context_entries_and_refuses_bad_ones() {
         ),
         ("an unknown key", vec![extra_key], RefusalReason::Malformed),
         (
-            "the order of grant arrays",
+            "the order of the vocabulary",
             vec![
                 plain_entry("context.package:hello"),
                 file_entry("/home/u/a", 1, [2; 32]),

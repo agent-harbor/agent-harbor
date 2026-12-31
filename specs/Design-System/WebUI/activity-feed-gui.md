@@ -999,13 +999,27 @@ anymore as well"
   16.7 ms, p95 32 ms).
   _Check:_ `activity-feed.test.tsx` (a 5,000-event session renders a
   bounded number of rows; a seek lands on its row).
+- **FST-B-58 Search within the session.** Ctrl+F or `/` in the feed opens
+  the search bar of POP-33
+  ([modals-and-popups.md](modals-and-popups.md)). It matches over all of
+  the session's events: the members of collapsed groups and the rows that
+  the current GUI style or verbosity hides count too. Each match has a
+  stable id (the event id and its offset). Moving to a match expands its
+  group and any clamped text that holds the match, scrolls its row into the
+  virtual list's window, and highlights the match with the token. For a
+  hidden row it reveals the hidden run in place, as "Show hidden events
+  here" does (AFP-REQ2); the GUI style does not change. Escape closes the
+  bar and returns focus to the row it came from. "N of M" counts matches, not rows.
+  ☐ Planned:
+  [WBG-M16](../../../milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org).
 - **FST-B-56 No "chat", no prototypes.** The feed is "the activity feed":
   no identifier, class, story title or spec says chat; every class and
   custom property has the `af-` prefix (the GUI style control keeps
   `gsc-`); the prototype frame, renderer registry, the `Prototypes/Feed
 Styles` stories, the timeline's card view (`ActivityTimeline`,
   `ActivityRows`, `HeroCard`, the per-type cards the feed no longer
-  draws, the timeline search overlay, `AgentActivity`) are deleted.
+  draws, the timeline search overlay, `AgentActivity`) are deleted; the
+  feed's search is FST-B-58.
   `withProvenPipeBytes` (FST-B-53) is a stories-only stand-in.
 
 ### 3.14 The pending fork (2026-11-25)

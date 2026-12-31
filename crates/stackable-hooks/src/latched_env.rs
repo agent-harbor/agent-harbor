@@ -210,18 +210,30 @@ fn fate(table: Option<&Table>, armed: bool, entry: &[u8]) -> Fate {
 }
 
 /// Where the bytes of an environment block go: counted first, then written.
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 trait Sink {
     /// One entry, the concatenation of `parts`.
     fn entry(&mut self, parts: &[&[u8]]);
 }
 
 /// Counts the entries and bytes of a block.
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 #[derive(Default)]
 struct Counter {
     entries: usize,
     bytes: usize,
 }
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 impl Sink for Counter {
     fn entry(&mut self, parts: &[&[u8]]) {
         self.entries += 1;
@@ -235,6 +247,10 @@ impl Sink for Counter {
 /// change the process environment in between, so the second pass can be
 /// longer than the first: the writer never goes past what was measured, and
 /// says so in `overflowed` instead (the block is then discarded).
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 struct Writer {
     pointers: *mut *mut libc::c_char,
     strings: *mut u8,
@@ -246,6 +262,10 @@ struct Writer {
     overflowed: bool,
 }
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 impl Sink for Writer {
     fn entry(&mut self, parts: &[&[u8]]) {
         let len = parts.iter().map(|part| part.len()).sum::<usize>() + 1;
@@ -271,7 +291,131 @@ impl Sink for Writer {
 
 /// The most pieces the injection entry is built from: the name, `=`, the
 /// caller's value, and a separator and a path for each propagated library.
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 const MAX_INJECTION_PARTS: usize = 64;
+
+/// Where the bytes of an environment block go: counted first, then written.
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+trait Sink {
+    /// Start a new environment entry.
+    fn begin_entry(&mut self);
+    /// Append `part` to the current environment entry.
+    fn write_part(&mut self, part: &[u8]);
+    /// Finish the current environment entry with its NUL terminator.
+    fn end_entry(&mut self);
+
+    /// One entry, the concatenation of `parts`.
+    fn entry(&mut self, parts: &[&[u8]]) {
+        self.begin_entry();
+        for part in parts {
+            self.write_part(part);
+        }
+        self.end_entry();
+    }
+}
+
+/// Counts the entries and bytes of a block.
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+#[derive(Default)]
+struct Counter {
+    entries: usize,
+    bytes: usize,
+}
+
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+impl Sink for Counter {
+    fn begin_entry(&mut self) {
+        self.entries += 1;
+    }
+
+    fn write_part(&mut self, part: &[u8]) {
+        self.bytes += part.len();
+    }
+
+    fn end_entry(&mut self) {
+        self.bytes += 1;
+    }
+}
+
+/// Writes entries into a mapped block of the size [`Counter`] measured.
+///
+/// The two passes read the caller's environment twice, and another thread may
+/// change the process environment in between, so the second pass can be
+/// longer than the first: the writer never goes past what was measured, and
+/// says so in `overflowed` instead (the block is then discarded).
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+struct Writer {
+    pointers: *mut *mut libc::c_char,
+    strings: *mut u8,
+    entries: usize,
+    used: usize,
+    entry_start: usize,
+    /// What [`Counter`] measured: the entries and string bytes mapped.
+    max_entries: usize,
+    capacity: usize,
+    overflowed: bool,
+}
+
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+impl Sink for Writer {
+    fn begin_entry(&mut self) {
+        if self.overflowed || self.entries >= self.max_entries {
+            self.overflowed = true;
+            return;
+        }
+        self.entry_start = self.used;
+    }
+
+    fn write_part(&mut self, part: &[u8]) {
+        if self.overflowed || self.used + part.len() > self.capacity {
+            self.overflowed = true;
+            return;
+        }
+        if !part.is_empty() {
+            // SAFETY: bounds checked against `self.capacity` above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    part.as_ptr(),
+                    self.strings.add(self.used),
+                    part.len(),
+                );
+            }
+            self.used += part.len();
+        }
+    }
+
+    fn end_entry(&mut self) {
+        if self.overflowed || self.used + 1 > self.capacity {
+            self.overflowed = true;
+            return;
+        }
+        // SAFETY: bounds checked against `self.max_entries` and `self.capacity`.
+        unsafe {
+            *self.strings.add(self.used) = 0;
+            *self.pointers.add(self.entries) = self.strings.add(self.entry_start).cast();
+        }
+        self.used += 1;
+        self.entries += 1;
+    }
+}
 
 /// Whether `byte` separates entries of the injection variable as the loader
 /// reads it: glibc's `ld.so` splits `LD_PRELOAD` on colons and spaces
@@ -338,6 +482,10 @@ struct BlockHeader {
 const BLOCK_MAGIC: usize = 0x5348_4b45_4e56_0001; // "SHKENV" v1
 
 /// The pieces a child environment is built from.
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 pub struct EnvBuilder<'a> {
     /// The caller's entries (an empty slice for an empty or NULL `envp`).
     pub source: &'a [*const libc::c_char],
@@ -356,6 +504,10 @@ pub struct EnvBuilder<'a> {
     pub same_library: fn(&[u8], &[u8]) -> bool,
 }
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+))]
 impl EnvBuilder<'_> {
     /// Emit the child's environment into `sink`.
     fn emit(&self, sink: &mut dyn Sink) {
@@ -487,6 +639,406 @@ impl EnvBuilder<'_> {
     }
 }
 
+/// Callback that yields each propagated library path slice without allocating.
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+pub type LibraryVisitor<'a> = &'a dyn Fn(&mut dyn FnMut(&[u8]));
+
+/// Predicate selecting entries in the injection variable that name this
+/// library (or another loaded copy of the same library).
+#[cfg(all(any(target_os = "macos", target_os = "ios"), ah_shim_own_strip_macos))]
+pub type OwnLibraryMatcher<'a> = &'a dyn Fn(&[u8]) -> bool;
+
+/// How [`EnvBuilder`] constructs the injection variable (`LD_PRELOAD` /
+/// `DYLD_INSERT_LIBRARIES`) directly into the mapped environment block without
+/// fixed-size stack buffers or heap allocations.
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+pub enum InjectionPlan<'a> {
+    /// Preserve the caller's existing value byte-for-byte and append each
+    /// library yielded by `visit` that is not already present.
+    Merge { visit: LibraryVisitor<'a> },
+    /// Remove only this library's own entry (when `Some`), preserve all
+    /// remaining entries without truncation, and append each library yielded
+    /// by `visit_extra` that is not already present. When `strip_own` is
+    /// `None`, preserves the caller's existing entries intact (fail closed).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    StripOwnAndMerge {
+        strip_own: Option<&'a [u8]>,
+        visit_extra: LibraryVisitor<'a>,
+    },
+    /// Remove only entries matching `is_own` (when `Some`), preserve all
+    /// remaining entries without truncation, and append each library yielded
+    /// by `visit_extra` that is not already present. When `is_own` is `None`,
+    /// preserves the caller's existing entries intact (fail closed).
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), ah_shim_own_strip_macos))]
+    StripOwnAndMerge {
+        is_own: Option<OwnLibraryMatcher<'a>>,
+        visit_extra: LibraryVisitor<'a>,
+    },
+}
+
+/// The pieces a child environment is built from.
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+pub struct EnvBuilder<'a> {
+    /// The caller's entries (an empty slice for an empty or NULL `envp`).
+    pub source: &'a [*const libc::c_char],
+    /// The injection variable's name (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`).
+    pub inject_var: &'a [u8],
+    /// The separator of the injection variable's list.
+    pub separator: u8,
+    /// Streaming plan for building the injection variable.
+    pub injection: InjectionPlan<'a>,
+    /// Whether a caller's injection entry that is not a library's path is
+    /// another path to it (the same file); such a library is not named twice.
+    pub same_library: fn(&[u8], &[u8]) -> bool,
+}
+
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "ios"),
+    not(ah_shim_own_strip_macos)
+)))]
+impl EnvBuilder<'_> {
+    /// Emit the child's environment into `sink`.
+    fn emit(&self, sink: &mut dyn Sink) {
+        let table = table();
+        let armed = armed();
+        // The injection variable keeps the caller's position (it is emitted
+        // where the caller had it, once), or goes last when the caller had none.
+        let mut injected = false;
+        for &raw in self.source {
+            // SAFETY: the caller's envp holds valid C strings.
+            let entry = unsafe { CStr::from_ptr(raw) }.to_bytes();
+            if entry_name(entry) == self.inject_var {
+                if !injected {
+                    self.emit_injection(sink, Some(entry_value(entry)));
+                    injected = true;
+                }
+                continue;
+            }
+            if fate(table, armed, entry) == Fate::Keep {
+                sink.entry(&[entry]);
+            }
+        }
+        if let Some(table) = table {
+            for group in table.groups.iter().filter(|group| group.armed) {
+                for var in group.vars.iter() {
+                    if let Some(entry) = var.entry.as_deref() {
+                        sink.entry(&[entry]);
+                    }
+                }
+            }
+            for var in &table.overridable {
+                let Some(latched) = var.entry.as_deref() else {
+                    continue;
+                };
+                if var.value().is_some_and(|value| value.is_empty()) {
+                    continue;
+                }
+                let caller_has_value = self.source.iter().any(|&raw| {
+                    // SAFETY: as above.
+                    let entry = unsafe { CStr::from_ptr(raw) }.to_bytes();
+                    entry_name(entry) == &*var.name && !entry_value(entry).is_empty()
+                });
+                if !caller_has_value {
+                    sink.entry(&[latched]);
+                }
+            }
+        }
+        if !injected {
+            self.emit_injection(sink, None);
+        }
+    }
+
+    /// Whether `visit` yields a library equal to `candidate` at any index `< before_index`.
+    fn visited_earlier(
+        visit: LibraryVisitor<'_>,
+        before_index: usize,
+        candidate: &[u8],
+        same_library: fn(&[u8], &[u8]) -> bool,
+    ) -> bool {
+        let mut seen = false;
+        let mut idx = 0usize;
+        visit(&mut |prev| {
+            if idx < before_index
+                && !seen
+                && !prev.is_empty()
+                && (prev == candidate || same_library(prev, candidate))
+            {
+                seen = true;
+            }
+            idx += 1;
+        });
+        seen
+    }
+
+    /// Stream the injection variable directly into `sink` without fixed-size
+    /// stack byte buffers or heap allocations.
+    fn emit_injection(&self, sink: &mut dyn Sink, caller: Option<&[u8]>) {
+        let sep = self.separator;
+        let sep_slice = core::slice::from_ref(&self.separator);
+        let same_library = self.same_library;
+
+        match self.injection {
+            InjectionPlan::Merge { visit } => {
+                let existing = caller.unwrap_or_default();
+                let mut any_extra = false;
+                visit(&mut |lib| {
+                    if !lib.is_empty() {
+                        any_extra = true;
+                    }
+                });
+                if caller.is_none() && !any_extra {
+                    return;
+                }
+                sink.begin_entry();
+                sink.write_part(self.inject_var);
+                sink.write_part(b"=");
+                sink.write_part(existing);
+                let mut ends_open =
+                    existing.last().is_some_and(|byte| !is_injection_separator(*byte, sep));
+                let mut idx = 0usize;
+                visit(&mut |lib| {
+                    let current_idx = idx;
+                    idx += 1;
+                    if lib.is_empty() {
+                        return;
+                    }
+                    let in_existing = existing
+                        .split(|byte| is_injection_separator(*byte, sep))
+                        .filter(|entry| !entry.is_empty())
+                        .any(|entry| entry == lib || same_library(entry, lib));
+                    if in_existing || Self::visited_earlier(visit, current_idx, lib, same_library) {
+                        return;
+                    }
+                    if ends_open {
+                        sink.write_part(sep_slice);
+                    }
+                    sink.write_part(lib);
+                    ends_open = true;
+                });
+                sink.end_entry();
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            InjectionPlan::StripOwnAndMerge {
+                strip_own,
+                visit_extra,
+            } => {
+                let is_stripped = |entry: &[u8]| -> bool {
+                    strip_own.is_some_and(|own| entry == own || same_library(entry, own))
+                };
+                let caller_has_kept = caller.is_some_and(|raw| {
+                    if strip_own.is_none() {
+                        !raw.is_empty()
+                    } else {
+                        raw.split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty())
+                            .any(|entry| !is_stripped(entry))
+                    }
+                });
+                let mut extra_has_any = false;
+                visit_extra(&mut |lib| {
+                    if !lib.is_empty() {
+                        extra_has_any = true;
+                    }
+                });
+                if !caller_has_kept && !extra_has_any {
+                    return;
+                }
+
+                sink.begin_entry();
+                sink.write_part(self.inject_var);
+                sink.write_part(b"=");
+                let mut ends_open = false;
+
+                if let Some(raw) = caller {
+                    if strip_own.is_none() {
+                        sink.write_part(raw);
+                        ends_open =
+                            raw.last().is_some_and(|byte| !is_injection_separator(*byte, sep));
+                    } else {
+                        for entry in raw
+                            .split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty())
+                        {
+                            if is_stripped(entry) {
+                                continue;
+                            }
+                            if ends_open {
+                                sink.write_part(sep_slice);
+                            }
+                            sink.write_part(entry);
+                            ends_open = true;
+                        }
+                    }
+                }
+
+                let mut idx = 0usize;
+                visit_extra(&mut |lib| {
+                    let current_idx = idx;
+                    idx += 1;
+                    if lib.is_empty() {
+                        return;
+                    }
+                    let in_kept_caller = caller.is_some_and(|raw| {
+                        raw.split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty() && !is_stripped(entry))
+                            .any(|entry| entry == lib || same_library(entry, lib))
+                    });
+                    if in_kept_caller
+                        || Self::visited_earlier(visit_extra, current_idx, lib, same_library)
+                    {
+                        return;
+                    }
+                    if ends_open {
+                        sink.write_part(sep_slice);
+                    }
+                    sink.write_part(lib);
+                    ends_open = true;
+                });
+                sink.end_entry();
+            }
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), ah_shim_own_strip_macos))]
+            InjectionPlan::StripOwnAndMerge {
+                is_own,
+                visit_extra,
+            } => {
+                let is_stripped = |entry: &[u8]| -> bool { is_own.is_some_and(|m| m(entry)) };
+                let caller_has_kept = caller.is_some_and(|raw| {
+                    if is_own.is_none() {
+                        !raw.is_empty()
+                    } else {
+                        raw.split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty())
+                            .any(|entry| !is_stripped(entry))
+                    }
+                });
+                let mut extra_has_any = false;
+                visit_extra(&mut |lib| {
+                    if !lib.is_empty() {
+                        extra_has_any = true;
+                    }
+                });
+                if !caller_has_kept && !extra_has_any {
+                    return;
+                }
+
+                sink.begin_entry();
+                sink.write_part(self.inject_var);
+                sink.write_part(b"=");
+                let mut ends_open = false;
+
+                if let Some(raw) = caller {
+                    if is_own.is_none() {
+                        sink.write_part(raw);
+                        ends_open =
+                            raw.last().is_some_and(|byte| !is_injection_separator(*byte, sep));
+                    } else {
+                        for entry in raw
+                            .split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty())
+                        {
+                            if is_stripped(entry) {
+                                continue;
+                            }
+                            if ends_open {
+                                sink.write_part(sep_slice);
+                            }
+                            sink.write_part(entry);
+                            ends_open = true;
+                        }
+                    }
+                }
+
+                let mut idx = 0usize;
+                visit_extra(&mut |lib| {
+                    let current_idx = idx;
+                    idx += 1;
+                    if lib.is_empty() {
+                        return;
+                    }
+                    let in_kept_caller = caller.is_some_and(|raw| {
+                        raw.split(|byte| is_injection_separator(*byte, sep))
+                            .filter(|entry| !entry.is_empty() && !is_stripped(entry))
+                            .any(|entry| entry == lib || same_library(entry, lib))
+                    });
+                    if in_kept_caller
+                        || Self::visited_earlier(visit_extra, current_idx, lib, same_library)
+                    {
+                        return;
+                    }
+                    if ends_open {
+                        sink.write_part(sep_slice);
+                    }
+                    sink.write_part(lib);
+                    ends_open = true;
+                });
+                sink.end_entry();
+            }
+        }
+    }
+
+    /// Build the block. Returns a NULL-terminated `envp` in a mapped block,
+    /// or NULL when it could not be built: the mapping failed, or the
+    /// environment grew between the measuring and the writing pass. A caller
+    /// in an armed process must then refuse the exec (see
+    /// `auto_propagation::rebuild_required`); one in an unarmed process
+    /// passes its own environment unchanged.
+    ///
+    /// # Safety
+    ///
+    /// `source` must hold valid C strings. Release the result with
+    /// [`release`].
+    pub unsafe fn build(&self) -> *mut *mut libc::c_char {
+        let mut counter = Counter::default();
+        self.emit(&mut counter);
+        let header = core::mem::size_of::<BlockHeader>();
+        let pointers = (counter.entries + 1) * core::mem::size_of::<*mut libc::c_char>();
+        let len = header + pointers + counter.bytes;
+        let base = libc::mmap(
+            core::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if base == libc::MAP_FAILED {
+            return core::ptr::null_mut();
+        }
+        let base = base.cast::<u8>();
+        base.cast::<BlockHeader>().write(BlockHeader {
+            magic: BLOCK_MAGIC,
+            len,
+        });
+        let envp = base.add(header).cast::<*mut libc::c_char>();
+        let mut writer = Writer {
+            pointers: envp,
+            strings: base.add(header + pointers),
+            entries: 0,
+            used: 0,
+            entry_start: 0,
+            max_entries: counter.entries,
+            capacity: counter.bytes,
+            overflowed: false,
+        };
+        self.emit(&mut writer);
+        if writer.overflowed {
+            libc::munmap(base.cast(), len);
+            return core::ptr::null_mut();
+        }
+        *envp.add(writer.entries) = core::ptr::null_mut();
+        envp
+    }
+}
+
 /// Release a block made by [`EnvBuilder::build`].
 ///
 /// # Safety
@@ -532,12 +1084,38 @@ mod tests {
         let previous = TABLE.swap(Box::into_raw(Box::new(table)), Ordering::AcqRel);
         let owned: Vec<CString> = source.iter().map(|s| CString::new(*s).unwrap()).collect();
         let pointers: Vec<*const libc::c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        #[cfg(all(
+            any(target_os = "macos", target_os = "ios"),
+            not(ah_shim_own_strip_macos)
+        ))]
         let builder = EnvBuilder {
             source: &pointers,
             inject_var: b"LD_PRELOAD",
             separator: b':',
             libraries: libraries.map(str::as_bytes),
             inject_replacement: None,
+            same_library: |_, _| false,
+        };
+        #[cfg(not(all(
+            any(target_os = "macos", target_os = "ios"),
+            not(ah_shim_own_strip_macos)
+        )))]
+        let visit = |emit: &mut dyn FnMut(&[u8])| {
+            if let Some(libs) = libraries {
+                for part in libs.as_bytes().split(|b| *b == b':').filter(|p| !p.is_empty()) {
+                    emit(part);
+                }
+            }
+        };
+        #[cfg(not(all(
+            any(target_os = "macos", target_os = "ios"),
+            not(ah_shim_own_strip_macos)
+        )))]
+        let builder = EnvBuilder {
+            source: &pointers,
+            inject_var: b"LD_PRELOAD",
+            separator: b':',
+            injection: InjectionPlan::Merge { visit: &visit },
             same_library: |_, _| false,
         };
         let envp = unsafe { builder.build() };

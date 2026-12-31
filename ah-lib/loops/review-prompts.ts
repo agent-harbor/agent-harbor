@@ -17,9 +17,8 @@
  * session prompt and must never begin with `---`.
  *
  * Every asset resolves through `readAhLibAsset` / `ahLibCandidates`
- * (`./utils.ts`), i.e. the same `AH_LIB_OVERLAY_DIR` → repo-local
- * `.ah/ah-lib-overlay` → `AH_LIB_DIR` → checkout order the Rust `AhLib` loader
- * used, so a partial overlay overrides only what it ships.
+ * (`./utils.ts`), i.e. the same overlay → base order the Rust `AhLib` loader
+ * uses, so a partial overlay overrides only what it ships.
  */
 
 import * as fs from 'fs';
@@ -397,8 +396,9 @@ export function allReviewerNames(): string[] {
  * The project's own review instructions, as a prompt section, or `undefined`.
  *
  * Read from the optional `review-agents/fragments/Project-Instructions.md`
- * asset, which a repository ships in its overlay (`.ah/ah-lib-overlay/`) —
+ * asset, which a repository may ship in an overlay (`.ah/ah-lib-overlay/`) —
  * built-in prompts stay project-agnostic and project conventions live there.
+ * That overlay is used only when the person names it (`--ah-lib-overlay`).
  * An absent fragment and a blank one both mean "no section"; a fragment that
  * exists but cannot be read is an error, because silently reviewing without
  * the project's rules is worse than not reviewing.

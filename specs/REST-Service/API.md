@@ -1379,7 +1379,8 @@ Notes:
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
     - `"static"`: Read-only with blacklists, no interactive gating
   - `allow-network`: Enable internet egress via slirp4netns
-    - `false` (default): Loopback-only networking
+    - Omitted: the profile's value, which is on for `local` ([the operator's decision of 2026-12-04](../Sandbox-Profiles.md#the-default-sandbox-has-the-internet-on); ☐ the code still has `false`)
+    - `false`: Loopback-only networking
     - `true`: Outbound internet access enabled
   - `containers`: Allow rootless containers inside the sandbox
     - `true` (default): Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories. Agents commonly need containers (e.g. to run dev environments or build containers), so this is permissive by default.
@@ -3668,6 +3669,47 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   reasoning rather than what it said.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
+- ☐ `familiar` and `executiveSummary` (FM9, 2026-12-21): whether the caller
+  still remembers the item's session
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](../Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+  `familiar` is `true` when the caller's last interaction with the session
+  is within `inbox.familiarity-window` of the server clock's now, and `false`
+  otherwise, including a session the caller never interacted with. It is
+  present on every item of a session this server holds, and absent on an
+  item with no session and on a server that predates it; a merged fleet
+  item carries its owning server's value. `executiveSummary` is
+  `{"text", "updatedAt"}`, present only on an item whose `familiar` is
+  `false` and whose session has a summary: its task's plan
+  `:executive_summary:` as the loop driver last wrote it to
+  `.ah/loop-state/loop-state.json`, with the time that file was written
+  (`updatedAt` is absent when the filesystem reports none). A hosted server,
+  which does not read task workspaces, sends no summary.
+  The session's stored summary
+  ([CLI/session.md → ah session status](../CLI/session.md#ah-session-status))
+  takes its place for a session without a plan once that record exists. A
+  familiar item carries no summary. The caller is the user the request
+  authenticates as, or the operator of a single-user server who names none,
+  as for the inbox cursors. The server records a last interaction for
+  (caller, session) at each of:
+  - a message or answer the user sends to the session (the routes the
+    Manager consent guard wraps as the user's send: a prompt, terminal
+    input, an inbox answer or approval, a feedback response), once the
+    session got it, or the machine that runs a direct session was handed it
+    (`202 relayed`): a send that fails or is refused (`accepted: false`)
+    records nothing;
+  - a viewing heartbeat with `?attach=true` (§ Viewing heartbeat): a
+    terminal attached to the session;
+  - a viewing heartbeat that continues a run of heartbeats for the session,
+    each within 60 s of the one before, that began at least
+    `inbox.familiarity-dwell` earlier: the session's page in the foreground
+    that long.
+
+  A Manager's or an agent's credential records nothing at any of them.
+
+  The facts are kept in the server's memory: a restart forgets them, and
+  every session is unfamiliar until its next interaction, which errs toward
+  showing the summary.
+
 - `managerComposing`: a Manager is composing an answer for the item now
   (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
@@ -4398,6 +4440,12 @@ about 60 seconds after the last heartbeat.
   timeline.
 - The hold lasts 60 s after the last heartbeat, and a surface sends one every
   20 s while the item is visible (operator decision, 2026-11-11).
+- ☐ The heartbeat is also how the server learns the operator's last
+  interaction with the session (FM9, 2026-12-21; § Inbox, `familiar`): a run
+  of heartbeats lasting `inbox.familiarity-dwell` records one, and
+  `?attach=true`, which `ah session attach` sends while its terminal is
+  attached, records one at once. Other surfaces send no query. The query
+  changes nothing about the hold.
 
 #### Proposals (write-gated connector tool calls)
 
@@ -5742,6 +5790,8 @@ them identically:
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
   - ☐ Proposed (ANC-REQ3, 2026-12-01): `standingDigest`: `{"id", "kind": "standingDigest", "sessionId", "digest": {"label", "tokenName", "unacknowledged", "notificationId"}}` — the condition of a responsibility's one standing entry in the queue of the session holding it, "`unacknowledged` unacknowledged digests for `label`" ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-REQ3). The server sends it whenever a digest addressed to the responsibility is published or acknowledged, and for every bound responsibility on each new stream of the origin, so a line lost while the origin was away is restated. The origin writes the entry for a session it uploads to this server only (the rule of `prompt`; any other is answered `404` `{"code": "session_not_found"}`), composing its text from the checked fields: it appends the entry, replaces it when the count changed, leaves it when it says the same, and retracts it at `0`. It answers `{"status": 200, "body": {"outcome", "eventId"}}`, `422` for a field that fails its check. Nothing is reported to the server as delivered: the digests stay `pending` there.
+
+  Every kind that names a session is answered only for a session this machine sends to this server (one it uploads under a catalog entry naming this server, by any of that server's addresses). For any other session the reads (`diff`, `logs`, `participants`, `fsSnapshots`, `files`, `fileMetadata`, `fileContent`, `fileDiff`) and the writes are answered `404 session_not_found`, except `sessionDeleted`, which is answered `204` with nothing deleted, and `attach` is answered with one `AttachErr` whose code is `session_not_found`: nothing is read, attached, delivered or deleted, and the answer does not say whether the session exists on that machine. A session the machine sends to another server is not this one's to read or drive.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 

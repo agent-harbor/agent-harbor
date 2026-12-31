@@ -1007,6 +1007,40 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
     )
 }
 
+/// Middleware of a router that serves people and not agent sessions: a request
+/// that presents an agent's credential ([`presents_agent_credential`]) is
+/// answered `403`, whatever authentication the deployment configured, and the
+/// refusal is written to the audit log. So is a `Bearer` token that names a
+/// Manager session ([`crate::auth::AuthConfig::manager_session_claim`]): it is a
+/// REST credential by its scheme, and an agent's by its signed claim.
+pub(crate) async fn refuse_agent_credential(
+    State(auth_config): State<crate::auth::AuthConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let authorization =
+        req.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
+    let manager_session = auth_config.manager_session_claim(authorization);
+    let credential = if presents_agent_credential(req.headers()) {
+        "agent_token"
+    } else if manager_session.is_some() {
+        "manager_token"
+    } else {
+        return next.run(req).await;
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "remote_view_refused",
+        method = %req.method(),
+        path = %req.uri().path(),
+        credential,
+        manager_session = manager_session.as_deref(),
+        "refused an agent session's credential on a remote view"
+    );
+    ServerError::Forbidden("an agent session's credential does not open a remote view".to_string())
+        .into_response()
+}
+
 /// Whether the request presents a person's UI credential: an `AhUiToken`
 /// or the WebUI's session cookie. A page does not act as a Manager's
 /// scheduler, so the routes reserved to one refuse it
@@ -2604,13 +2638,21 @@ pub async fn session_listener_gate(
     req: Request,
     next: Next,
 ) -> Response {
+    let log_refusal = |path: &str, reason: &str| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "session_listener_refused",
+            path = %path,
+            reason = %reason,
+            "refused a request on the session listener"
+        );
+    };
     let refusal = match presented_credential(req.headers()) {
         Presented::SessionToken(token) => {
             if !session_token_route(req.method(), req.uri().path()) {
-                return ServerError::Forbidden(
-                    "a session capability token is accepted only on data endpoints".to_string(),
-                )
-                .into_response();
+                let refusal = "a session capability token is accepted only on data endpoints";
+                log_refusal(req.uri().path(), refusal);
+                return ServerError::Forbidden(refusal.to_string()).into_response();
             }
             match issuer.validate_session_capability(token) {
                 Ok(_) => return next.run(req).await,
@@ -2624,13 +2666,7 @@ pub async fn session_listener_gate(
         _ => "the daemon's session listener accepts only session capability and SDK tokens"
             .to_string(),
     };
-    tracing::warn!(
-        target: "ah_audit",
-        event = "session_listener_refused",
-        path = %req.uri().path(),
-        reason = %refusal,
-        "refused a request on the session listener"
-    );
+    log_refusal(req.uri().path(), &refusal);
     let mut response = ServerError::DataAuthRequired(refusal).into_response();
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,

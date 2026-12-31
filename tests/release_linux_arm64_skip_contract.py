@@ -133,7 +133,7 @@ def walk(node: ast.AST, values: dict[str, str]) -> str | bool:
         if node.func.id in ("always",) and not node.args:
             return True
         if node.func.id == "cancelled" and not node.args:
-            return False
+            return values.get("cancelled()", "") == "true"
         if node.func.id == "success" and not node.args:
             return all(v == "success" for k, v in values.items() if k.endswith(".result"))
         if node.func.id == "startsWith" and len(node.args) == 2:
@@ -153,7 +153,7 @@ def holds(condition: str, context: dict[str, str]) -> bool:
         if path not in context:
             raise ValueError(f"the test gives no value for {path!r}")
         values[placeholder] = context[path]
-    values.update({path: value for path, value in context.items() if path.endswith(".result")})
+    values.update({path: value for path, value in context.items() if path.endswith(".result") or path == "cancelled()"})
     return bool(walk(ast.parse(source, mode="eval"), values))
 
 

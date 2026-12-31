@@ -371,6 +371,50 @@ pub fn store_dir_for(name: &str) -> Option<PathBuf> {
     DirExtensionStore::new(extensions_store_roots()).extra_dir(name)
 }
 
+/// The manifest of the Extension `name` as the local store holds it:
+/// `Ok(None)` only when no manifest file is there, `Err` when one is there and
+/// does not load, or when whether one is there cannot be read.
+pub fn load_installed_manifest(
+    name: &str,
+) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> {
+    load_installed_manifest_in(&extensions_store_roots(), name)
+}
+
+/// How a caller reads an Extension's installed manifest, as
+/// [`load_installed_manifest`] does outside tests: `Ok(None)` when the store
+/// does not hold the Extension, `Err` when its manifest is there and does not
+/// load.
+pub type InstalledManifestReader<'a> =
+    dyn Fn(&str) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> + Sync + 'a;
+
+/// [`load_installed_manifest`] over the store `roots`, searched in order with
+/// the manifest names [`store_dir_for`] accepts. A manifest path whose
+/// existence cannot be read (any error but "not found") is an error, so a
+/// failing read never reads as an Extension that is not there.
+fn load_installed_manifest_in(
+    roots: &[PathBuf],
+    name: &str,
+) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> {
+    for root in roots {
+        let dir = root.join(name);
+        for manifest in ah_config_types::extensions::MANIFEST_FILENAMES.iter() {
+            let path = dir.join(manifest);
+            match path.try_exists() {
+                Ok(false) => {}
+                Ok(true) => return load_extension(&dir).map(|loaded| Some(loaded.manifest)),
+                Err(source) => return Err(crate::ExtensionError::Io { path, source }),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The manifest of the Extension `name` as the local store holds it, if it is
+/// there and loads.
+pub fn installed_manifest(name: &str) -> Option<crate::ExtensionManifest> {
+    load_installed_manifest(name).ok().flatten()
+}
+
 /// Load and summarize an installed Extension's manifest.
 pub fn extension_info(name: &str) -> Result<ExtensionInfoData> {
     let dir = store_dir_for(name).ok_or_else(|| {
@@ -934,6 +978,28 @@ pub use installed_extensions as list_installed;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No manifest file is `Ok(None)`. A manifest path whose existence cannot
+    /// be read is an error: here `<root>/toy` is a plain file, so reading
+    /// `<root>/toy/extension.toml` fails with "not a directory", not "not
+    /// found".
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_manifest_path_is_an_error_not_an_absent_extension() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let roots = [root.path().to_path_buf()];
+        assert!(matches!(
+            super::load_installed_manifest_in(&roots, "toy"),
+            Ok(None)
+        ));
+
+        std::fs::write(root.path().join("toy"), "a file, not a folder").expect("write");
+        let read = super::load_installed_manifest_in(&roots, "toy");
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::Io { .. })),
+            "{read:?}"
+        );
+    }
 
     /// Self-Hosted-Fleet M9: `ah extensions add/remove` edit `[extensions] default`
     /// as a format-preserving patch through the compare-and-swap writer.

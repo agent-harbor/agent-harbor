@@ -151,6 +151,7 @@ pub mod manager_event_forks;
 pub mod manager_fresh_spawn;
 pub mod manager_proxy_fed;
 pub mod manager_session;
+pub mod manager_turn_router;
 pub mod matrix_inbound;
 pub mod middleware;
 pub mod milestone_parser;
@@ -260,6 +261,7 @@ pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod sudo_authority;
 pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor

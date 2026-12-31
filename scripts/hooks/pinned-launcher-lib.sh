@@ -18,7 +18,10 @@
 #   * The CLOSURE ROWS live in this repository at
 #     hook-launchers/<template name>.closures: one row per line,
 #     `<system> <framework version> <absolute store path> <sha256>`, single
-#     spaces, the sha256 of the launcher as written. Empty and `#` lines are
+#     spaces. The sha256 is that of the launcher with its configuration line
+#     left as the placeholder, so one row serves every configuration path the
+#     template lists; in the rows of agent-harbor-prek-v1 it is that of the
+#     launcher as written (ah_launcher_row_sha256). Empty and `#` lines are
 #     ignored; any other malformed line, or two rows for one system and store
 #     path, rejects the whole file. Rows are append-only.
 #   * A checker never reads the rows from the tree it checks: it reads the
@@ -35,10 +38,14 @@
 # Requires bash, cmp, sed, grep, tr, wc, and sha256sum or shasum.
 
 # The template's listed name and sha256 (with both placeholders), and the
-# configuration paths it may declare, space-separated. Proposed for the facet
+# configuration paths it may declare, space-separated. In the facet
 # composition's list of launcher templates.
-readonly AH_LAUNCHER_TEMPLATE_NAME=agent-harbor-prek-v1
-readonly AH_LAUNCHER_TEMPLATE_SHA256=65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de
+readonly AH_LAUNCHER_TEMPLATE_NAME=agent-harbor-prek-v2
+readonly AH_LAUNCHER_TEMPLATE_SHA256=0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943
+# The earlier listed template, `<name>=<sha256>`: older checkouts still write it
+# (one hooks directory can be shared by both), so a checker accepts it, from its
+# own rows. It is never written here.
+readonly AH_LAUNCHER_OLDER_TEMPLATE=agent-harbor-prek-v1=65e6177f7c15577dfb96ae0628d3e0ae82f8bbf2ee56e3ab1305d8ed13a8a9de
 readonly AH_LAUNCHER_CONFIG_PATHS=".pre-commit-config.yaml"
 
 # The template's two per-install lines, as the template holds them.
@@ -96,7 +103,26 @@ ah_launcher_state_dir() {
   printf '%s/agent-harbor\n' "${XDG_STATE_HOME:-$HOME/.local/state}"
 }
 ah_launcher_rows_copy() {
-  printf '%s/hook-launchers/%s.closures\n' "$(ah_launcher_state_dir)" "$AH_LAUNCHER_TEMPLATE_NAME"
+  printf '%s/hook-launchers/%s.closures\n' "$(ah_launcher_state_dir)" "${1:-$AH_LAUNCHER_TEMPLATE_NAME}"
+}
+
+# The listed sha256 of the template named $1; fails for any other name.
+ah_launcher_template_sha256() {
+  case "$1" in
+  "$AH_LAUNCHER_TEMPLATE_NAME") printf '%s\n' "$AH_LAUNCHER_TEMPLATE_SHA256" ;;
+  "${AH_LAUNCHER_OLDER_TEMPLATE%%=*}") printf '%s\n' "${AH_LAUNCHER_OLDER_TEMPLATE#*=}" ;;
+  *) return 1 ;;
+  esac
+}
+
+# The name of the listed template that launcher file $1 says it was written
+# from (its line 3, which no substitution changes); fails for any other file.
+ah_launcher_template_of() {
+  local line name
+  line="$(sed -n 3p "$1" 2>/dev/null)" || return 1
+  name="${line#"# Agent Harbor's pinned launcher, template "}"
+  [ "$name" != "$line" ] && ah_launcher_template_sha256 "$name" >/dev/null || return 1
+  printf '%s\n' "$name"
 }
 
 # Whether $1 is a store path a launcher may name: `/nix/store/`, a
@@ -173,7 +199,7 @@ ah_launcher_read_rows() {
 # placeholder line exactly once; the result is the template with those two
 # lines substituted and every other byte unchanged.
 ah_launcher_render() {
-  local path="$1" config="$2" template="${3:-$AH_LAUNCHER_TEMPLATE}" sha count line n=0 last=0
+  local path="$1" config="$2" template="${3:-$AH_LAUNCHER_TEMPLATE}" sha listed count line n=0 last=0
   ah_launcher_valid_store_path "$path" || {
     echo "pinned launcher: '$path' is not a store path a launcher may name" >&2
     return 1
@@ -183,8 +209,10 @@ ah_launcher_render() {
     return 1
   }
   sha="$(ah_launcher_sha256 "$template")" || return 1
-  [ "$sha" = "$AH_LAUNCHER_TEMPLATE_SHA256" ] || {
-    echo "pinned launcher: $template has sha256 $sha, not the listed $AH_LAUNCHER_TEMPLATE_SHA256" >&2
+  line="${template##*/}"
+  listed="$(ah_launcher_template_sha256 "${line%.sh}")" || listed="$AH_LAUNCHER_TEMPLATE_SHA256"
+  [ "$sha" = "$listed" ] || {
+    echo "pinned launcher: $template has sha256 $sha, not the listed $listed" >&2
     return 1
   }
   count="$(grep -c -x -F -e "$AH_LAUNCHER_PREK_PLACEHOLDER" "$template")" || count=0
@@ -212,16 +240,30 @@ ah_launcher_render() {
   done <"$template"
 }
 
-# Whether the launcher body in file $1 is one this host accepts. The rows
-# come from the installer's copy $3 (default: ah_launcher_rows_copy), never
+# The sha256 a closure row holds for the launcher in file $1, written from the
+# template named $2: with its configuration line (line 2) put back to the
+# placeholder, so that it is the same for every configuration path; for
+# agent-harbor-prek-v1, of the launcher as written.
+ah_launcher_row_sha256() {
+  if [ "$2" = agent-harbor-prek-v1 ]; then
+    ah_launcher_sha256 "$1"
+  else
+    sed "2s/.*/$AH_LAUNCHER_CONFIG_PLACEHOLDER/" "$1" | ah_launcher_sha256 -
+  fi
+}
+
+# Whether the launcher body in file $1 is one this host accepts. It is judged
+# by the listed template it names on line 3. The rows
+# come from the installer's copy $3 (default: that template's own), never
 # from a work tree; $2 names the system (default: this host's). Accepted when
 # the body equals the template with the configuration path it declares on
 # line 2 (one the template lists) and the store path of a row for that system
-# substituted in, and its sha256 is that row's. Exit 0 accepted, 1 refused,
+# substituted in, and its row sha256 is that row's. Exit 0 accepted, 1 refused,
 # with the reason on stderr.
 ah_launcher_accepts() {
-  local body="$1" system="${2:-}" copy="${3:-}" rows body_sha declared config row_system version path sha
-  [ -n "$copy" ] || copy="$(ah_launcher_rows_copy)"
+  local body="$1" system="${2:-}" copy="${3:-}" name rows body_sha declared config row_system version path sha
+  name="$(ah_launcher_template_of "$body")" || name="$AH_LAUNCHER_TEMPLATE_NAME"
+  [ -n "$copy" ] || copy="$(ah_launcher_rows_copy "$name")"
   if [ -z "$system" ]; then
     system="$(ah_launcher_system)" || {
       echo "pinned launcher: this host has no system a closure row can name" >&2
@@ -242,10 +284,10 @@ ah_launcher_accepts() {
     echo "pinned launcher: $body declares no configuration the template lists; not listed" >&2
     return 1
   fi
-  body_sha="$(ah_launcher_sha256 "$body")" || return 1
+  body_sha="$(ah_launcher_row_sha256 "$body" "$name")" || return 1
   while read -r row_system version path sha; do
     [ "$row_system" = "$system" ] && [ "$sha" = "$body_sha" ] || continue
-    if ah_launcher_render "$path" "$config" | cmp -s - "$body"; then
+    if ah_launcher_render "$path" "$config" "$AH_LAUNCHER_HOOKS_DIR/$name.sh" | cmp -s - "$body"; then
       return 0
     fi
   done <<<"$rows"

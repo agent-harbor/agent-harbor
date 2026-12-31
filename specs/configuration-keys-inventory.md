@@ -123,7 +123,9 @@ Configuration keys (under the `[sudo]` section):
   - **Env**: `AH_SUDO_KEEPALIVE_SECS`
   - **Sources**: Sudo-Broker.md ("Configuration")
 
-Precedence: CLI flags > env vars > config file (system/user/repo/...). Either
+Precedence: CLI flags > env vars > configuration. A workspace or repository layer,
+from a file or from the database, may not set these keys
+([Configuration.md § `[sudo]` Section](Configuration.md#sudo-section)). Either
 `allow-dynamic` or a non-empty `allowed-commands` arms the broker; supplying
 neither leaves `sudo` unavailable (the default, unchanged behavior).
 
@@ -202,7 +204,9 @@ naming its key and the section's defaults apply.
 - `inbox.recency-window` (duration string or `off`) - How long a session that just stopped stays boosted. **Default**: `10m`.
 - `inbox.reach-margin` (duration string or `auto`) - Time an operator needs to answer an item; also the warmth estimate's warm / expiring boundary. **Default**: `auto` (60 s for caches of 10 minutes or less, 3 minutes above).
 - `inbox.notify-before` (duration string or `off`) - Raise `SessionCacheExpiring` this long before a boosted cache deadline. **Default**: `off`.
-  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Next-Item Selector", "Configuration")
+- `inbox.familiarity-window` (duration string) - How long after the operator's last interaction a session counts as familiar (`familiar` on an inbox item). **Default**: `2h`.
+- `inbox.familiarity-dwell` (duration string) - Foreground time on a session's page (a run of viewing heartbeats) that counts as an interaction. **Default**: `20s`.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Next-Item Selector", "The Operator's Memory of a Session", "Configuration")
 
 **Subsystem Config Type**: `InboxConfig`
 
@@ -1131,6 +1135,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `default-agents`                                    | `task`            | —                                               | —           | —          |
 | `enforced`                                          | `task`            | —                                               | —           | —          |
 | `execution-profiles`                                | `task`            | —                                               | —           | —          |
+| `execution-profiles.*.sudo`                         | `task`            | — (no workspace or repository layer)            | —           | —          |
+| `execution-profiles.*.sandbox.sudo`                 | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `experimental`                                      | `task`            | —                                               | —           | —          |
 | `experimental-features`                             | `task`            | —                                               | —           | —          |
 | `extensions`                                        | `task`            | —                                               | —           | —          |
@@ -1160,6 +1166,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `repo`                                              | `task`            | —                                               | —           | —          |
 | `research`                                          | `task`            | —                                               | —           | —          |
 | `sandbox`                                           | `task`            | —                                               | —           | —          |
+| `sandbox.sudo`                                      | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `sandbox-profile`                                   | `task`            | —                                               | —           | —          |
 | `sandbox-profiles`                                  | `task`            | —                                               | —           | —          |
 | `screen-activity`                                   | `task`            | —                                               | —           | —          |
@@ -1173,7 +1180,7 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `spend`                                             | `task`            | —                                               | —           | —          |
 | `starting-points`                                   | `task`            | —                                               | —           | —          |
 | `step-up`                                           | `task`            | —                                               | —           | —          |
-| `sudo`                                              | `task`            | —                                               | —           | —          |
+| `sudo`                                              | `task`            | — (no workspace or repository layer)            | —           | —          |
 | `supervision.launch`                                | `task`            | —                                               | —           | —          |
 | `task`                                              | `task`            | —                                               | —           | —          |
 | `telemetry`                                         | `task`            | —                                               | —           | —          |

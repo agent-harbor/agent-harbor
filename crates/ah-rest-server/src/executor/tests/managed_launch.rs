@@ -1314,6 +1314,45 @@ fn assert_workspace_intent(
     Ok(branch)
 }
 
+/// `ah branch create` is told whether the session it provisions runs in a
+/// sandbox: one whose task names no sandbox does, one that names the profile
+/// `disabled` does not. The stand-in records its arguments and then fails, so
+/// nothing is launched.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn branch_create_is_told_whether_the_session_runs_in_a_sandbox() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    fixture.init_git_workspace()?;
+    std::fs::write(fixture.launcher_dir.path().join("fail-branch-create"), b"")?;
+    let record = fixture.launcher_dir.path().join("branch-create-args");
+    for (profile, expected) in [(None, true), (Some("disabled"), false)] {
+        let mut request = make_request();
+        request.workspace_path = Some(fixture.workspace_path.to_string_lossy().into_owned());
+        request.working_copy_mode = Some("git_worktree".to_string());
+        request.agents[0].agent.software = AgentSoftware::Claude;
+        if let Some(profile) = profile {
+            request.sandbox = Some(serde_json::from_value(
+                serde_json::json!({ "profile": profile }),
+            )?);
+        }
+        let session = fixture.store.create_session(&request).await?.pop().expect("a session");
+        let error = fixture
+            .executor
+            .start_task(&session)
+            .await
+            .expect_err("the stand-in fails to create the branch");
+        let args = std::fs::read_to_string(&record)
+            .map_err(|_| anyhow::anyhow!("the branch was not asked for: {error:#}"))?;
+        assert_eq!(
+            args.lines().any(|arg| arg == ah_core::branch_ops::FOR_SANDBOX_OPTION),
+            expected,
+            "with the sandbox profile {profile:?} the branch must be asked for accordingly"
+        );
+    }
+    Ok(())
+}
+
 /// SS-1 and section 3.1 rule 7 (write-ahead before allocation): the obligation
 /// that owns a launch-allocated workspace, naming the branch and its owner, is
 /// committed before `ah branch create` runs.

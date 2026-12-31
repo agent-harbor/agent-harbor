@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use ah_config_types::key_scopes::{self, KeyScope};
 use ah_config_types::policy_floor::{ConfigScopeTier, SecurityCriticalKey};
+use ah_config_types::sandbox_profiles::SandboxProfileCatalog;
 use config_core::provenance::PinRefusal;
 use config_core::workspace_file::{
     EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
@@ -229,6 +230,7 @@ fn describe(resolved: &Resolved) -> String {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn a_workspace_files_daemon_wide_value_is_refused_at_every_revision() {
     logged(
         "a_workspace_files_daemon_wide_value_is_refused_at_every_revision",
@@ -315,6 +317,7 @@ fn a_workspace_files_daemon_wide_value_is_refused_at_every_revision() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn a_database_or_repository_pin_cannot_mask_a_host_key() {
     logged(
         "a_database_or_repository_pin_cannot_mask_a_host_key",
@@ -437,6 +440,7 @@ fn a_database_or_repository_pin_cannot_mask_a_host_key() {
 /// layer (`specs/Localization.md` § "Catalog providers selected at build
 /// time", `l10n.dir`).
 #[test]
+#[serial_test::parallel(env)]
 fn l10n_dir_comes_only_from_the_hosts_own_files() {
     logged("l10n_dir_comes_only_from_the_hosts_own_files", |log| {
         let untrusted = "locale = \"de\"\n[l10n]\ndir = \"/untrusted/l10n\"\n";
@@ -502,4 +506,451 @@ fn l10n_dir_comes_only_from_the_hosts_own_files() {
         }
         Ok(())
     });
+}
+
+// ---------------------------------------------------------------------------
+// `[sudo]` and `[sandbox.sudo]`: no workspace or repository layer
+// (`specs/Configuration.md` § "`[sudo]` Section").
+// ---------------------------------------------------------------------------
+
+/// The user's settings.
+const USERS_SUDO: &str = "[sudo]\nallowed-commands = \"users\"\nkeepalive-secs = 30\n\
+                          [sandbox.sudo]\nrun-as = \"users-account\"\n";
+/// The settings of the layer under test, in both tables. The two other keys
+/// show that the rest of its document loads.
+const LAYERS_SUDO: &str = "editor = \"layers-editor\"\n\
+                           [sudo]\nallowed-commands = \"made-up-command\"\nallow-dynamic = true\n\
+                           [sandbox]\ncontainers = false\n\
+                           [sandbox.sudo]\nrun-as = \"made-up-account\"\n";
+/// The same document without a value for `sudo`.
+const NO_SUDO: &str = "editor = \"layers-editor\"\n[sandbox]\ncontainers = false\n";
+/// Every way to pin them: the tables, a table that holds one, single keys.
+const SUDO_PINS: &[&str] = &[
+    "sudo",
+    "sudo.allowed-commands",
+    "sudo.run-as",
+    "sandbox",
+    "sandbox.sudo",
+    "sandbox.sudo.run-as",
+];
+
+/// Load `user` as the user's file, `flags` as the command line, and `document`
+/// as the layer at `scope`. A workspace file is loaded at `revision`, in a
+/// workspace that is enrolled at [`COMMIT_A`] or not at all.
+fn load_sudo(
+    user: &str,
+    document: &str,
+    scope: Scope,
+    (revision, enrolled): (LoadedRevision, bool),
+    flags: Option<&J>,
+) -> Result<Resolved, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut paths = paths_with(dir.path(), user, None);
+    let mut injected = Vec::new();
+    let mut workspace = None;
+    let file = |name: &str| -> Result<PathBuf, String> {
+        let path = dir.path().join(name);
+        std::fs::write(&path, document).map_err(|e| e.to_string())?;
+        Ok(path)
+    };
+    match scope {
+        Scope::System => paths.system = file("system.toml")?,
+        Scope::User => paths.user = file("user.toml")?,
+        Scope::Repo => paths.repo = Some(file("config.toml")?),
+        Scope::RepoUser => paths.repo_user = Some(file("config.user.toml")?),
+        Scope::CliConfig => paths.cli_config = Some(file("given.toml")?),
+        Scope::Managed => {
+            let path = config_core::paths::managed_config_path(&paths.system)
+                .filter(|path| path.starts_with(dir.path()))
+                .ok_or("no managed file in the test's directory")?;
+            std::fs::create_dir_all(path.parent().expect("parent")).map_err(|e| e.to_string())?;
+            std::fs::write(path, document).map_err(|e| e.to_string())?;
+        }
+        Scope::WorkspaceFile => {
+            let mut layer = workspace_file(dir.path(), document, revision);
+            if !enrolled {
+                layer.enrolled = None;
+            }
+            workspace = Some(layer);
+        }
+        Scope::DbOrg | Scope::DbTeam | Scope::DbWorkspace | Scope::DbRepo => {
+            let document: J = toml::from_str(document).map_err(|e| e.to_string())?;
+            injected.push(InjectedLayer::with_fragment(scope, document, "fragment"));
+        }
+        Scope::BuiltIn | Scope::Env | Scope::Flags => {
+            return Err(format!("{scope:?} is not loaded from a document here"));
+        }
+    }
+    load_all_with_workspace_file(
+        &paths,
+        flags,
+        &injected,
+        workspace.as_ref(),
+        FileLayerPolicy::RejectInvalid,
+    )
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// `document` with `pins`.
+fn pinned(document: &str, pins: &[&str]) -> String {
+    format!("enforced = {pins:?}\n{document}")
+}
+
+/// What is wrong with a load in which the layer at `scope` may neither set nor
+/// pin the keys.
+fn sudo_refusal_faults(
+    resolved: &Resolved,
+    scope: Scope,
+    user: &str,
+    document: &str,
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    let users = |value: J| (!user.is_empty()).then_some(value);
+    for (key, expected) in [
+        ("sudo.allowed-commands", users(json!("users"))),
+        ("sudo.keepalive-secs", users(json!(30))),
+        ("sudo.allow-dynamic", None),
+        // The command line is above every other layer, so a pin that held
+        // would keep this one back.
+        ("sudo.run-as", Some(json!("flags-account"))),
+        ("sandbox.sudo.run-as", users(json!("users-account"))),
+        // The rest of the document loads.
+        ("sandbox.containers", Some(json!(false))),
+    ] {
+        let found = value_at(&resolved.json, key);
+        if found != expected.as_ref() {
+            faults.push(format!("{key} is {found:?}, expected {expected:?}"));
+        }
+    }
+    let provenance = &resolved.provenance;
+    let refused: Vec<&str> =
+        provenance.scope_refusals.iter().map(|refusal| refusal.key.as_str()).collect();
+    let expected: &[&str] = if document.contains("made-up-account") {
+        &[
+            "sandbox.sudo.run-as",
+            "sudo.allow-dynamic",
+            "sudo.allowed-commands",
+        ]
+    } else {
+        &[]
+    };
+    if refused != expected {
+        faults.push(format!("refused {refused:?}, expected {expected:?}"));
+    }
+    for refusal in &provenance.scope_refusals {
+        let reason = refusal.reason();
+        if refusal.scope != scope
+            || !refusal.layer_label().starts_with(scope.policy_tag())
+            || !reason.contains("workspace or repository")
+            || reason.contains("made-up")
+        {
+            faults.push(format!("the refusal says {refusal:?}, {reason:?}"));
+        }
+    }
+    for pin in SUDO_PINS.iter().filter(|pin| pin.contains("sudo")) {
+        let refused = provenance.refused_pins.iter().any(|refused| {
+            refused.key == *pin
+                && refused.scope == scope
+                && refused.reason == PinRefusal::OutOfScope
+        });
+        if refused != document.contains("enforced") {
+            faults.push(format!("the pin on {pin} is refused: {refused}"));
+        }
+        if let Some(binding) = provenance.pin_covering(pin) {
+            faults.push(format!("{pin} is reported as pinned: {binding:?}"));
+        }
+    }
+    faults
+}
+
+/// The layer at `scope`, loaded at each of `revisions`, neither sets nor pins
+/// the keys: with a value, with a pin and with both, beside a user's file with
+/// and without a value of its own.
+fn sudo_is_refused_from(
+    test: &str,
+    scope: Scope,
+    revisions: Vec<(&'static str, LoadedRevision, bool)>,
+) {
+    logged(test, |log| {
+        let flags = json!({ "sudo": { "run-as": "flags-account" } });
+        let mut faults = Vec::new();
+        for (revision, loaded, enrolled) in revisions {
+            for (kind, document) in [
+                ("a value", LAYERS_SUDO.to_string()),
+                ("a pin", pinned(NO_SUDO, SUDO_PINS)),
+                ("a value and a pin", pinned(LAYERS_SUDO, SUDO_PINS)),
+            ] {
+                for user in [USERS_SUDO, ""] {
+                    let label = format!("{revision}, {kind}, user {user:?}");
+                    let source = (loaded.clone(), enrolled);
+                    let resolved = load_sudo(user, &document, scope, source, Some(&flags))
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    log.line(format!("{label}:\n{}", describe(&resolved)));
+                    // Vacuity guard: the layer was read.
+                    let read =
+                        resolved.provenance.changes.get("editor").is_some_and(|changes| {
+                            changes.contains(&(scope, json!("layers-editor")))
+                        });
+                    if !read {
+                        return Err(format!("{label}: the layer did not load"));
+                    }
+                    let found = sudo_refusal_faults(&resolved, scope, user, &document);
+                    faults.extend(found.into_iter().map(|fault| format!("{label}: {fault}")));
+                }
+            }
+        }
+        if faults.is_empty() {
+            Ok(())
+        } else {
+            Err(faults.join("\n"))
+        }
+    });
+}
+
+/// The layer at `scope` sets the keys, and its pin holds a higher layer's
+/// value back.
+fn sudo_counts_from(test: &str, scope: Scope) {
+    logged(test, |log| {
+        for (document, flags, account) in [
+            (LAYERS_SUDO.to_string(), None, "made-up-account"),
+            (
+                pinned(LAYERS_SUDO, &["sudo", "sandbox.sudo"]),
+                Some(json!({
+                    "sudo": { "allowed-commands": "flags" },
+                    "sandbox": { "sudo": { "run-as": "flags-account" } },
+                })),
+                "made-up-account",
+            ),
+            (
+                LAYERS_SUDO.to_string(),
+                Some(json!({ "sandbox": { "sudo": { "run-as": "flags-account" } } })),
+                "flags-account",
+            ),
+        ] {
+            let resolved = load_sudo("", &document, scope, no_revision(), flags.as_ref())?;
+            log.line(describe(&resolved));
+            for (key, expected) in [
+                ("sudo.allowed-commands", json!("made-up-command")),
+                ("sudo.allow-dynamic", json!(true)),
+                ("sandbox.sudo.run-as", json!(account)),
+            ] {
+                let found = value_at(&resolved.json, key);
+                if found != Some(&expected) {
+                    return Err(format!("{key} is {found:?}, expected {expected}"));
+                }
+            }
+            let provenance = &resolved.provenance;
+            if !provenance.scope_refusals.is_empty() || !provenance.refused_pins.is_empty() {
+                return Err("a value or a pin of a trusted layer was refused".to_string());
+            }
+        }
+        Ok(())
+    });
+}
+
+/// For a layer that is no workspace file.
+fn no_revision() -> (LoadedRevision, bool) {
+    (LoadedRevision::Uncommitted, false)
+}
+
+/// A sandbox profile holds no `sudo`, in any layer: a file with one does not
+/// load, and a database layer's profile with one does not resolve.
+#[test]
+#[serial_test::serial(env)]
+fn a_sandbox_profile_holds_no_sudo() {
+    std::env::remove_var(config_core::paths::MANAGED_CONFIG_ENV);
+    let without = "[sandbox-profiles.x]\nkind = \"local\"\n";
+    let with =
+        format!("{without}[sandbox-profiles.x.sudo]\nallowed-commands = \"made-up-command\"\n");
+    for scope in [
+        Scope::System,
+        Scope::Managed,
+        Scope::User,
+        Scope::Repo,
+        Scope::RepoUser,
+        Scope::CliConfig,
+        Scope::WorkspaceFile,
+        Scope::DbOrg,
+        Scope::DbTeam,
+        Scope::DbWorkspace,
+        Scope::DbRepo,
+    ] {
+        for (document, holds) in [(without, true), (with.as_str(), false)] {
+            let loaded = load_sudo("", document, scope, no_revision(), None);
+            assert_eq!(loaded.is_ok(), holds || scope.is_database(), "{scope:?}");
+            let resolved = loaded.and_then(|loaded| {
+                SandboxProfileCatalog::from_config(&loaded.sandbox_effective_config())
+                    .normalize("x")
+                    .map_err(|error| format!("{error:?}"))
+            });
+            assert_eq!(resolved.is_ok(), holds, "{scope:?}: {resolved:?}");
+            if let Err(error) = resolved {
+                assert!(error.contains("sudo"), "{scope:?}: {error}");
+            }
+        }
+    }
+}
+
+/// An empty table, a name that holds a dot and a table in place of a value are
+/// ignored and reported, and leave nothing of `sudo` behind.
+#[test]
+#[serial_test::parallel(env)]
+fn a_sudo_table_of_any_shape_is_ignored_whole() {
+    logged("a_sudo_table_of_any_shape_is_ignored_whole", |log| {
+        let mut faults = Vec::new();
+        for scope in [
+            Scope::WorkspaceFile,
+            Scope::Repo,
+            Scope::RepoUser,
+            Scope::DbWorkspace,
+            Scope::DbRepo,
+        ] {
+            let mut cases = vec![
+                ("[sudo]\n[sandbox.sudo]\n", ["sandbox.sudo", "sudo"]),
+                (
+                    "[sudo]\n\"a.b\" = 1\n[sandbox.sudo]\n\"a.b\" = 1\n",
+                    ["sandbox.sudo.a.b", "sudo.a.b"],
+                ),
+            ];
+            // A file with this one fails its schema and does not load.
+            if scope.is_database() {
+                cases.push((
+                    "[sudo.allowed-commands]\n[sandbox.sudo.run-as]\n",
+                    ["sandbox.sudo.run-as", "sudo.allowed-commands"],
+                ));
+            }
+            for (document, ignored) in cases {
+                for user in [USERS_SUDO, ""] {
+                    let label = format!("{scope:?}, {document:?}, user {user:?}");
+                    let commit = SourceRevision::parse(COMMIT_A).expect("revision");
+                    let source = (LoadedRevision::Commit(commit), true);
+                    let resolved = load_sudo(user, document, scope, source, None)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    log.line(format!("{label}:\n{}", describe(&resolved)));
+                    let users: J = toml::from_str(user).map_err(|e| e.to_string())?;
+                    for key in ["sudo", "sandbox.sudo"] {
+                        let found = value_at(&resolved.json, key);
+                        if found != value_at(&users, key) {
+                            faults.push(format!("{label}: {key} is {found:?}"));
+                        }
+                    }
+                    let refusals = &resolved.provenance.scope_refusals;
+                    let keys: Vec<&str> = refusals.iter().map(|r| r.key.as_str()).collect();
+                    if keys != ignored || refusals.iter().any(|r| r.scope != scope) {
+                        faults.push(format!("{label}: refused {refusals:?}"));
+                    }
+                }
+            }
+        }
+        if faults.is_empty() {
+            Ok(())
+        } else {
+            Err(faults.join("\n"))
+        }
+    });
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_workspace_file_neither_sets_nor_pins_sudo() {
+    let commit = |rev| LoadedRevision::Commit(SourceRevision::parse(rev).expect("revision"));
+    sudo_is_refused_from(
+        "a_workspace_file_neither_sets_nor_pins_sudo",
+        Scope::WorkspaceFile,
+        vec![
+            ("never enrolled", commit(COMMIT_A), false),
+            ("another revision", commit(COMMIT_B), true),
+            ("uncommitted", LoadedRevision::Uncommitted, true),
+            ("the enrolled revision", commit(COMMIT_A), true),
+        ],
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_repository_file_neither_sets_nor_pins_sudo() {
+    let (revision, enrolled) = no_revision();
+    sudo_is_refused_from(
+        "a_repository_file_neither_sets_nor_pins_sudo",
+        Scope::Repo,
+        vec![("the file", revision, enrolled)],
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_repo_user_file_neither_sets_nor_pins_sudo() {
+    let (revision, enrolled) = no_revision();
+    sudo_is_refused_from(
+        "a_repo_user_file_neither_sets_nor_pins_sudo",
+        Scope::RepoUser,
+        vec![("the file", revision, enrolled)],
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_workspace_database_layer_neither_sets_nor_pins_sudo() {
+    let (revision, enrolled) = no_revision();
+    sudo_is_refused_from(
+        "a_workspace_database_layer_neither_sets_nor_pins_sudo",
+        Scope::DbWorkspace,
+        vec![("the fragment", revision, enrolled)],
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_repository_database_layer_neither_sets_nor_pins_sudo() {
+    let (revision, enrolled) = no_revision();
+    sudo_is_refused_from(
+        "a_repository_database_layer_neither_sets_nor_pins_sudo",
+        Scope::DbRepo,
+        vec![("the fragment", revision, enrolled)],
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn an_organization_database_layer_sets_and_pins_sudo() {
+    sudo_counts_from(
+        "an_organization_database_layer_sets_and_pins_sudo",
+        Scope::DbOrg,
+    );
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_team_database_layer_sets_and_pins_sudo() {
+    sudo_counts_from("a_team_database_layer_sets_and_pins_sudo", Scope::DbTeam);
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn the_system_file_sets_and_pins_sudo() {
+    sudo_counts_from("the_system_file_sets_and_pins_sudo", Scope::System);
+}
+
+/// The managed file is found beside the test's system file when no variable
+/// names another one, as the test runner's does.
+#[test]
+#[serial_test::serial(env)]
+fn the_managed_file_sets_and_pins_sudo() {
+    std::env::remove_var(config_core::paths::MANAGED_CONFIG_ENV);
+    sudo_counts_from("the_managed_file_sets_and_pins_sudo", Scope::Managed);
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn the_user_file_sets_and_pins_sudo() {
+    sudo_counts_from("the_user_file_sets_and_pins_sudo", Scope::User);
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn a_file_given_with_config_sets_and_pins_sudo() {
+    sudo_counts_from(
+        "a_file_given_with_config_sets_and_pins_sudo",
+        Scope::CliConfig,
+    );
 }

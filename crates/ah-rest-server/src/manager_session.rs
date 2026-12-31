@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ah_manager_agent::decision::{
-    ConversationReply, ManagerLlm, ManagerLlmError, ManagerSituation,
+    ConversationReply, ManagerLlm, ManagerLlmError, ManagerSituation, TurnObserver,
 };
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
@@ -491,7 +491,18 @@ impl ManagerLlm for SessionSpawnManagerLlm {
         kickoff: &str,
         follow_up: &str,
     ) -> Result<ConversationReply, ManagerLlmError> {
-        Box::pin(self.inner.converse(conversation, kickoff, follow_up)).await
+        let observer = ah_manager_agent::decision::NoTurnObserver;
+        Box::pin(self.inner.converse(conversation, kickoff, follow_up, &observer)).await
+    }
+
+    async fn converse_observed(
+        &self,
+        conversation: &str,
+        kickoff: &str,
+        follow_up: &str,
+        observer: &dyn TurnObserver,
+    ) -> Result<ConversationReply, ManagerLlmError> {
+        Box::pin(self.inner.converse(conversation, kickoff, follow_up, observer)).await
     }
 }
 
@@ -556,9 +567,21 @@ impl Inner {
     /// One session for `prompt`, ended once its reply is read: an event at
     /// TTL 0, and a conversation message outside a back-and-forth.
     async fn one_off(&self, prompt: &str) -> Result<(String, String), ManagerLlmError> {
+        Box::pin(self.one_off_observed(prompt, None)).await
+    }
+
+    /// [`Self::one_off`], telling `observer` its session once it exists.
+    async fn one_off_observed(
+        &self,
+        prompt: &str,
+        observer: Option<&dyn TurnObserver>,
+    ) -> Result<(String, String), ManagerLlmError> {
         let spawn = self.read_spawn(prompt).await?;
         let _turn = self.activity.enter();
         let session = self.start(spawn).await?;
+        if let Some(observer) = observer {
+            observer.serving(&session, false);
+        }
         let mut end = EndGuard {
             host: self.host.clone(),
             claims: self.claims.clone(),
@@ -652,43 +675,49 @@ impl Inner {
                 }
             }
             drop(kept);
-            return Box::pin(self.first_turn(Slot::Event, prompt)).await.map(|(text, _)| text);
+            return Box::pin(self.first_turn(Slot::Event, prompt, None))
+                .await
+                .map(|(text, _)| text);
         }
     }
 
     /// A conversation's turn: in its session while it is in a live
     /// back-and-forth, else in a fresh fork given the kick-off.
+    ///
+    /// Where the turn goes is decided by the turn router
+    /// ([`crate::manager_turn_router::decide`]), and `observer` is told the
+    /// session that serves it as soon as that session is chosen or started.
     async fn converse(
         self: &Arc<Self>,
         conversation: &str,
         kickoff: &str,
         follow_up: &str,
+        observer: &dyn TurnObserver,
     ) -> Result<ConversationReply, ManagerLlmError> {
+        use crate::manager_turn_router::{Fresh, LiveSession, Route, decide, needs_journal};
         let slot = Slot::Conversation(conversation.to_string());
         let mut kept = self.kept.lock().await;
         let now = self.host.now_ms();
-        if let Some(current) = kept.get(&slot) {
-            if current.busy {
-                // The operator wrote again before the last turn was
-                // answered: this turn is answered beside it, from the
-                // kick-off, which holds both messages.
+        let stickiness = self.settings.conversation_stickiness;
+        let live = kept.get(&slot).map(|current| LiveSession {
+            last_turn_ms: current.last_turn_ms,
+            busy: current.busy,
+            knows: &current.entries,
+        });
+        // The journal is read only when it decides.
+        let journal = if needs_journal(live, now, stickiness) {
+            self.read_entries().await.ok()
+        } else {
+            None
+        };
+        let route = decide(live, now, stickiness, journal.as_ref());
+        match route {
+            Route::Keep => {
+                let current = kept.get_mut(&slot).expect("a kept session was decided on");
+                current.busy = true;
+                let (session, generation) = (current.session.clone(), current.generation);
                 drop(kept);
-                let (text, session) = Box::pin(self.one_off(kickoff)).await?;
-                return Ok(ConversationReply {
-                    text,
-                    session: Some(session),
-                });
-            }
-            let session = current.session.clone();
-            let generation = current.generation;
-            let sticky = self.takes_turns(&slot, current, now)
-                && self
-                    .read_entries()
-                    .await
-                    .is_ok_and(|entries| entries.is_subset(&current.entries));
-            if sticky {
-                kept.get_mut(&slot).expect("the session is there").busy = true;
-                drop(kept);
+                observer.serving(&session, true);
                 let prompt = format!("{follow_up}{}", ah_manager_agent::spawn::JOURNAL_DUTY);
                 let text =
                     Box::pin(self.later_turn(slot, session.clone(), generation, &prompt)).await?;
@@ -697,14 +726,27 @@ impl Inner {
                     session: Some(session),
                 });
             }
-            kept.remove(&slot);
-            drop(kept);
-            tracing::info!(%session, conversation, "the conversation's session is let go; a fresh fork takes its next turn");
-            self.let_go(session);
-        } else {
-            drop(kept);
+            Route::Fresh(Fresh::Busy) => {
+                // The operator wrote again before the last turn was
+                // answered: this turn is answered beside it, from the
+                // kick-off, which holds both messages.
+                drop(kept);
+                let (text, session) =
+                    Box::pin(self.one_off_observed(kickoff, Some(observer))).await?;
+                return Ok(ConversationReply {
+                    text,
+                    session: Some(session),
+                });
+            }
+            Route::Fresh(Fresh::NoSession) => drop(kept),
+            Route::Fresh(why @ (Fresh::Quiet | Fresh::JournalMoved)) => {
+                let session = kept.remove(&slot).expect("a live session was decided on").session;
+                drop(kept);
+                tracing::info!(%session, conversation, ?why, "the conversation's session is let go; a fresh fork takes its next turn");
+                self.let_go(session);
+            }
         }
-        let (text, session) = Box::pin(self.first_turn(slot, kickoff)).await?;
+        let (text, session) = Box::pin(self.first_turn(slot, kickoff, Some(observer))).await?;
         Ok(ConversationReply {
             text,
             session: Some(session),
@@ -718,12 +760,16 @@ impl Inner {
         self: &Arc<Self>,
         slot: Slot,
         prompt: &str,
+        observer: Option<&dyn TurnObserver>,
     ) -> Result<(String, String), ManagerLlmError> {
         let spawn = self.read_spawn(prompt).await?;
         let entries = spawn.entries.clone();
         let tokens = estimated_tokens(&spawn.prompt());
         let turn = self.activity.enter();
         let session = self.start(spawn).await?;
+        if let Some(observer) = observer {
+            observer.serving(&session, false);
+        }
         let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let now = self.host.now_ms();
         let replaced = self.kept.lock().await.insert(
@@ -788,7 +834,7 @@ impl Inner {
                         )));
                     }
                 };
-                Box::pin(self.first_turn(slot, &first)).await.map(|(text, _)| text)
+                Box::pin(self.first_turn(slot, &first, None)).await.map(|(text, _)| text)
             }
         }
     }

@@ -1771,7 +1771,7 @@ impl GcStartingPointsArgs {
 // ZFS temporary snapshot/clone GC
 // ---------------------------------------------------------------------------
 
-const AH_ZFS_TEMP_MOUNT_ROOT: &str = "/tmp/ah-zfs-clones";
+const AH_ZFS_TEMP_MOUNT_ROOT: &str = ah_domain_types::ZFS_CLONE_MOUNT_ROOT;
 
 /// The daemon's temporary mount root. Tests get a per-process directory so an
 /// apply run against a fake dataset list never sweeps the host's real root.

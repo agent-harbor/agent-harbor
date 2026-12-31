@@ -43,9 +43,11 @@
           ../scripts/test_install_git_hooks.py
           ../scripts/hook_test_env.py
           ../scripts/hooks/facet-dispatcher-v1.sh
+          ../scripts/hooks/facet-writer-lib.sh
           ../scripts/hooks/facet-bridge-v1.sh
           ../scripts/hooks/facet-superseded-v1.sh
           ../scripts/hooks/agent-harbor-prek-v1.sh
+          ../scripts/hooks/agent-harbor-prek-v2.sh
           ../scripts/hooks/pinned-launcher-lib.sh
           ../hook-launchers
           ../scripts/fixtures/git-hook-facets

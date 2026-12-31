@@ -22,6 +22,20 @@ use serde::Deserialize;
 /// obligation of the caller, not to the `ah` that allocated it.
 pub const ENV_BRANCH_EPHEMERAL_OWNER: &str = "AH_BRANCH_EPHEMERAL_OWNER";
 
+/// The option by which a launcher tells `ah branch create` that the branch is
+/// the workspace of a sandboxed session. The command then refuses, before it
+/// runs a hook or copies anything, a workspace whose copy would show a place
+/// that every sandbox hides (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+/// §5.2). Hidden and internal.
+pub const FOR_SANDBOX_OPTION: &str = "--for-sandbox";
+
+/// [`FOR_SANDBOX_OPTION`], to pass after [`BranchCreate::args`] for a session
+/// that runs in a sandbox, or nothing for one that does not.
+#[must_use]
+pub fn sandbox_arg(sandboxed: bool) -> Option<&'static str> {
+    sandboxed.then_some(FOR_SANDBOX_OPTION)
+}
+
 /// Why AgentHarborFS interpose cannot branch on Windows until WA3d (A6): the
 /// approved text `ah branch create` refuses with, and the reason a session
 /// subset falls back with there (Q6).

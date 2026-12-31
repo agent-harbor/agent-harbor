@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-12-24
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx memcheck callgrind helgrind cachegrind -->
 
 # Command Execution Tracing Design Rationale
 
@@ -320,7 +320,7 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - **Passthrough/root-agent mode** is activated when `AH_CMDTRACE_PASSTHROUGH=1` is present. The shim rewrites `exec/posix_spawn*` to run under `ah agent record --passthrough ...` and self-reports the agent process. On initialization it immediately removes `AH_CMDTRACE_PASSTHROUGH` from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode.
 - **Capture-only mode** is used when the flag is absent (or sockets are missing/invalid): the shim still self-reports and streams CommandStart/Chunk events. It does **not** rewrite commands, but it **does** auto-propagate itself to indirect children via `stackable-hooks` so grandchildren continue emitting CommandStart/Chunk events. Fail-open semantics (missing sockets/env) remain unchanged.
 - **Propagation adds the shim to a child's preload list; it never replaces the list.** The `stackable-hooks` propagation hooks that take an environment (`execve`, `execveat`, `execvpe`, `posix_spawn`, `posix_spawnp`) give the child an `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on macOS) that keeps every entry of the value in the environment it is started with, unchanged and in their order, and appends the shim only when no entry names it already (by the same path, or by another path to the same file; glibc's loader splits the variable on colons and spaces, dyld on colons). A tool that preloads its own library into the processes it starts — a filesystem monitor, a sanitizer runtime, rr's preload library, a second tracer — therefore works the same inside a session as outside it, and its library keeps the place the tool gave it (ahead of the shim, unless the tool put it after an entry naming the shim). A child whose environment has no `LD_PRELOAD` gets one naming the shim alone, as before this rule: that is the propagation this mode guarantees, and it is what keeps a command traced when its parent built a fresh environment for it. The exec calls that take the environment from `environ` (`execv`, `execvp`, which `env -u LD_PRELOAD` uses) pass it on unchanged, so there a removed `LD_PRELOAD` stays removed. Whether an explicit removal should opt a child out of tracing for every exec call is not decided here (it is an open question in the 2026-11-04 issue about the shim replacing a child's `LD_PRELOAD`); `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` are the opt-outs the shim reads.
-- **A child can leave the session by saying so.** A hooked `execve`, `execveat`, `execvpe`, `posix_spawn` or `posix_spawnp` whose environment carries `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` (any value) starts the child without the shim: the preload entries the caller inherited that name the shim are removed, every other entry is kept in its place, and the shim is not added. The variable is the one that already turns propagation off in a process that carries it, so the whole subtree below the marked child stays outside the session. It is for children that must not run under the shim and cannot be given a clean environment any other way, because `env -u LD_PRELOAD` and `env -i` do not help (the shim puts itself back): the private `sshd` of a test fixture, the hook harness that checks what a command receives. **It is honoured only where the shim opts in, and the shim opts in only when no exec veto is configured** (`stackable_hooks::auto_propagation::honour_leave_marker`, called from the Linux and macOS initializers; a process that never opts in, and an armed one, `latched_env::armed`, ignores it): in a veto session a child that could name its way out of the hooks would meet no veto. Windows (Detours) does not read the marker. The rebuild for a marked child allocates (it reads the registered paths), like the disabled-propagation path and the rest of the `exec` family listed under § 9's known gaps. Hooks and tests that run in such a session still see the shim and must tolerate it. Tests: `stackable-hooks` `auto_propagation::tests::a_marked_child_is_started_without_the_registered_library`, `an_unmarked_child_still_gets_the_registered_library`, `an_armed_process_ignores_the_marker`; `ah-command-trace-shim` `tests/child_preload_preservation.rs::a_marked_child_gets_no_shim_and_keeps_its_other_preloads`.
+- **A child can leave the session by saying so.** A hooked `execve`, `execveat`, `execvpe`, `posix_spawn` or `posix_spawnp` whose environment carries `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` (any value) starts the child without the shim: on Linux only this shim's own preload entries are removed while every other library (including co-loaded isolation shims) is kept in its place and other enabled libraries continue to propagate (on macOS and iOS, own-library-only stripping is gated behind `cfg(ah_shim_own_strip_macos)`; default builds keep standard macOS behavior). The variable is the one that already turns propagation off in a process that carries it, so the whole subtree below the marked child stays outside the session. It is for children that must not run under the shim and cannot be given a clean environment any other way, because `env -u LD_PRELOAD` and `env -i` do not help (the shim puts itself back): the private `sshd` of a test fixture, the hook harness that checks what a command receives. **It is honoured only where the shim opts in, and the shim opts in only when no exec veto is configured** (`stackable_hooks::auto_propagation::honour_leave_marker`, called from the Linux and macOS initializers; a process that never opts in, and an armed one, `latched_env::armed`, ignores it): in a veto session a child that could name its way out of the hooks would meet no veto. Windows (Detours) does not read the marker. On Linux (and on macOS/iOS when `cfg(ah_shim_own_strip_macos)` is enabled), the rebuild for a marked child uses a mapped environment block without heap allocation or large stack buffers; default macOS/iOS builds keep the standard rebuild path. Hooks and tests that run in such a session still see the shim and must tolerate it. Tests: `stackable-hooks` `auto_propagation::tests::a_marked_child_is_started_without_the_registered_library`, `an_unmarked_child_still_gets_the_registered_library`, `an_armed_process_ignores_the_marker`; `ah-command-trace-shim` `tests/child_preload_preservation.rs::a_marked_child_gets_no_shim_and_keeps_its_other_preloads`.
 - A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically. The guard is read from the environment of the launch itself, not only from the calling process's: a `posix_spawn*` hook runs in the parent, so a launch whose own environment carries the guard (Agent Harbor's launches of the capture wrapper and of `ah tui acp-client`, which must run locally) is started as given whether it is made with `execve` after `fork` or with `posix_spawn`. In allowlist mode a guard in a child's environment is instead a leak from a denied helper and is removed (Proxy-Driven-Command-Routing.md).
 
 ### Several copies of the shim
@@ -578,10 +578,14 @@ variable. The monitor decides whether to honour it, and it fails closed:
 
 ### 2. Fail-Open Connection Strategy
 
-- The shim lazily connects the first time it needs to emit data (`initialize_client()` is called from both `send_command_start` and `send_command_chunk`). We attempt a single handshake; if it fails, we log (when logging is enabled) and downgrade the shim state to `ShimState::Error`.
+- The shim lazily connects the first time it needs to emit data (`initialize_client()` is called from both `send_command_start` and `send_command_chunk`). We attempt a single handshake; if it fails, we log (when logging is enabled), the event is not reported, and the next event tries again.
 - We removed the previous “retry 5 times” loop, because queued `UnixStream::connect` calls inside `#[ctor]` caused a thundering-herd stall across shells and interpreters.
 - **A connection asks for a send buffer that holds one frame, so reporting never waits on the recorder.** A `CommandStart` carries the traced process's whole environment, which in a Nix development shell is about 190 KB, and macOS gives a unix stream socket an 8 KiB send buffer (`net.local.stream.sendspace`). On a unix socket it is the sender's buffer, not the reader's, that bounds a write: at the default one `CommandStart` becomes dozens of partial writes, each waiting for the recorder to drain the one before, and every traced process start pays that wait. Measured on macOS 15.5 against a reader that delays 1.5 s, a 187 KB write waits for all of it with the default buffer and returns in 0.0 ms with 1 MiB; loading the shim and binding its interposed symbols, by contrast, cost nothing measurable. This sizing is what keeps a client from waiting on a recorder that has stalled; it is **not** a per-`exec` speedup. While the recorder drains promptly it never stalls at all: 187 KB through the default buffer is about 23 sequential writes that together take about 2 ms, some 95 µs each, and sizing the buffer up does not measurably change that distribution (mean 5.5 ms against 5.0 ms, median 2.3 ms against 2.1 ms, n=40 interleaved). The 24 blocking waits per `exec` that the issue first attributed to tracing are the kernel's own cost of `exec`ing with a large environment: they are unchanged with no shim loaded, and fall to 4 for a 27 KB environment in every arm (`issues/2026-11-22-the-command-trace-shim-costs-130ms-per-exec-sending-the-environment-through-an-8kb-socket-buffer.org`). So `CommandTraceClient::connect` asks for `DEFAULT_SEND_BUFFER_BYTES` (1 MiB, well under the 8 MiB `kern.ipc.maxsockbuf` a larger request is clamped to) and sends each message as one length-prefixed frame in one `write_all`. It is a high-water mark, not an allocation: the kernel commits only what is queued. A kernel that refuses the size leaves the connection usable, with the partial writes it would have avoided — fail-open, like every other step here. Regression tests: `a_large_command_start_does_not_wait_for_the_recorder` and `a_message_is_written_as_one_frame` in `ah-command-trace-client`.
-- Once in the `Error` state, all hooks become no-ops, ensuring the developer’s workload continues even if the recorder socket never comes up. This aligns with the “fail open” objective.
+- **A recorder that hangs costs a traced process bounded waits, not its progress.** The shim waits at most 10 s for each thing a recorder may fail to do: to take the connection (on Linux `connect` waits while the listener's queue is full), to answer the handshake, and to take one report. Without that bound a recorder that is stopped, or only stops accepting, stops every program it traces. 10 s, because a recorder on an overloaded host answers slowly and a report given up on is a gap in the recording. When a wait runs out, the connection is dropped and no thread of the process connects for ten times as long, then for twice the pause before, at most 5 minutes; an answered handshake ends the pause. What would have been reported meanwhile is lost, except the ends of child processes, which stay queued. A thread that already has a connection of its own finds out for itself, once. The connection opened for a child about to be forked waits 2 s and has a pause of its own, so that the shorter wait does not silence the threads.
+- **Signals neither end nor extend these waits.** A read or write on a blocking socket starts its timeout anew after each signal, so a program with an interval timer would wait for ever. The shim's sockets are therefore non-blocking, and it waits with `poll` against one deadline for each message. Because the program can close the descriptor and reuse its number during a wait, the shim checks after each wait that it still names the connection, and otherwise leaves it alone. The exec-time veto and the passthrough allowlist wait in the same way, each step within their own timeouts, which cover the `connect` too.
+- **The pause belongs to one process image.** A forked child inherits it, a program started with `exec` does not: under a recorder that hangs, each such program waits once more, up to 10 s when it starts.
+- **`errno` is the program's.** A report that fails after the program's own call succeeded leaves `errno` as that call left it.
+- Regression tests: `crates/ah-command-trace-shim/tests/recorder_never_answers.rs`, and next to the code in `io_trait.rs`, `signal_safe.rs` and `recorder_pause.rs`.
 - **A recorder that ends first does not end the traced program.** A write to a socket whose reader is gone raises `SIGPIPE`, whose default action ends the process. The shim therefore sends every frame so that such a write only fails (`MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` on the socket on macOS), and leaves the program's own handling of `SIGPIPE` as it is. Regression test: `crates/ah-command-trace-shim/tests/recorder_ends_first.rs`.
 - **The shim never writes to, reads from or closes a descriptor it no longer owns.** The recorder connection is a descriptor inside the traced program, which may close it behind the shim's back — `closefrom`/`close_range` (OpenSSH's `ssh` calls `closefrom(STDERR_FILENO + 1)` at the top of `main`, as do `sudo` and most daemons), a raw syscall, a `dup2` over it — and reuse the number for its own socket or file. The client records the connection's identity (`st_dev`, `st_ino` from `fstat`) when it connects and checks it before every write, read and close; on a mismatch it forgets the descriptor without touching it, and the next event goes out on a fresh connection (the process's self-reported `CommandStart` is not repeated). Nothing is written to the program's stdout or stderr when this happens. The `close`, `dup2`, `dup3`, `close_range` and `closefrom` hooks forget the calling thread's connection as soon as the program closes it, and the connection is moved to a descriptor at or above 1000 (`F_DUPFD_CLOEXEC`) so that a program's own descriptors rarely collide with it (it stays where it was opened when the descriptor limit is lower); the identity check is what makes it correct for every other thread and for closes no hook sees. A connection lost this way is reopened at most once per later event, exactly like a first connection that fails: there is no retry loop, and a recorder that has gone away costs one refused `connect` per event. A hook running in a child forked or vforked from the connection's process before that child connected (CPython's `subprocess` calls `close_range` in a `vfork` child) leaves the connection and the stdout/stderr map alone, since after `vfork` they are the parent's; it only makes system calls. The shim exports `close_range` and `closefrom`, so a program that probes for them at run time finds them even on a glibc older than 2.34, which defines neither. Whether a next definition exists is looked up once, in a constructor (a hook never calls `dlsym`, whose loader lock a forked child can find held forever); where there is none, or before the constructor ran, the hooks do not forward but make the `close_range` system call, and `closefrom` falls back to closing what `/proc/self/fd` lists, then every number below `RLIMIT_NOFILE`. `close_range` on a kernel without it fails with `ENOSYS`, as glibc's own does.
 
@@ -947,7 +951,8 @@ The macOS half of the matrix — the SIP shells reached through the rewrite — 
   (`issues/2026-11-28-on-macos-the-command-trace-shims-signal-context-write-reaches-other-libraries-write-hooks-and-deadlocks-them.org`).
   On macOS the rest of the signal path makes no libc call either: `getpid`, the `fstat` that
   checks the connection is still the shim's (`fstat64`) and the end time (`gettimeofday`, so
-  start and end times have microsecond resolution there) are traps too, a failure comes back as
+  start and end times have microsecond resolution there) are traps too, as is the `poll` by which a
+  full connection is waited for (Linux: `syscall(SYS_ppoll, …)`; § 2 bounds the wait), a failure comes back as
   the trap's return value, and `errno` is neither read nor written (reading it is a call to
   `__error`). On Linux those three stay libc calls, which `LD_PRELOAD` can interpose. That
   connection is used only when no trace operation is
@@ -1003,7 +1008,8 @@ The macOS half of the matrix — the SIP shells reached through the rewrite — 
 ### 10. Images that run under a seccomp filter (Linux)
 
 The shim makes syscalls the traced program never asked for: `getpid` and `fstat` to check its
-recorder connection, `sendto` for each report, `getppid`, `socket` and `connect` to report the program's `exit`. In a process
+recorder connection, `sendto` for each report, `poll` or `ppoll` and `getsockopt` when the recorder is slow to take one, and
+`getppid`, `socket`, `connect`, `setsockopt`, `fcntl` and `read` to report the program's `exit`. In a process
 that has installed a seccomp filter which kills on an unlisted syscall, any of them is SIGSYS.
 OpenSSH's pre-authentication child (`sshd-auth`) and `pasta` run under such filters.
 
@@ -1039,6 +1045,51 @@ OpenSSH's pre-authentication child (`sshd-auth`) and `pasta` run under such filt
   filter is asked about and refused as any other, and where the filter keeps it from reaching the
   policy server, the exec does not happen (it is refused, or the kernel ends the process). Propagation
   into children, connect redirection and the exec rewrites are not recording and go on as well.
+
+### 10a. Ptrace and binary-instrumentation debuggers on Linux `☐ Proposed 2026-12-22`
+
+Preloading `libah_command_trace_shim.so` into `rr` interferes with recordings when shim hooks run
+recorder I/O or `getcwd` in `rr`'s pre-`execve` child, and preloading it into `strace`, `gdb`,
+`lldb`, or `valgrind` introduces extra recorder syscalls into traced targets.
+
+- **Trace-only sessions (no exec-time veto armed):**
+  - At load time (`#[ctor]`), when the session's recorded policy has no exec-time veto armed and
+    `/proc/self/exe` names a recognised ptrace or binary-instrumentation debugger (`rr`,
+    `.rr-wrapped`, `strace`, `gdb`, `.gdb-wrapped`, `lldb`, `.lldb-wrapped`, `valgrind`,
+    `memcheck-*`, `callgrind-*`, `helgrind-*`, `drd-*`, `massif-*`, `cachegrind-*`), the
+    command-trace shim removes only its own entry from `LD_PRELOAD` (preserving every other
+    preloaded library, including co-loaded isolation shims), latches pass-through mode so
+    its `exec*`, `fork`, `posix_spawn*`, `pidfd_spawn*`, `write`/`writev`, `prctl(PR_SET_SECCOMP)`
+    (§ 10; `rr` installs a filter itself) and `exit`/`_exit` trace hooks forward directly to `call_next!` without recorder I/O, `getcwd`, locks, or allocations,
+    installs `ShimState::Disabled`, disables its own auto-propagation, and bypasses its own
+    `stackable-hooks` propagation hooks in-process.
+  - When a traced parent process (with no exec-time veto armed and whose child environment does not
+    arm `AH_SAFETY_EXEC_VETO`) spawns a recognised debugger target path, `stackable-hooks` strips
+    only the command-trace shim's own entry from the child's `LD_PRELOAD` while preserving and
+    continuing to propagate all other enabled shims (including isolation shims). The
+    parent's own exec/wait hooks continue to trace the debugger invocation's `CommandStart` and
+    `CommandEnd`.
+  - Pass-through and preload removal follow recorded session policy only; untrusted child
+    environment variables (such as `RUNNING_UNDER_RR`) are never consulted.
+  - A program can leave the recording this way through its own file name: an executable called `rr`
+    counts as a debugger, whatever it does. A recording is evidence of what a session ran, not a
+    control over it. Refusing a command is the exec-time veto's task (§ 8), and pass-through is never
+    active in a process whose veto is armed.
+- **Veto-armed sessions (`AH_SAFETY_EXEC_VETO` armed in parent or child environment):**
+  - § 8 remains strictly fail-closed: debugger target paths and child environment variables never
+    suppress propagation or the exec-time veto.
+- **Disabled-state `getcwd` avoidance (all modes):**
+  - `emit_exec_command_start` short-circuits before calling `extract_command_info` / `getcwd`
+    whenever pass-through mode is active or no recorder socket is configured.
+- **Verification:** `crates/ah-command-trace-shim/tests/rr_debugger_compat.rs` and
+  `crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs` verify direct and
+  shell-launched `rr record` + `rr replay -a` (in-session and out-of-session portability plus
+  `rr dump -p`), `strace` cleanliness, co-loaded isolation shim preservation across both
+  `LD_PRELOAD` orders and symlinked paths, child-armed veto preservation, small-stack
+  (`PTHREAD_STACK_MIN`) thread execution, untrusted `RUNNING_UNDER_RR=1` non-interference, and § 8
+  veto-armed controls. Because `rr` is not in the default devshell or CI image, real-`rr` and
+  real-`strace` verification runs as a per-landing gate with `AH_REQUIRE_REAL_DEBUGGER_TESTS=1`
+  (which fails loudly instead of skipping if either binary or hardware PMU support is unavailable).
 
 ## Verification Strategy
 

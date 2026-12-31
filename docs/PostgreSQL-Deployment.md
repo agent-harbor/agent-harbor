@@ -622,6 +622,11 @@ psql -c "SELECT * FROM _sqlx_migrations ORDER BY installed_on DESC LIMIT 5;"
    - Log authentication failures
    - Monitor for unusual query patterns
 
+5. **Logins on the machines that run tasks**
+   - Tasks of the organization's members work with the logins of the server or
+     executor they run on (Git, SSH, `gh`), so everybody who may start tasks can
+     use those logins
+
 ## Further Reading
 
 - [PostgreSQL Documentation](https://www.postgresql.org/docs/)

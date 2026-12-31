@@ -247,7 +247,7 @@ fn start_watcher(
     let plan = prepare_recorder_session_watcher(&AgentType::ClaudeCode, &env, workspace)
         .expect("prepare the watch plan")
         .with_agent_pid(Some(std::process::id()))
-        .with_native_watch_socket(daemon.map(Path::to_path_buf));
+        .with_native_watch_sockets(daemon.map(Path::to_path_buf));
     let stats = plan.discovery_stats();
     let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(stop))
         .expect("Claude Code has a recorder watcher");

@@ -26,7 +26,9 @@
 
 use std::path::{Path, PathBuf};
 
+use ah_config_types::key_scopes::LayerClass;
 use anyhow::{Context as _, Result};
+use config_core::LayerLoadErrorKind;
 use tracing::{debug, info, warn};
 
 /// Run the import in the background against the daemon database at
@@ -50,15 +52,86 @@ pub fn spawn_legacy_import(database_path: PathBuf) -> tokio::task::JoinHandle<()
     })
 }
 
-/// The credentials configuration of the registry this daemon's configuration
-/// names: the registry the import reads, and the one the account limits REST
-/// API lists (milestone AL3). The host's configuration
-/// ([`crate::config::load_host_config`]), never the directory the daemon was
+/// The credentials configuration of the registry this host's configuration
+/// names: the registry the import reads, the one the account limits REST API
+/// lists (milestone AL3), and the one a local sandbox hides
+/// (`crate::credentials::sandbox_hiding`). The host's configuration
+/// ([`crate::config::load_host_config`]), never the directory the process was
 /// started in.
+///
+/// # Errors
+///
+/// When the configuration does not say which registry it is: the caller then
+/// has no registry, not the default one.
 pub fn daemon_credentials_config() -> Result<ah_credentials::CredentialsConfig> {
-    let config = crate::config::load_host_config()
-        .context("load configuration for the account limits registry")?;
-    credentials_config_of(&config)
+    credentials_config_of(&registry_host_config()?)
+}
+
+/// The host's configuration, for finding the credential registry. The load
+/// error may quote a configuration value, so it goes to the debug log only.
+fn registry_host_config() -> Result<crate::config::ConfigResult> {
+    crate::config::load_host_config().map_err(|error| {
+        debug!(error = %format!("{error:#}"), "cannot load the configuration");
+        anyhow::anyhow!(
+            "the credential registry is not known: the configuration that may name it \
+             (credentials.storage-path) does not load"
+        )
+    })
+}
+
+/// Refuse a configuration that does not say where the registry is.
+///
+/// `config-core` drops a file it cannot load and goes on, so a `storage-path`
+/// written there would read as unset. It also ignores a value of another kind
+/// at or above a protected key (`storage-path` is one) and applies the rest of
+/// the file, so such a value reads as unset exactly like a dropped file's.
+/// Refused, therefore: a host file that is invalid or has a value ignored that
+/// way, when it mentions the key (a plain substring test, deliberately loose,
+/// as for `[llm-proxy]`) or can no longer be read, and a managed or user file
+/// that cannot be read. Such a file that does not mention the key names no
+/// registry, and an administrator's unreadable system file stops nobody's
+/// launch, as for every other key. A `[credentials]` table with the key that
+/// cannot be read, and a relative path, which would name another directory in
+/// every process, are refused too.
+fn refuse_unknown_registry(config: &crate::config::ConfigResult) -> Result<()> {
+    for error in &config.layer_errors {
+        let may_name_it = match error.kind {
+            LayerLoadErrorKind::Invalid | LayerLoadErrorKind::ValueIgnored => {
+                match std::fs::read_to_string(&error.path) {
+                    Ok(text) => text.contains("storage-path") || text.contains("storage_path"),
+                    Err(_) => true,
+                }
+            }
+            LayerLoadErrorKind::Unreadable => error.scope != config_core::Scope::System,
+        };
+        if error.scope.layer_class() == LayerClass::Host && may_name_it {
+            // `LayerLoadError`'s `Display` names the file and the fault's key
+            // or position, never a value from it.
+            anyhow::bail!(
+                "the credential registry is not known: {error}; the file may set \
+                 credentials.storage-path"
+            );
+        }
+    }
+    let Some(section) = config.resolved_json.get("credentials").filter(|s| !s.is_null()) else {
+        return Ok(());
+    };
+    let path = section.get("storage-path").filter(|path| !path.is_null());
+    if (path.is_some() || !section.is_object())
+        && serde_json::from_value::<ah_credentials::CredentialsConfig>(section.clone()).is_err()
+    {
+        anyhow::bail!(
+            "the credential registry is not known: the [credentials] configuration that names \
+             it cannot be read"
+        );
+    }
+    if let Some(path) = path.and_then(serde_json::Value::as_str) {
+        anyhow::ensure!(
+            Path::new(path).is_absolute(),
+            "credentials.storage-path must be an absolute path, got {path:?}"
+        );
+    }
+    Ok(())
 }
 
 /// This host's device id, under which the daemon's server derives the
@@ -79,6 +152,7 @@ pub fn daemon_device_id() -> Result<String> {
 fn credentials_config_of(
     config: &crate::config::ConfigResult,
 ) -> Result<ah_credentials::CredentialsConfig> {
+    refuse_unknown_registry(config)?;
     let mut credentials = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
         &config.provenance,

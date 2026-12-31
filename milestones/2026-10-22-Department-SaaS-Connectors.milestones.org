@@ -1150,6 +1150,7 @@
     - [x] A CONNECT to a host no bound connector allows is refused, not tunnelled (an unlisted host gets neither a credential nor a route through the broker).
     - [x] (Decision H, approved 2026-11-19: the placeholder's `<svc>` is the credential's declared `service`.) Load bindings from the unlocked vault with `broker_bridge::load_connector_relay` (sealed hosts intersected with the manifest's), refresh and re-seal through `VaultTokenService` (§ Destination lock rule 5 and "Refresh"), serialising every `substitute` on one owner so a rotated refresh token is used once. Move `broker_bridge` out of `ah-cli` into a library the broker links if the launcher broker runs as its own executable rather than inside the `ah agent start` process. Done 2026-11-19: `broker_bridge::load_connector_bindings` (keyed on each connector credential's declared `service` through `connector_binding_specs`); `broker_bridge` stays in `ah-cli`, because the broker runs inside the `ah agent start` process (decision F3), which links both (Implementation Details).
     - [x] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the launcher broker of decision F; pending Spec Changes entry.
+    - [X] Follow-up: a placeholder is substituted only in the one header its credential authenticates with (`Authorization: Bearer <placeholder>` unless the binding names another header; `ConnectorAuthHeader` on `ConnectorEgressPolicy`), and refused anywhere else before the secret is read (`broker_ref_outside_auth_header`; the authenticating header in another form or sent twice is `broker_ref_auth_header_malformed`). An upstream answer to a request that carried a substituted secret is checked before the client sees it: every response header and the whole assembled body are searched for the secret raw, in base64 and base64url at all three alignments, in hex of either case, and after decoding percent- and JSON escapes (`ah-credential-broker` `echo::EchoGuard`); a match is answered `502 connector_broker_response_echoes_credential` with nothing of the upstream answer, the upstream is asked for `Accept-Encoding: identity`, and an answer under a coding the broker cannot read is `502 connector_broker_response_not_scannable`. The escape-stage list gains `upstream_response_echo`, closed by the new `response_echo_refusal` mechanism. Amends § Destination lock rule 3 and adds rule 6; pending Spec Changes entry.
 
 *** Verification
     - test_name: e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls
@@ -1205,6 +1206,30 @@
       file: crates/ah-workspace-template/src/lib.rs
       description: Decision H in `ah workspace init --with`, against a real temporary vault: the probe finds stripe-restricted-key under the declared stripe and not under stripe-finance (any service without a declaration); the hint for qbo-oauth is `ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>`, and an undeclared service is printed as `<service>`
       status: passing 2026-11-19
+    - test_name: a_placeholder_outside_the_credentials_auth_header_is_refused_before_the_secret_is_read
+      file: crates/ah-credential-broker/src/relay.rs
+      description: A placeholder in X-Pair beside the authenticating header, in X-Api-Key alone, in Authorization without a scheme, under another scheme, with text after it, twice in one value, and in two Authorization headers is refused with broker_ref_outside_auth_header or broker_ref_auth_header_malformed, the refusal text carries no secret, and the lend counter stays 0; the control (the authenticating header alone, scheme in lower case, an X-Pair without a placeholder) is substituted in Authorization only
+      status: pending
+    - test_name: a_named_auth_header_binding_is_honoured_and_each_binding_keeps_its_own_header
+      file: crates/ah-credential-broker/src/relay.rs
+      description: A binding to a named header takes the placeholder as that header's whole value and refuses it in Authorization; two bindings in one request are each substituted in their own header and both must be releasable
+      status: pending
+    - test_name: the_echo_guard_finds_every_encoding_at_every_alignment
+      file: crates/ah-credential-broker/src/echo.rs
+      description: The response check finds the secret raw, in base64 and base64url embedded at offsets 0, 1 and 2 of a longer encoded text, in hex of either case, percent-escaped, JSON-escaped, and percent-escaped base64; a body without it passes, and the guard's Debug carries no secret
+      status: pending
+    - test_name: a_placeholder_outside_the_authenticating_header_is_refused_by_the_running_broker
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
+      description: The real broker. A placeholder in X-Pair or X-Api-Key, or Authorization without its scheme or with text after the placeholder, is answered 403 with the refusal id, the mock upstream records no request and nothing is lent; the control (the placeholder in Authorization alone) reaches the upstream with the secret in Authorization and in no other header
+      status: pending
+    - test_name: an_upstream_that_reflects_the_credential_does_not_hand_it_to_the_client
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
+      description: The real broker. A mock upstream that reflects the received Authorization header into its error body and into a response header, raw, base64, base64url, hex, upper-case hex, percent- and JSON-escaped: every answer is 502 connector_broker_response_echoes_credential and the client receives the secret in none of those forms, while the upstream did receive the secret; the upstream is asked for Accept-Encoding identity, a br answer is 502 connector_broker_response_not_scannable, and an answer without the secret is delivered
+      status: pending
+    - test_name: a_reflected_secret_split_across_body_chunks_is_still_caught
+      file: crates/llm-api-proxy/tests/connector_egress_broker.rs
+      description: The real broker. The mock reflects the secret in a chunked body whose two chunks, written 50 ms apart, split the secret in half; the answer is still 502 connector_broker_response_echoes_credential with no part of the secret's forms delivered
+      status: pending
 
 *** Modules to Study & Entry Points
     - `crates/ah-credential-broker/src/relay.rs`: `ConnectorRelay::{register_static, register_oauth, substitute}`, `EgressRequest`, `SubstitutedRequest`, `OAuthTokenService`.
@@ -1244,6 +1269,11 @@
       summary: Decision H (a), approved 2026-11-19; this wording is agent-proposed. The placeholder's `<service>` is the service the connector Extension declares, so a connector credential is sealed under exactly that `--service` and `--credential`.
       commits: 11a45cd115
       approval: approved 2026-11-21 by operator, relayed by fm-mgr
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Credential Vault Acquisition and Egress Brokering, Destination lock (the order sentence; rule 3; new rule 6); The connector server (outbound HTTP rule 4); Key Integration Tests
+      summary: This wording is agent-proposed. Rule 3: a placeholder is substituted only in the one header its credential authenticates with (Authorization in the Bearer scheme unless the binding names another header, whose whole value is then the placeholder); in any other header it is refused (broker_ref_outside_auth_header), and the authenticating header in another form or sent twice is refused (broker_ref_auth_header_malformed), because an API may echo any header it receives back to the sandbox. The order sentence states the order the broker checks in (rule 3 first, then rules 1 and 2). Rule 6: an answer to a request that carried a substituted secret is refused (502 connector_broker_response_echoes_credential, nothing of the answer delivered) when a response header or the assembled body holds the secret raw, in base64 or base64url at any alignment, in hex, or percent- or JSON-escaped; the broker asks for an uncoded answer and refuses a coding it cannot read (connector_broker_response_not_scannable); refuse rather than redact, and the upstream has already acted on the request. Connector server rule 4 names the Authorization header.
+      commits: pending (uncommitted)
+      approval: pending
 
 *** Implementation Details
     Substitution is header-values-only by design (§ Destination lock rule 3),

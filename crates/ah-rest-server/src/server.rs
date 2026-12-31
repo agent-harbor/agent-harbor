@@ -431,6 +431,11 @@ impl Server {
             config.deployment_mode,
         )
         .map_err(ServerError::Internal)?;
+        // Execution profiles whose launches are refused until they are published
+        // again. A hosted deployment's revisions belong to its tenants.
+        if crate::hosted_placement::local_execution_allowed(&config) {
+            crate::sudo_authority::name_unproven_revisions(&state.db).await;
+        }
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
@@ -1259,6 +1264,7 @@ impl Server {
             ui_auth: Some(state.ui_auth.clone()),
         };
         let novnc_tenant_config = tenant_config.clone();
+        let novnc_auth_config = tenant_config.auth_config.clone();
 
         // The middleware, outermost first.
         // NOTE: Tenant middleware must run before rate limiting so authenticated
@@ -1418,12 +1424,18 @@ impl Server {
         // so `/novnc/*` is handled by the proxy rather than swallowed by the
         // SPA's catch-all. Since M6 there is no global remote-view fallthrough.
         // See `crate::handlers::novnc_proxy`.
-        let novnc = crate::handlers::novnc_proxy::router(novnc_state).layer(
-            axum::middleware::from_fn_with_state(
+        let novnc = crate::handlers::novnc_proxy::router(novnc_state)
+            .layer(axum::middleware::from_fn_with_state(
                 create_tenant_layer(novnc_tenant_config),
                 tenant_middleware,
-            ),
-        );
+            ))
+            // Outside the tenant layer, so it holds whatever authentication
+            // the deployment configured. A route layer: the answer of the
+            // merged application for an unknown path stays as it is.
+            .route_layer(axum::middleware::from_fn_with_state(
+                novnc_auth_config,
+                crate::data_auth::refuse_agent_credential,
+            ));
         app = app.merge(novnc);
 
         // When webui serving is enabled, merge the static asset router as a

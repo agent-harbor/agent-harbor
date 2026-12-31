@@ -1653,6 +1653,43 @@ fn envelope_launch(
     }
 }
 
+/// The variables by which a launcher is told of sudo and network permissions.
+/// None of them reaches a session unless this server sets it.
+fn is_permission_var(name: &str) -> bool {
+    // Windows ignores the case of a variable's name.
+    let name = name.to_ascii_uppercase();
+    name.starts_with("AH_SUDO_") || name.starts_with("AH_NET_")
+}
+
+/// The permission variables this process was started with, which a launch removes.
+fn inherited_permission_vars() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| is_permission_var(name))
+        .collect()
+}
+
+/// The last step of a launch's environment: hand the launcher the sudo settings
+/// the server decided on for the session, and say that they are all of them, so
+/// that it adds none of its own. No other permission variable stays, whatever
+/// part of the launch named it.
+fn settle_permission_vars(
+    env_vars: &mut Vec<(String, String)>,
+    sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
+) -> anyhow::Result<()> {
+    env_vars.retain(|(name, _)| !is_permission_var(name));
+    let settled = ah_config_types::sudo::SUDO_SETTLED_VAR;
+    env_vars.push((settled.to_string(), "1".to_string()));
+    let sudo = sandbox.and_then(|sandbox| sandbox.sudo.as_ref());
+    if let Some(sudo) = sudo.filter(|sudo| sudo.is_armed()) {
+        env_vars.push((
+            "AH_SUDO_CONFIG_JSON".to_string(),
+            serde_json::to_string(sudo).context("encode the session's sudo settings")?,
+        ));
+    }
+    Ok(())
+}
+
 /// Everything a dormant-session relaunch hands the agent executor.
 #[derive(Debug)]
 struct ResumedLaunchInputs {
@@ -5316,6 +5353,7 @@ impl TaskExecutor {
         let mut envelope =
             envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         envelope.env_remove.extend(telemetry.remove);
+        envelope.env_remove.extend(inherited_permission_vars());
         // M7d: as on the first launch, the launcher brokers only the
         // connectors this server names below, never ones this process
         // inherited (`push_handed_off_connectors_env`).
@@ -5478,6 +5516,7 @@ impl TaskExecutor {
         extra_cli_args.extend(resumed_agent_cli_args(launch_config).with_context(|| {
             format!("refusing to relaunch session {session_id}: its resume cannot be rendered")
         })?);
+        settle_permission_vars(&mut env_vars, session.session.sandbox.as_ref())?;
         Ok(ResumedLaunchInputs {
             prompt: prompt.unwrap_or_default(),
             agent_type,
@@ -6283,6 +6322,29 @@ impl TaskExecutor {
             })
     }
 
+    /// Say in the server's log and the session's that `[sudo]` of the task's
+    /// configuration is not used, when it would allow commands.
+    async fn say_unused_sudo(&self, session_id: &str, configuration: &serde_json::Value) {
+        let armed = configuration
+            .get("sudo")
+            .and_then(|sudo| {
+                serde_json::from_value::<ah_config_types::sudo::SudoConfig>(sudo.clone()).ok()
+            })
+            .is_some_and(|sudo| sudo.is_armed());
+        if !armed {
+            return;
+        }
+        let message = "`[sudo]` of the configuration is not used for a session that a server \
+                       starts; set it in an execution profile of the organization's or team's \
+                       settings and name that profile in the task";
+        warn!(session_id = %session_id, "{message}");
+        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        let event = SessionEvent::log(SessionLogLevel::Warn, message.to_string(), None, now_ms);
+        if let Err(error) = self.session_store.add_session_event(session_id, event).await {
+            warn!(session_id = %session_id, %error, "the session's log does not say it");
+        }
+    }
+
     /// The configuration inputs a relaunch of `internal_session` resolves:
     /// those its launch recorded, so a running task keeps the resolution it
     /// launched with, else gathered now
@@ -6628,6 +6690,22 @@ impl TaskExecutor {
                     crate::admission::describe(&refusals)
                 );
             }
+        }
+        // A session may carry sudo settings that its contract does not have,
+        // or have no contract.
+        let refusals = crate::sudo_authority::judge_dispatch(
+            self.admission_database(),
+            &org_id,
+            session.sandbox.as_ref().and_then(|sandbox| sandbox.sudo.as_ref()),
+            contract.as_ref(),
+        )
+        .await;
+        if !refusals.is_empty() {
+            anyhow::bail!(
+                "refusing to launch session {}: {}",
+                session.id,
+                crate::admission::describe(&refusals)
+            );
         }
 
         // Asked apart from the contract above, which a session added to the
@@ -8024,36 +8102,6 @@ impl TaskExecutor {
             &mut extra_cli_args,
         )?;
 
-        // Configurable Sudo Broker (M6): when the session's sandbox carries an
-        // armed `[sudo]` config, export it as `AH_SUDO_CONFIG_JSON` so the
-        // launched agent process's arm path (`AgentStartArgs::arm_sudo_broker`,
-        // which reads this var) arms the per-session broker — the same effect as
-        // passing the CLI `--allowed-sudo-commands` / `--allow-dynamic-sudo`
-        // flags. When no sudo config is present, nothing is exported and the
-        // launch is unchanged.
-        if let Some(sudo_cfg) =
-            internal_session.session.sandbox.as_ref().and_then(|s| s.sudo.as_ref())
-        {
-            if sudo_cfg.is_armed() {
-                match serde_json::to_string(sudo_cfg) {
-                    Ok(json) => {
-                        env_vars.push(("AH_SUDO_CONFIG_JSON".to_string(), json));
-                        info!(
-                            session_id = %session_id,
-                            "Armed sudo broker for session via AH_SUDO_CONFIG_JSON"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            session_id = %session_id,
-                            error = %e,
-                            "Failed to serialize sudo config; broker not armed for session"
-                        );
-                    }
-                }
-            }
-        }
-
         // Determine the agent type to use for spawning.
         // If an ACP launch command is specified, use the ACP agent type to enable
         // the ACP bridge for communication with the external agent.
@@ -8207,12 +8255,16 @@ impl TaskExecutor {
             // The task's own configuration (CKS-M2): its organization's and
             // team's database layers, its workspace file and its repository's
             // files, as the launcher resolves them.
-            match crate::task_config::resolve_task_configuration_blocking(
+            let resolved = crate::task_config::resolve_task_configuration_blocking(
                 task_config.clone(),
                 Vec::new(),
             )
-            .await
-            .and_then(|resolved| crate::config::org_context_from_configuration(&resolved.json))
+            .await;
+            if let Ok(resolved) = &resolved {
+                self.say_unused_sudo(session_id, &resolved.json).await;
+            }
+            match resolved
+                .and_then(|resolved| crate::config::org_context_from_configuration(&resolved.json))
             {
                 Ok(Some(ctx)) => match ctx.people_prose_preamble_from_config() {
                     Some(preamble) => format!("{preamble}\n\n{base}"),
@@ -8271,12 +8323,14 @@ impl TaskExecutor {
         .with_context(|| format!("refusing to launch session {session_id}"))?;
         env_vars.extend(manager_env);
         extra_cli_args.extend(manager_args);
+        settle_permission_vars(&mut env_vars, internal_session.session.sandbox.as_ref())?;
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`); no session
         // inherits the daemon's own telemetry variables (`session_telemetry_env`).
         let mut env_remove = envelope.env_remove;
         env_remove.extend(telemetry_remove);
+        env_remove.extend(inherited_permission_vars());
         // M7d: the launcher brokers only the connectors this server named
         // (`push_handed_off_connectors_env`), never ones this process inherited.
         env_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
@@ -9993,6 +10047,11 @@ impl TaskExecutor {
             task_branch.map(str::to_string),
         );
         cmd.args(create.args());
+        // For a sandboxed session it refuses a workspace whose copy would show
+        // a place that the sandbox hides, before it makes the copy.
+        cmd.args(ah_core::branch_ops::sandbox_arg(
+            !session_requests_no_sandbox(session),
+        ));
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.

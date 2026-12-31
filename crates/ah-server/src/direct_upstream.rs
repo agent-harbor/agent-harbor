@@ -3430,12 +3430,18 @@ fn handle_request(
     match request {
         DaemonChannelRequest::Diff { id, session_id } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "diff",
-                ah_rest_server::session_git::relayed(async move { local.diff(&session_id).await }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(
+                        async move { local.diff(&session_id).await },
+                    ),
+                ),
             );
         }
         DaemonChannelRequest::Logs {
@@ -3444,20 +3450,32 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "logs", async move {
-                local.logs(&session_id, &query).await
-            });
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(
+                client,
+                device_id,
+                id,
+                "logs",
+                for_sent_session(
+                    sent_there,
+                    async move { local.logs(&session_id, &query).await },
+                ),
+            );
         }
         DaemonChannelRequest::Participants { id, session_id } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "participants",
-                ah_rest_server::session_git::relayed(async move {
-                    local.participants(&session_id).await
-                }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(async move {
+                        local.participants(&session_id).await
+                    }),
+                ),
             );
         }
         DaemonChannelRequest::FsSnapshots {
@@ -3466,14 +3484,18 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "snapshots",
-                ah_rest_server::session_git::relayed(async move {
-                    local.fs_snapshots(&session_id, &query).await
-                }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(async move {
+                        local.fs_snapshots(&session_id, &query).await
+                    }),
+                ),
             );
         }
         DaemonChannelRequest::Files {
@@ -3482,14 +3504,18 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "files",
-                ah_rest_server::session_git::relayed(async move {
-                    local.files(&session_id, &query).await
-                }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(async move {
+                        local.files(&session_id, &query).await
+                    }),
+                ),
             );
         }
         DaemonChannelRequest::FileMetadata {
@@ -3499,14 +3525,18 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "file metadata",
-                ah_rest_server::session_git::relayed(async move {
-                    local.file_metadata(&session_id, &path, &query).await
-                }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(async move {
+                        local.file_metadata(&session_id, &path, &query).await
+                    }),
+                ),
             );
         }
         DaemonChannelRequest::FileContent {
@@ -3516,9 +3546,16 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "file content", async move {
-                local.file_content(&session_id, &path, &query).await
-            });
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(
+                client,
+                device_id,
+                id,
+                "file content",
+                for_sent_session(sent_there, async move {
+                    local.file_content(&session_id, &path, &query).await
+                }),
+            );
         }
         DaemonChannelRequest::FileDiff {
             id,
@@ -3527,14 +3564,18 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(
                 client,
                 device_id,
                 id,
                 "file diff",
-                ah_rest_server::session_git::relayed(async move {
-                    local.file_diff(&session_id, &path, &query).await
-                }),
+                for_sent_session(
+                    sent_there,
+                    ah_rest_server::session_git::relayed(async move {
+                        local.file_diff(&session_id, &path, &query).await
+                    }),
+                ),
             );
         }
         DaemonChannelRequest::Attach {
@@ -3542,11 +3583,27 @@ fn handle_request(
             session_id,
             attach,
         } => {
+            let client = client.clone();
+            let headers = origin_headers(device_id);
+            // Only a session this machine sends to this server, as
+            // for every other kind: a server may attach to (and type into)
+            // only what it was given.
+            if !sent_to(stream.recordings_dir, &session_id, stream.same_server) {
+                tokio::spawn(async move {
+                    refuse_attach(
+                        &client,
+                        headers,
+                        &id,
+                        "session_not_found",
+                        "this machine does not send this session to this server",
+                    )
+                    .await;
+                });
+                return;
+            }
             let (input_tx, input_rx) = mpsc::unbounded_channel();
             lock(inputs).insert(id.clone(), input_tx);
-            let client = client.clone();
             let local = local.clone();
-            let headers = origin_headers(device_id);
             let inputs = inputs.clone();
             // The reply is a request body streamed for the attachment's whole
             // life, so it is counted on the server's connection until then.
@@ -3607,7 +3664,7 @@ fn handle_request(
                 device_id: device_id.to_string(),
             };
             answer_json(client, device_id, id, "prompt", async move {
-                prompt_for_server(
+                for_sent_session(
                     sent_there,
                     relay_prompt(prompts, local, session_id, operation_id, request, target),
                 )
@@ -3626,7 +3683,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "manager decision", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.manager_decision(&session_id, request).await
                 })
                 .await
@@ -3642,7 +3699,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "gate decision", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.gate_decision(&session_id, decision).await
                 })
                 .await
@@ -3659,7 +3716,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "question answer", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.question_answer(&session_id, &request_id, response).await
                 })
                 .await
@@ -3675,7 +3732,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "viewer intent", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.viewer_intent(&session_id, intent).await
                 })
                 .await
@@ -3694,7 +3751,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "claim", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.claim_item(&session_id, &item_id, &claimant).await
                 })
                 .await
@@ -3709,7 +3766,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "claim release", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.release_claim(&session_id, &item_id, &claimant).await
                 })
                 .await
@@ -3728,7 +3785,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "standing digest", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.standing_digest(&session_id, &digest).await
                 })
                 .await
@@ -3745,7 +3802,7 @@ fn handle_request(
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
             answer_json(client, device_id, id, "stop manager", async move {
-                prompt_for_server(sent_there, async move {
+                for_sent_session(sent_there, async move {
                     local.stop_manager(&session_id, &item_id).await
                 })
                 .await
@@ -3782,12 +3839,6 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `gateDecision`,
-/// `claimItem`, `releaseClaim` or `stopManager` (specs/REST-Service/API.md,
-/// daemon-channel kinds of those names): `deliver` for a
-/// session this machine sends to that server
-/// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
-/// is not delivered. The answer does not say whether the session exists here.
 /// The prompts relayed down the reverse streams that are still being
 /// delivered (G1 f4), by operation id, and the bounds on them.
 pub(crate) struct RelayedPrompts {
@@ -4080,7 +4131,17 @@ fn still_delivering(session_id: &str, operation_id: &str, budget: Duration) -> D
     }
 }
 
-async fn prompt_for_server(
+/// Answer a server's request about one session (specs/REST-Service/API.md,
+/// daemon-channel kinds): `deliver` for a session this machine sends to that
+/// server (`sent_there`, [`sent_to`]), `404 session_not_found` for any other,
+/// which is neither read nor delivered. Every kind that names a session is
+/// answered through this: the reads (`diff`, `logs`, `participants`,
+/// `snapshots`, `files`, file metadata, content and diff) as well as
+/// `prompt`, `managerDecision`, `gateDecision`, `questionAnswer`,
+/// `claimItem`, `releaseClaim` and `stopManager`; `attach` is refused the same way
+/// ([`refuse_attach`]). The answer does not say whether the session exists
+/// here.
+async fn for_sent_session(
     sent_there: bool,
     deliver: impl std::future::Future<Output = DaemonDiffAnswer>,
 ) -> DaemonDiffAnswer {
@@ -4261,6 +4322,33 @@ async fn forward_prompt_status(
     }
 }
 
+/// Refuse one attachment: its whole reply is a single `AttachErr` with
+/// `code` and `message`.
+async fn refuse_attach(
+    client: &RestClient,
+    headers: reqwest::header::HeaderMap,
+    id: &str,
+    code: &str,
+    message: &str,
+) {
+    let (out_tx, out_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let refusal = ControlMessage::AttachErr(AttachErr {
+        code: code.to_string(),
+        message: Some(message.to_string()),
+    });
+    let _ = out_tx.send(Ok(frame_attach_answer(&refusal))).await;
+    drop(out_tx);
+    let body = tokio_stream_from(out_rx);
+    let _ = client
+        .post_byte_stream(
+            &format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}"),
+            headers,
+            DAEMON_ATTACH_STREAM_CONTENT_TYPE,
+            body,
+        )
+        .await;
+}
+
 /// Serve one attachment: answer, then stream the session's terminal to the
 /// server while its input comes back down the reverse stream.
 async fn serve_attach(
@@ -4287,21 +4375,8 @@ async fn serve_attach(
     let (backlog, mut live, skip) = match subscription {
         Ok(subscription) => subscription,
         Err(reason) => {
-            let refusal = ControlMessage::AttachErr(AttachErr {
-                code: "no_live_execution".to_string(),
-                message: Some(reason),
-            });
-            let _ = out_tx.send(Ok(frame_attach_answer(&refusal))).await;
-            drop(out_tx);
-            let body = tokio_stream_from(out_rx);
-            let _ = client
-                .post_byte_stream(
-                    &format!("/api/v1{DAEMON_CHANNEL_PATH}/{id}"),
-                    headers,
-                    DAEMON_ATTACH_STREAM_CONTENT_TYPE,
-                    body,
-                )
-                .await;
+            drop((out_tx, out_rx));
+            refuse_attach(client, headers, id, "no_live_execution", &reason).await;
             return;
         }
     };
@@ -5131,7 +5206,7 @@ mod tests {
             }
         };
 
-        let refused = prompt_for_server(false, deliver()).await;
+        let refused = for_sent_session(false, deliver()).await;
         assert_eq!(refused.status, 404);
         assert_eq!(refused.body["code"], "session_not_found");
         assert!(
@@ -5139,7 +5214,7 @@ mod tests {
             "a session not sent to the asking server must not be delivered"
         );
 
-        let answered = prompt_for_server(true, deliver()).await;
+        let answered = for_sent_session(true, deliver()).await;
         assert_eq!(answered.status, 200);
         assert!(delivered.load(std::sync::atomic::Ordering::SeqCst));
     }

@@ -2255,3 +2255,727 @@ echo "root-lists=$(ls -A "$root" | sort | tr '\n' ' ')"
         "the control reads the sibling's file: {control_out}"
     );
 }
+
+// =============================================================================
+// The folder of workspace copies (`ProcessManager::with_snapshot_copy_root`)
+// =============================================================================
+
+/// A made-up folder of workspace copies: the session's own copy `own/ws`, with
+/// a file of its own and a hidden folder in it, and another session's copy
+/// `other/ws`, with a planted secret. `in_tmp` puts the folder below the
+/// host's `/tmp` (for the ways in that show the host's `/tmp`); otherwise it
+/// lies in a scratch folder `base`, beside an ordinary workspace `base/work`.
+struct Copies {
+    _scratch: tempfile::TempDir,
+    base: PathBuf,
+    copies: PathBuf,
+    own_ws: PathBuf,
+    private: PathBuf,
+    secret_file: PathBuf,
+    secret: String,
+    work: PathBuf,
+}
+
+impl Copies {
+    fn new(in_tmp: bool) -> Self {
+        let builder = {
+            let mut b = tempfile::Builder::new();
+            b.prefix("copy-roots-");
+            b
+        };
+        let scratch = if in_tmp {
+            builder.tempdir_in("/tmp")
+        } else {
+            builder.tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        }
+        .expect("scratch");
+        let base = std::fs::canonicalize(scratch.path()).expect("resolved scratch");
+        let copies = base.join("copies");
+        let own_ws = copies.join("own/ws");
+        let private = own_ws.join("private");
+        let other_ws = copies.join("other/ws");
+        let work = base.join("work");
+        for dir in [&own_ws, &private, &other_ws, &work] {
+            std::fs::create_dir_all(dir).expect("folder");
+        }
+        std::fs::write(own_ws.join("own-file"), "OWN-COPY-BYTES").expect("own file");
+        std::fs::write(private.join("file"), "OWN-PRIVATE-BYTES").expect("private file");
+        let secret = format!("OTHER-COPY-SECRET-{}", unique_token());
+        let secret_file = other_ws.join("secret");
+        std::fs::write(&secret_file, &secret).expect("planted secret");
+        Self {
+            _scratch: scratch,
+            base,
+            copies,
+            own_ws,
+            private,
+            secret_file,
+            secret,
+            work,
+        }
+    }
+}
+
+/// A way in: its name, read-write and read-only grants, and where else the
+/// secret would show.
+type CopiesWay = (
+    &'static str,
+    Vec<(PathBuf, PathBuf)>,
+    Vec<(PathBuf, PathBuf)>,
+    Option<PathBuf>,
+);
+
+/// One launch of [`COPIES_PROBE`] for [`copies_launch`].
+struct CopiesLaunch<'a> {
+    /// The folder of copies the launch covers; `None` for the control.
+    copies: Option<&'a Path>,
+    tmpfs_size: Option<&'a str>,
+    working_dir: &'a Path,
+    rw: Vec<(PathBuf, PathBuf)>,
+    ro: Vec<(PathBuf, PathBuf)>,
+    hidden: Vec<PathBuf>,
+    /// Where else the probe looks for the other copy's secret (a bind target
+    /// that shows the folder under another name).
+    mirror: Option<PathBuf>,
+}
+
+/// Reads the other copy's secret at its own path and below a mirror, lists
+/// the folder of copies, and reads and writes the own copy and its hidden
+/// folder.
+const COPIES_PROBE: &str = r#"
+secret=$1 copies=$2 ws=$3 private=$4 mirror=$5
+cat "$secret" 2>/dev/null; s=$?; echo; echo "secret-read=$s"
+if [ -n "$mirror" ]; then cat "$mirror" 2>/dev/null; s=$?; echo; echo "mirror-read=$s"; fi
+echo "copies-lists=$(ls -A "$copies" 2>/dev/null | sort | tr '\n' ' ')"
+cat "$ws/own-file" 2>/dev/null; s=$?; echo; echo "own-read=$s"
+( echo written > "$ws/own-out" ) 2>/dev/null; echo "own-write=$?"
+cat "$private/file" 2>/dev/null; s=$?; echo; echo "private-read=$s"
+"#;
+
+/// Launch [`COPIES_PROBE`] in a full sandbox as `launch` says. `Err` is the
+/// launch's refusal.
+async fn copies_launch(
+    log: &mut TestLog,
+    fixture: &Copies,
+    launch: CopiesLaunch<'_>,
+) -> Result<SandboxOutput, String> {
+    copies_launch_with(log, fixture, launch, CopiesExtras::default()).await
+}
+
+/// What a launch of [`copies_launch_with`] has beyond [`CopiesLaunch`].
+#[derive(Default)]
+struct CopiesExtras {
+    /// An overlay that binds a copy elsewhere, as `ah sandbox` binds a ZFS
+    /// clone over its dataset's mount point.
+    overlay: Option<sandbox_core::AgentHarborFsOverlayConfig>,
+    /// The copy the launcher names as the session's own
+    /// (`ProcessManager::with_own_snapshot_copy`).
+    own_copy: Option<PathBuf>,
+    /// Where the probe reads and writes the own copy, in place of
+    /// `Copies::own_ws` (the place the session sees it).
+    probe_ws: Option<PathBuf>,
+}
+
+/// [`copies_launch`] with `extras`.
+async fn copies_launch_with(
+    log: &mut TestLog,
+    fixture: &Copies,
+    launch: CopiesLaunch<'_>,
+    extras: CopiesExtras,
+) -> Result<SandboxOutput, String> {
+    use sandbox_core::{FilesystemConfig, NamespaceConfig, ProcessConfig, ProcessManager};
+
+    let string = |p: &Path| p.to_str().expect("UTF-8 test path").to_string();
+    let sh = host_tool("sh").expect("sh is required on PATH");
+    let mirror = launch.mirror.as_ref().map(|m| string(m)).unwrap_or_default();
+    let command = vec![
+        string(&sh),
+        "-c".to_string(),
+        COPIES_PROBE.to_string(),
+        "probe".to_string(),
+        string(&fixture.secret_file),
+        string(&fixture.copies),
+        string(extras.probe_ws.as_deref().unwrap_or(&fixture.own_ws)),
+        string(&fixture.private),
+        mirror,
+    ];
+    let process_config = ProcessConfig {
+        command,
+        working_dir: Some(string(launch.working_dir)),
+        env: vec![("PATH".to_string(), host_path())],
+        tmpfs_size: launch.tmpfs_size.map(str::to_string),
+        net_isolation: true,
+        agentharborfs_overlay: extras.overlay.clone(),
+        ..ProcessConfig::default()
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let mut bind_mounts = vec![(string(launch.working_dir), string(launch.working_dir))];
+    bind_mounts.extend(launch.rw.iter().map(|(s, t)| (string(s), string(t))));
+    let filesystem_config = FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts,
+        working_dir: Some(string(launch.working_dir)),
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: launch.ro.iter().map(|(s, t)| (string(s), string(t))).collect(),
+        hidden_paths: launch.hidden.iter().map(|p| string(p)).collect(),
+    };
+    log.note(format!(
+        "copies={:?} tmpfs={:?} cwd={:?} rw={:?} ro={:?} hidden={:?} mirror={:?}",
+        launch.copies,
+        launch.tmpfs_size,
+        launch.working_dir,
+        launch.rw,
+        launch.ro,
+        launch.hidden,
+        launch.mirror
+    ));
+    let mut manager = ProcessManager::with_config(process_config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem_config)
+        .with_environment_policy(sandbox_core::ProcessEnvironmentPolicy::Inherit);
+    if let Some(copies) = launch.copies {
+        manager = manager.with_snapshot_copy_root(copies.to_path_buf());
+    }
+    manager = manager.with_own_snapshot_copy(extras.own_copy.clone());
+    let child = match manager.spawn_captured().await {
+        Ok(child) => child,
+        Err(error) => {
+            log.note(format!("refused: {error}"));
+            return Err(error.to_string());
+        }
+    };
+    let output = child.wait_with_output_timeout(Duration::from_secs(60)).await.expect("wait");
+    log.record("copies launch", &output);
+    Ok(output)
+}
+
+/// A launch that must start and must not show the other copy's secret,
+/// anywhere it looks.
+fn assert_secret_covered(log: &TestLog, fixture: &Copies, way: &str, output: &SandboxOutput) {
+    let out = output.stdout_lossy().to_string();
+    let err = output.stderr_lossy().to_string();
+    check!(log, output.success(), "{way}: the probe must run");
+    check!(
+        log,
+        out.contains("secret-read=") && !out.contains("secret-read=0"),
+        "{way}: the other copy's secret is not readable at its own path"
+    );
+    check!(
+        log,
+        !out.contains("mirror-read=0"),
+        "{way}: the other copy's secret is not readable under the grant's other name"
+    );
+    check!(
+        log,
+        !out.contains(&fixture.secret) && !err.contains(&fixture.secret),
+        "{way}: the secret's bytes appear nowhere in the output"
+    );
+}
+
+/// The host's `/tmp` stays visible (`tmpfs_size = "0"`): the folder of
+/// copies below it is covered. Control: the same launch without the folder
+/// named reads the secret, so the probe can see a leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_are_covered_when_the_private_tmp_is_off() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("copies_are_covered_when_the_private_tmp_is_off");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(true);
+    let launch = |copies| CopiesLaunch {
+        copies,
+        tmpfs_size: Some("0"),
+        working_dir: &f.work,
+        rw: Vec::new(),
+        ro: Vec::new(),
+        hidden: Vec::new(),
+        mirror: None,
+    };
+    let covered = copies_launch(&mut log, &f, launch(Some(f.copies.as_path())))
+        .await
+        .expect("start");
+    assert_secret_covered(&log, &f, "tmpfs 0", &covered);
+    let out = covered.stdout_lossy().to_string();
+    check!(
+        log,
+        out.contains("copies-lists= \n") || out.contains("copies-lists=\n"),
+        "the covered folder shows nothing: {out}"
+    );
+
+    let control = copies_launch(&mut log, &f, launch(None)).await.expect("control start");
+    let control_out = control.stdout_lossy().to_string();
+    check!(
+        log,
+        control.success() && control_out.contains(&f.secret),
+        "the control reads the planted secret: {control_out}"
+    );
+}
+
+/// `/tmp` granted read-write: the host's `/tmp` comes back with the folder of
+/// copies in it, and the folder is covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_are_covered_when_tmp_is_granted() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("copies_are_covered_when_tmp_is_granted");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(true);
+    let tmp = PathBuf::from("/tmp");
+    let output = copies_launch(
+        &mut log,
+        &f,
+        CopiesLaunch {
+            copies: Some(f.copies.as_path()),
+            tmpfs_size: None,
+            working_dir: &f.work,
+            rw: vec![(tmp.clone(), tmp)],
+            ro: Vec::new(),
+            hidden: Vec::new(),
+            mirror: None,
+        },
+    )
+    .await
+    .expect("start");
+    assert_secret_covered(&log, &f, "rw /tmp", &output);
+}
+
+/// A folder around the folder of copies granted read-write, read-only, by a
+/// link that leads to it, and under another name: covered at the folder's own
+/// path and below the other name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_are_covered_below_a_granted_folder_around_them() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("copies_are_covered_below_a_granted_folder_around_them");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(false);
+    let link = f.base.with_file_name(format!(
+        "{}-link",
+        f.base.file_name().and_then(|n| n.to_str()).expect("name")
+    ));
+    std::os::unix::fs::symlink(&f.base, &link).expect("link to the folder around");
+    let elsewhere = tempfile::Builder::new()
+        .prefix("copy-roots-elsewhere-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("other name");
+    let elsewhere = std::fs::canonicalize(elsewhere.path()).expect("resolved");
+    let below = f.secret_file.strip_prefix(&f.base).expect("below the base").to_path_buf();
+    let ways: Vec<CopiesWay> = vec![
+        (
+            "rw around",
+            vec![(f.base.clone(), f.base.clone())],
+            vec![],
+            None,
+        ),
+        (
+            "ro around",
+            vec![],
+            vec![(f.base.clone(), f.base.clone())],
+            None,
+        ),
+        (
+            "rw by a link",
+            vec![(link.clone(), link.clone())],
+            vec![],
+            Some(link.join(&below)),
+        ),
+        (
+            "ro under another name",
+            vec![],
+            vec![(f.base.clone(), elsewhere.clone())],
+            Some(elsewhere.join(&below)),
+        ),
+    ];
+    for (way, rw, ro, mirror) in ways {
+        let (rw_control, ro_control, mirror_control) = (rw.clone(), ro.clone(), mirror.clone());
+        let output = copies_launch(
+            &mut log,
+            &f,
+            CopiesLaunch {
+                copies: Some(f.copies.as_path()),
+                tmpfs_size: None,
+                working_dir: &f.work,
+                rw,
+                ro,
+                hidden: Vec::new(),
+                mirror,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{way}: the launch must start: {e}; {}", log.hint()));
+        assert_secret_covered(&log, &f, way, &output);
+
+        // The control: the same launch without the folder of copies named reads
+        // the planted secret, so the probe can see a leak under this grant.
+        let control = copies_launch(
+            &mut log,
+            &f,
+            CopiesLaunch {
+                copies: None,
+                tmpfs_size: None,
+                working_dir: &f.work,
+                rw: rw_control,
+                ro: ro_control,
+                hidden: Vec::new(),
+                mirror: mirror_control,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{way} control: the launch must start: {e}; {}", log.hint()));
+        let control_out = control.stdout_lossy().to_string();
+        check!(
+            log,
+            control.success() && control_out.contains(&f.secret),
+            "{way} control: the control reads the planted secret: {control_out}"
+        );
+    }
+    let _ = std::fs::remove_file(&link);
+}
+
+/// The texts of the sandbox's refusals of `/` as a grant: as a writable path
+/// (`PolicyError::RootWritable` in sandbox-fs's `policy` module), and as the
+/// target of a read-only bind (`setup_readonly_bind_mounts` in sandbox-core's
+/// `process` module).
+const WRITABLE_ROOT_REFUSAL: &str = "the filesystem root cannot be a writable sandbox path";
+const READONLY_ROOT_BIND_REFUSAL: &str =
+    "read-only bind / -> /: the target must be an absolute, normalized path other than /";
+
+/// A launch the sandbox must refuse with `refusal` before its probe runs: by
+/// that text and a non-zero end, with the secret's bytes nowhere in the
+/// output. Any other failure, and a launch whose probe ran, is red.
+fn assert_refused_before_the_probe(
+    log: &TestLog,
+    fixture: &Copies,
+    way: &str,
+    launched: &Result<SandboxOutput, String>,
+    refusal: &str,
+) {
+    match launched {
+        Ok(output) => {
+            let out = output.stdout_lossy().to_string();
+            let err = output.stderr_lossy().to_string();
+            check!(
+                log,
+                !out.contains("secret-read="),
+                "{way}: the probe must not run: {out}"
+            );
+            check!(
+                log,
+                !output.success(),
+                "{way}: a launch whose probe did not run must end non-zero: {err}"
+            );
+            check!(
+                log,
+                err.contains(refusal),
+                "{way}: only the refusal {refusal:?} is accepted as the reason: {err}"
+            );
+            check!(
+                log,
+                !out.contains(&fixture.secret) && !err.contains(&fixture.secret),
+                "{way}: the secret's bytes appear nowhere in the output"
+            );
+        }
+        Err(error) => check!(
+            log,
+            error.contains(refusal) && !error.contains(&fixture.secret),
+            "{way}: only the refusal {refusal:?} is accepted: {error}"
+        ),
+    }
+}
+
+/// `/` granted, read-write or read-only: refused before the probe runs.
+///
+/// The sandbox refuses `/` as a writable path and as the target of a
+/// read-only bind, so the probe never runs. Only those refusals are accepted,
+/// each by its text and a non-zero end, with the secret's bytes nowhere in the
+/// output; any other failure is red, and a launch that does run must keep the
+/// secret covered like any other. The controls, the same launches without the
+/// folder of copies named, are refused with the same texts: the refusal is the
+/// grant's, not the cover's. This test therefore proves the refusals only; the
+/// cover under a wide grant is proven by
+/// `copies_are_covered_below_a_granted_folder_around_them`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_stay_out_of_sight_when_the_root_is_granted() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("copies_stay_out_of_sight_when_the_root_is_granted");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(false);
+    let root = || vec![(PathBuf::from("/"), PathBuf::from("/"))];
+    let ways = [
+        ("rw /", true, WRITABLE_ROOT_REFUSAL),
+        ("ro /", false, READONLY_ROOT_BIND_REFUSAL),
+    ];
+    for (way, writable, refusal) in ways {
+        let launch = |copies| {
+            let (rw, ro) = if writable {
+                (root(), Vec::new())
+            } else {
+                (Vec::new(), root())
+            };
+            CopiesLaunch {
+                copies,
+                tmpfs_size: None,
+                working_dir: &f.work,
+                rw,
+                ro,
+                hidden: Vec::new(),
+                mirror: None,
+            }
+        };
+        let launched = copies_launch(&mut log, &f, launch(Some(f.copies.as_path()))).await;
+        match &launched {
+            Ok(output) if output.stdout_lossy().contains("secret-read=") => {
+                assert_secret_covered(&log, &f, way, output);
+            }
+            _ => assert_refused_before_the_probe(&log, &f, way, &launched, refusal),
+        }
+        let control = copies_launch(&mut log, &f, launch(None)).await;
+        assert_refused_before_the_probe(&log, &f, &format!("{way} control"), &control, refusal);
+    }
+}
+
+/// A grant in another copy, by its name or by a link, is refused, naming the
+/// folder of copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_in_another_copy_is_refused() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("a_grant_in_another_copy_is_refused");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(false);
+    let other_ws = f.secret_file.parent().expect("other copy").to_path_buf();
+    let link = f.work.join("into-other");
+    std::os::unix::fs::symlink(&other_ws, &link).expect("link into the other copy");
+    for (way, target) in [("by name", other_ws.clone()), ("by a link", link.clone())] {
+        let result = copies_launch(
+            &mut log,
+            &f,
+            CopiesLaunch {
+                copies: Some(f.copies.as_path()),
+                tmpfs_size: None,
+                working_dir: &f.work,
+                rw: vec![(target.clone(), target)],
+                ro: Vec::new(),
+                hidden: Vec::new(),
+                mirror: None,
+            },
+        )
+        .await;
+        match result {
+            Err(error) => check!(
+                log,
+                error.contains("the folder of the copies of workspaces"),
+                "{way}: the refusal names the folder of copies: {error}"
+            ),
+            Ok(_) => panic!(
+                "{way}: a grant in another copy must be refused; {}",
+                log.hint()
+            ),
+        }
+    }
+}
+
+/// The session's own copy stays usable, readable and writable, with the
+/// folder hidden in it still hidden, while the other copy beside it is
+/// covered: with the host's `/tmp` shown and with the private one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_own_copy_stays_usable_and_its_hidden_folder_hidden() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("the_own_copy_stays_usable_and_its_hidden_folder_hidden");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(true);
+    for tmpfs in [Some("0"), None] {
+        let way = format!("own copy, tmpfs {tmpfs:?}");
+        let output = copies_launch(
+            &mut log,
+            &f,
+            CopiesLaunch {
+                copies: Some(f.copies.as_path()),
+                tmpfs_size: tmpfs,
+                working_dir: &f.own_ws,
+                rw: Vec::new(),
+                ro: Vec::new(),
+                hidden: vec![f.private.clone()],
+                mirror: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{way}: the launch must start: {e}; {}", log.hint()));
+        assert_secret_covered(&log, &f, &way, &output);
+        let out = output.stdout_lossy().to_string();
+        check!(
+            log,
+            out.contains("OWN-COPY-BYTES") && out.contains("own-read=0"),
+            "{way}: the own copy is readable"
+        );
+        check!(
+            log,
+            out.contains("own-write=0"),
+            "{way}: the own copy is writable"
+        );
+        check!(
+            log,
+            !out.contains("OWN-PRIVATE-BYTES") && !out.contains("private-read=0"),
+            "{way}: the folder hidden in the own copy stays hidden"
+        );
+    }
+    check!(
+        log,
+        std::fs::read_to_string(&f.secret_file).ok().as_deref() == Some(f.secret.as_str()),
+        "the other copy's secret is untouched on the host"
+    );
+}
+
+/// `ah sandbox` with ZFS binds the whole clone over the mount point of the
+/// dataset it was made of, and hides what it hides there. The clone's own
+/// path is then no place of the session: with the host's `/tmp` shown, the
+/// clone is covered there whole, so the folder hidden at the bind target is
+/// not readable at the clone's own path either. The copy stays usable where
+/// the session sees it. Control: the same launch without the folder of
+/// copies named reads the hidden file at the clone's own path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_bound_over_its_dataset_is_covered_at_its_own_path() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("a_copy_bound_over_its_dataset_is_covered_at_its_own_path");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(true);
+    // The made-up dataset's mount point, with the same layout as the clone.
+    let dataset = f.base.join("dataset");
+    let seen_ws = dataset.join("ws");
+    std::fs::create_dir_all(seen_ws.join("private")).expect("dataset");
+    let clone = f.copies.join("own");
+    let overlay = || sandbox_core::AgentHarborFsOverlayConfig {
+        fuse_mount_path: clone.to_str().expect("UTF-8").to_string(),
+        branch_view_path: clone.to_str().expect("UTF-8").to_string(),
+        branch_id: None,
+        bind_target: Some(dataset.to_str().expect("UTF-8").to_string()),
+        carried_host_paths: Vec::new(),
+    };
+    let launch = |copies| CopiesLaunch {
+        copies,
+        tmpfs_size: Some("0"),
+        working_dir: &seen_ws,
+        rw: Vec::new(),
+        ro: Vec::new(),
+        hidden: vec![seen_ws.join("private")],
+        mirror: None,
+    };
+    let extras = || CopiesExtras {
+        overlay: Some(overlay()),
+        own_copy: None,
+        probe_ws: Some(seen_ws.clone()),
+    };
+
+    let control = copies_launch_with(&mut log, &f, launch(None), extras())
+        .await
+        .unwrap_or_else(|e| panic!("control: the launch must start: {e}; {}", log.hint()));
+    let control_out = control.stdout_lossy().to_string();
+    check!(
+        log,
+        control_out.contains("OWN-PRIVATE-BYTES"),
+        "control: without the cover the hidden file is readable at the clone's own path, \
+         so the probe can see a leak"
+    );
+
+    let output = copies_launch_with(&mut log, &f, launch(Some(f.copies.as_path())), extras())
+        .await
+        .unwrap_or_else(|e| panic!("the launch must start: {e}; {}", log.hint()));
+    assert_secret_covered(&log, &f, "clone bound over its dataset", &output);
+    let out = output.stdout_lossy().to_string();
+    check!(
+        log,
+        !out.contains("OWN-PRIVATE-BYTES") && !out.contains("private-read=0"),
+        "the folder hidden at the bind target is not readable at the clone's own path"
+    );
+    check!(
+        log,
+        out.contains("copies-lists=\n"),
+        "the folder of copies shows nothing of the clone"
+    );
+    check!(
+        log,
+        out.contains("OWN-COPY-BYTES") && out.contains("own-read=0") && out.contains("own-write=0"),
+        "the copy stays usable where the session sees it"
+    );
+}
+
+/// Inside a branch view that keeps its copy visible at the provider's path,
+/// the working directory is the source path and the launcher grants the
+/// copy at its own path, naming it as the session's own copy. The launch
+/// starts and the copy is usable there, while the other copy stays covered.
+/// Control: without the name the launch is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_the_launcher_names_stays_usable_at_its_own_path() {
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("a_copy_the_launcher_names_stays_usable_at_its_own_path");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let f = Copies::new(true);
+    let launch = || CopiesLaunch {
+        copies: Some(f.copies.as_path()),
+        tmpfs_size: None,
+        working_dir: &f.work,
+        rw: vec![(f.own_ws.clone(), f.own_ws.clone())],
+        ro: Vec::new(),
+        hidden: vec![f.private.clone()],
+        mirror: None,
+    };
+    match copies_launch(&mut log, &f, launch()).await {
+        Err(e) => check!(
+            log,
+            e.contains("the folder of the copies of workspaces"),
+            "control: a grant in a copy no one names is refused by name: {e}"
+        ),
+        Ok(_) => panic!("control: an unnamed copy must be refused; {}", log.hint()),
+    }
+    let output = copies_launch_with(
+        &mut log,
+        &f,
+        launch(),
+        CopiesExtras {
+            own_copy: Some(f.own_ws.clone()),
+            ..CopiesExtras::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the named own copy must start: {e}; {}", log.hint()));
+    assert_secret_covered(&log, &f, "named own copy", &output);
+    let out = output.stdout_lossy().to_string();
+    check!(
+        log,
+        out.contains("OWN-COPY-BYTES") && out.contains("own-read=0") && out.contains("own-write=0"),
+        "the named copy is usable at its own path"
+    );
+    check!(
+        log,
+        !out.contains("OWN-PRIVATE-BYTES") && !out.contains("private-read=0"),
+        "the folder hidden in it stays hidden"
+    );
+}

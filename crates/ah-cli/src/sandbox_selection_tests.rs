@@ -228,6 +228,24 @@ fn every_override_flag_reaches_the_spec() {
     assert_eq!(again.overrides, cli.overrides);
 }
 
+/// The paths a user names are those of the command line, as long as no program
+/// says that it filled the command line from a configuration. That mark
+/// survives the round trip to a child.
+#[test]
+fn configured_paths_are_not_the_users() {
+    let named = ["--mount-rw", "/rw", "--overlay", "/ov"];
+    let cli = parse(&named);
+    assert_eq!(
+        cli.overrides.paths_named_by_the_user(),
+        ["/rw", "/ov"].map(std::path::PathBuf::from)
+    );
+    let cli = parse(&[&named[..], &["--configured-paths"]].concat());
+    let again = parse(&cli.overrides.to_cli_args().iter().map(String::as_str).collect::<Vec<_>>());
+    for cli in [cli, again] {
+        assert!(cli.overrides.paths_named_by_the_user().is_empty());
+    }
+}
+
 /// Exposing `/dev/kvm` implies VM workloads in the lowered `[sandbox]`
 /// settings, whatever `--allow-vms` says, as the `[sandbox]` validation
 /// (`allow-kvm` requires `vm`) expects. Checked on the lowering itself,

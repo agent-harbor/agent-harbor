@@ -522,20 +522,91 @@ impl ExtensionStore for InstalledWithBuiltins {
     }
 }
 
+/// Whether a configuration layer may set `ah-lib.path`, the ah-lib whose
+/// scripts, loop driver and prompts ah uses: the person's own settings only,
+/// never a repository's or a workspace's (`specs/Configuration.md`
+/// § "`[ah-lib]` Section"). The workspace file does not count even at its
+/// enrolled revision.
+pub fn may_set_ah_lib_path(scope: config_core::Scope) -> bool {
+    use config_core::Scope;
+    // Every layer by name, so a layer added later is decided here, not
+    // allowed by default.
+    match scope {
+        Scope::BuiltIn
+        | Scope::System
+        | Scope::Managed
+        | Scope::DbOrg
+        | Scope::DbTeam
+        | Scope::User
+        | Scope::Env
+        | Scope::CliConfig
+        | Scope::Flags => true,
+        Scope::WorkspaceFile
+        | Scope::DbWorkspace
+        | Scope::Repo
+        | Scope::DbRepo
+        | Scope::RepoUser => false,
+    }
+}
+
+/// The `ah-lib.path` that counts, for the CLI and the built-in Extensions
+/// alike. `Ok` with the merged `value` when the layer that won may set the key
+/// ([`may_set_ah_lib_path`]) and the value is absolute. Otherwise `Err` with the
+/// value of the highest layer that may set it with an absolute path, and that
+/// layer, if one did. A value whose layer nothing records does not count. A
+/// relative path would name a directory in whichever checkout ah runs in.
+pub fn counted_ah_lib_path(
+    value: &str,
+    provenance: &config_core::provenance::Provenance,
+) -> Result<String, Option<(config_core::Scope, String)>> {
+    const KEY: &str = "ah-lib.path";
+    let absolute = |path: &str| Path::new(path).is_absolute();
+    let winner = provenance.winner.get(KEY).copied();
+    if winner.is_some_and(may_set_ah_lib_path) && absolute(value) {
+        return Ok(value.to_string());
+    }
+    Err(provenance.changes.get(KEY).and_then(|history| {
+        history.iter().rev().find_map(|(scope, set)| {
+            set.as_str()
+                .filter(|path| may_set_ah_lib_path(*scope) && absolute(path))
+                .map(|path| (*scope, path.to_string()))
+        })
+    }))
+}
+
 /// The ah-lib chain built-in Extensions resolve through, chosen by **trusted**
 /// configuration only.
 ///
-/// `ah-lib.path` and `ah-lib.overlay-path` are honoured only when the layer
-/// that set them is not untrusted (`config_core::Provenance::trust_tier`): the
-/// in-tree repository files, and a workspace file not at its enrolled
-/// revision, cannot redirect where built-ins come from. A packaged ah-lib
-/// (`AH_LIB_DIR`, `AH_RUNTIME_ROOT`) is discovered as for every other asset.
+/// `ah-lib.overlay-path` is honoured only when the layer that set it is not
+/// untrusted (`config_core::Provenance::trust_tier`): the in-tree repository
+/// files, and a workspace file not at its enrolled revision, cannot redirect
+/// where built-ins come from. `ah-lib.path` is the one [`counted_ah_lib_path`]
+/// chooses, as for the CLI. Each counts only as an absolute path. A packaged
+/// ah-lib (`AH_LIB_DIR`, `AH_RUNTIME_ROOT`) is discovered as for every other
+/// asset.
 pub fn trusted_ah_lib(resolved: &J, provenance: &config_core::provenance::Provenance) -> AhLib {
+    let base = resolved
+        .get("ah-lib")
+        .and_then(|table| table.get("path"))
+        .and_then(J::as_str)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| match counted_ah_lib_path(value, provenance) {
+            Ok(path) => Some(PathBuf::from(path)),
+            Err(instead) => {
+                tracing::warn!(
+                    value,
+                    instead = instead.as_ref().map(|(_, path)| path.as_str()),
+                    "not using ah-lib.path for built-in Extensions: not from the person's own \
+                     settings, or not an absolute path"
+                );
+                instead.map(|(_, path)| PathBuf::from(path))
+            }
+        });
     let trusted_path = |key: &str| -> Option<PathBuf> {
         let scope = provenance.winner.get(key)?;
-        if provenance.trust_tier(*scope)
-            == ah_config_types::policy_floor::ConfigScopeTier::Untrusted
-        {
+        let refused = provenance.trust_tier(*scope)
+            == ah_config_types::policy_floor::ConfigScopeTier::Untrusted;
+        if refused {
             tracing::warn!(
                 key,
                 scope = scope.policy_tag(),
@@ -547,12 +618,14 @@ pub fn trusted_ah_lib(resolved: &J, provenance: &config_core::provenance::Proven
         for part in key.split('.') {
             node = node.get(part)?;
         }
-        node.as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+        node.as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            // A relative one would name a directory in whichever checkout ah
+            // runs in.
+            .filter(|path| path.is_absolute())
     };
-    AhLib::new_quiet(
-        trusted_path("ah-lib.path"),
-        trusted_path("ah-lib.overlay-path"),
-    )
+    AhLib::new_quiet(base, trusted_path("ah-lib.overlay-path"))
 }
 
 /// `$AH_HOME/cache/builtin-extensions`, or `None` without a configuration
@@ -824,6 +897,69 @@ fn materialize_embedded(
 mod tests {
     use super::*;
     use crate::store::DirExtensionStore;
+
+    /// The built-ins' ah-lib is not a repository's or workspace's choice: the
+    /// workspace file's `ah-lib.path` is not used even at its enrolled
+    /// revision, nor a relative one from the person's own file, while the
+    /// person's absolute one is. A relative overlay is not used either.
+    #[test]
+    fn a_workspaces_ah_lib_path_does_not_choose_the_builtins() {
+        use ah_config_types::policy_floor::ConfigScopeTier;
+        use config_core::Scope;
+        use config_core::provenance::Provenance;
+
+        let mine = std::env::temp_dir().join("persons-ah-lib");
+        let chosen = |scope: Scope, path: &str| {
+            let mut provenance = Provenance::default();
+            provenance.winner.insert("ah-lib.path".to_string(), scope);
+            provenance.layer_tiers.insert(scope, ConfigScopeTier::Configured);
+            let resolved = serde_json::json!({ "ah-lib": { "path": path } });
+            trusted_ah_lib(&resolved, &provenance).base_was_given()
+        };
+        let path = mine.display().to_string();
+        assert!(
+            chosen(Scope::User, &path),
+            "the person's ah-lib was not used"
+        );
+        assert!(
+            !chosen(Scope::WorkspaceFile, &path),
+            "the enrolled workspace file chose"
+        );
+        assert!(!chosen(Scope::Repo, &path), "a repository chose");
+        assert!(!chosen(Scope::User, "ah-lib"), "a relative path was used");
+
+        // As for the CLI: the person's value under a repository's that won.
+        let theirs = std::env::temp_dir().join("theirs").display().to_string();
+        let mut both = Provenance::default();
+        both.winner.insert("ah-lib.path".to_string(), Scope::Repo);
+        both.changes.entry("ah-lib.path".to_string()).or_default().extend([
+            (Scope::User, serde_json::json!(path)),
+            (Scope::Repo, serde_json::json!(theirs)),
+        ]);
+        let resolved = serde_json::json!({ "ah-lib": { "path": theirs } });
+        assert_eq!(
+            trusted_ah_lib(&resolved, &both).base_path(),
+            Some(mine.as_path()),
+            "the person's ah-lib is lost under a repository's"
+        );
+
+        let overlay = |path: &str| {
+            let mut provenance = Provenance::default();
+            provenance.winner.insert("ah-lib.overlay-path".to_string(), Scope::User);
+            let resolved = serde_json::json!({ "ah-lib": { "overlay-path": path } });
+            trusted_ah_lib(&resolved, &provenance).overlay_path().map(Path::to_path_buf)
+        };
+        assert_eq!(
+            overlay(&path),
+            Some(mine.clone()),
+            "the person's overlay was not used"
+        );
+        assert_eq!(
+            overlay("ah-lib-overlay"),
+            None,
+            "a relative overlay was used"
+        );
+    }
 
     /// How many times each manifest text was parsed ([`parse_manifest`]).
     /// Tests share the process-wide cache, so each counts only the texts it

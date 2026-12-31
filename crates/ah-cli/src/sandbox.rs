@@ -1801,7 +1801,7 @@ impl SandboxRunArgs {
             .map(PathBuf::from)
             // Keep the branch's working copy reachable at its provider path, so
             // launches inside this sandbox can confirm they are in the branch.
-            .chain(keep_branch_copy_visible)
+            .chain(keep_branch_copy_visible.clone())
             .collect();
         #[allow(unused_variables)]
         let overlay: Vec<PathBuf> =
@@ -1935,6 +1935,14 @@ impl SandboxRunArgs {
         let _stop_signals_held = ah_proc_contain::forward_signals::Forwarding::install()
             .context("failed to install the launch's stop-signal handling")?;
 
+        #[cfg(target_os = "linux")]
+        crate::credentials::sandbox_hiding::launch_places::check_command(
+            &launch_path,
+            native_source.as_deref().unwrap_or(&workspace_path),
+            &effective_config,
+            &self.overrides.paths_named_by_the_user(),
+            fs_snapshots,
+        )?;
         let prepared = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
@@ -2389,6 +2397,14 @@ impl SandboxRunArgs {
                         None,
                     )
                 };
+            // The repository root this launch itself grants for its working
+            // directory in place (`live_git_binds`), named to the sandbox:
+            // inside a copy it counts as the session's own only as sandbox-core
+            // allows (`with_own_workspace_root`).
+            let own_workspace_root = match (&agentharborfs_overlay_config, git_binds.as_slice()) {
+                (None, [root]) => Some(root.clone()),
+                _ => None,
+            };
             let mount_rw: Vec<PathBuf> = mount_rw.iter().cloned().chain(git_binds).collect();
 
             tracing::info!(
@@ -2444,13 +2460,20 @@ impl SandboxRunArgs {
             // The spec's host view: what is outside it is hidden in every
             // posture, as Agent Harbor's own state is. The working directory,
             // the writable and overlay paths and the endpoint directories the
-            // launch carries in stay.
+            // launch carries in stay. Kept apart from the hidden places above
+            // and below: they are covered first (`SandboxArgs::host_view_hidden`).
             let mut host_view_keep = vec![sandbox_working_dir.clone()];
             host_view_keep.extend(mount_rw.iter().cloned());
             host_view_keep.extend(ipc_endpoint_dirs.iter().cloned());
-            data_source_hidden.extend(
-                lowering.host_view_hidden_paths(&host_view_keep).map_err(anyhow::Error::msg)?,
-            );
+            let host_view_hidden =
+                lowering.host_view_hidden_paths(&host_view_keep).map_err(anyhow::Error::msg)?;
+            // The homes managed for agents, and the credential registry where
+            // the host's configuration puts it.
+            data_source_hidden.extend(crate::credentials::sandbox_hiding::hidden_login_paths(
+                &sandbox_working_dir,
+                &[mount_rw.as_slice(), overlay.as_slice()].concat(),
+                &self.overrides.paths_named_by_the_user(),
+            )?);
             // The spec's egress: an allowlist is an uplink behind the
             // deny-by-default firewall; `ah sandbox` runs no egress broker, so
             // a brokered sandbox has no route out.
@@ -2470,6 +2493,7 @@ impl SandboxRunArgs {
                 blacklist: &blacklist,
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
                 data_source_hidden: &data_source_hidden,
+                host_view_hidden: &host_view_hidden,
                 data_source_read_only: &[],
                 // A sandbox job: the daemon names its own database here, as
                 // it does for the drain, because the launcher's environment
@@ -2481,6 +2505,11 @@ impl SandboxRunArgs {
                     .filter(|dir| dir.is_absolute()),
                 allow_nested_sandbox,
             })?
+            // The branch's copy granted at its provider path is this
+            // session's own copy, verified above.
+            .with_own_snapshot_copy(keep_branch_copy_visible.clone())
+            .with_own_workspace_root(own_workspace_root.clone())
+            .with_own_copy_origin(crate::branch_context::own_copy_origin())
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
                 // sandbox can use the correct provider without auto-detection.
@@ -5237,9 +5266,14 @@ pub struct SandboxArgs<'a> {
     /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
     /// sealed read-only in every posture.
     pub ipc_endpoint_dirs: &'a [PathBuf],
-    /// SDS7: the directory data sources the session is not granted, hidden in
-    /// every posture (`sandbox_fs::FilesystemConfig::hidden_paths`).
+    /// SDS7: the directory data sources the session is not granted, and the
+    /// logins the launcher found on this host, hidden in every posture
+    /// (`sandbox_fs::FilesystemConfig::hidden_paths`).
     pub data_source_hidden: &'a [PathBuf],
+    /// What the spec's host view leaves out, hidden in every posture and
+    /// covered after `data_source_hidden`. A path that belongs to both lists
+    /// must be in that one: a default tool cache is never shown in it.
+    pub host_view_hidden: &'a [PathBuf],
     /// SDS7: the granted directory data sources exposed read-only, bound
     /// read-only onto themselves so a writable area around them cannot
     /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
@@ -5509,6 +5543,17 @@ fn drain_handoff_env(
 #[cfg(target_os = "linux")]
 #[allow(unexpected_cfgs)] // seccomp feature may not be defined in all configurations
 pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
+    create_sandbox_beside_state_root(args, None)
+}
+
+/// [`create_sandbox`] for a launcher whose environment no longer names
+/// `agent_harbor_state_root`, the managed state root of its launch.
+#[cfg(target_os = "linux")]
+#[allow(unexpected_cfgs)] // seccomp feature may not be defined in all configurations
+fn create_sandbox_beside_state_root(
+    args: SandboxArgs,
+    agent_harbor_state_root: Option<&Path>,
+) -> Result<sandbox_core::Sandbox> {
     use sandbox_core::NamespaceConfig;
 
     // Create namespace config with network namespace enabled by default for isolation
@@ -5656,9 +5701,14 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     fs_config.ipc_endpoint_dirs =
         args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    // In this order. A cover carries the overlays below it with what is
+    // mounted on them, so the places of logins are covered before the host
+    // view, or an overlay carried through the host view's cover would show the
+    // logins in it.
     fs_config.hidden_paths = args
         .data_source_hidden
         .iter()
+        .chain(args.host_view_hidden)
         .map(|p| p.to_string_lossy().to_string())
         .collect();
     for path in args.data_source_read_only {
@@ -5690,6 +5740,19 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
             for dir in
                 sandbox_core::policy::default_tool_cache_dirs(&home, |k| std::env::var(k).ok())
             {
+                // The sandbox carries its overlays through what it hides, so a
+                // cache folder in a hidden place gets none. The launched
+                // agent's own home needs none: it is a writable mount. An
+                // overlay around a hidden place is mounted before the place is
+                // covered, so it may stay.
+                if crate::credentials::sandbox_hiding::tool_cache_is_hidden(
+                    &dir,
+                    &[args.data_source_hidden],
+                    args.agent_harbor_daemon_dir,
+                    agent_harbor_state_root,
+                ) {
+                    continue;
+                }
                 let dir_str = dir.to_string_lossy().to_string();
                 if dir.is_dir() && !fs_config.overlay_paths.contains(&dir_str) {
                     fs_config.overlay_paths.push(dir_str);
@@ -5737,6 +5800,8 @@ pub fn create_sandbox_from_args(
             &[],
         )?
         .hidden,
+        // Nor a host view: nothing more is hidden.
+        &[],
         &[],
         &[],
         acquire_delegated_cgroup_root()?,
@@ -5744,6 +5809,7 @@ pub fn create_sandbox_from_args(
         // host-relative default.
         &resolve_sandbox_config_for_host(SandboxConfig::default(), &SandboxHostCapacity::detect()),
         SandboxMode::Dynamic,
+        None,
         None,
     )
 }
@@ -5785,7 +5851,9 @@ pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
 /// command after those values have been removed while retaining the same
 /// mandatory cgroup policy as [`create_sandbox_from_args`]. For the same
 /// reason it passes `agent_harbor_daemon_dir`, the daemon directory it
-/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]).
+/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]), and
+/// `agent_harbor_state_root`, the managed state root: a tool cache that is
+/// hidden in it gets no overlay.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_sandbox_from_args_with_cgroup_root(
@@ -5799,15 +5867,17 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     working_dir: Option<&Path>,
     ipc_endpoint_dirs: &[PathBuf],
     data_source_hidden: &[PathBuf],
+    host_view_hidden: &[PathBuf],
     data_source_read_only: &[PathBuf],
     blacklist: &[PathBuf],
     delegated_cgroup_root: PathBuf,
     resources: &SandboxConfig,
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
+    agent_harbor_state_root: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
     let cgroup = launch_resources(delegated_cgroup_root, resources)?;
-    create_sandbox(SandboxArgs {
+    let args = SandboxArgs {
         allow_network,
         allow_containers,
         allow_kvm,
@@ -5837,10 +5907,12 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         blacklist,
         ipc_endpoint_dirs,
         data_source_hidden,
+        host_view_hidden,
         data_source_read_only,
         agent_harbor_daemon_dir,
         allow_nested_sandbox: false,
-    })
+    };
+    create_sandbox_beside_state_root(args, agent_harbor_state_root)
 }
 
 /// Create a macOS sandbox configuration (returns launcher arguments)
@@ -12298,6 +12370,7 @@ exit 0"#;
             blacklist: &[],
             ipc_endpoint_dirs: &[],
             data_source_hidden: &[],
+            host_view_hidden: &[],
             data_source_read_only: &[],
             agent_harbor_daemon_dir: Some(&run_root),
             allow_nested_sandbox: false,
@@ -12320,6 +12393,7 @@ exit 0"#;
             &[],
             &[],
             &[],
+            &[],
             cgroup_root,
             &resolve_sandbox_config_for_host(
                 SandboxConfig::default(),
@@ -12327,6 +12401,7 @@ exit 0"#;
             ),
             SandboxMode::Dynamic,
             Some(&start_root),
+            None,
         )
         .expect("ah agent start builds its sandbox");
         assert_proposal_dir(&start_root, "ah agent start");
@@ -12363,6 +12438,7 @@ exit 0"#;
             Some(&workspace),
             &[],
             &[],
+            &[],
             std::slice::from_ref(&own),
             std::slice::from_ref(&hidden),
             cgroup_root,
@@ -12372,6 +12448,7 @@ exit 0"#;
             ),
             SandboxMode::Static,
             Some(&scratch.path().join("state")),
+            None,
         )
         .expect("ah agent start builds its sandbox");
         let fs = sandbox.filesystem_config().expect("a filesystem configuration");

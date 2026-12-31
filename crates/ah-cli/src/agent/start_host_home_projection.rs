@@ -525,7 +525,17 @@ fn pinned_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConf
 
 /// The projection root: `<AH state root>/host-home-credentials`.
 pub(super) fn projections_root() -> anyhow::Result<PathBuf> {
-    Ok(super::ah_managed_state_root()?.join(HOST_HOME_PROJECTIONS_DIR))
+    Ok(AgentStartArgs::host_home_projections_dir(
+        &super::ah_managed_state_root()?,
+    ))
+}
+
+impl AgentStartArgs {
+    /// The projection root under `state_root`. A local sandbox hides it
+    /// (`crate::credentials::sandbox_hiding`).
+    pub(crate) fn host_home_projections_dir(state_root: &Path) -> PathBuf {
+        state_root.join(HOST_HOME_PROJECTIONS_DIR)
+    }
 }
 
 /// The projection home of `account_name` for `agent` under `root`.

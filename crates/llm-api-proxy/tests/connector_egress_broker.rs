@@ -18,7 +18,13 @@
 //!   TCP connection and every request they decode, and answer a fixed response.
 //!   A real SaaS account would put a real credential on the network and make the
 //!   test depend on a third party; what is under test is what the broker sends,
-//!   and the recording server is the oracle for exactly that.
+//!   and the recording server is the oracle for exactly that. Its echo routes
+//!   reflect the request's `Authorization` header into an error body
+//!   or a response header, in a chosen encoding, or into a chunked body split
+//!   inside the secret: what a real API's error page may do, made certain, so
+//!   what the broker hands back to the client can be checked against it. No
+//!   real API reflects a credential on demand, which is why a stand-in is
+//!   needed for this half at all.
 //! - **Their certificates** come from a test root generated per test, which the
 //!   broker is told to trust *instead of* the platform store
 //!   (`BrokerUpstream::with_roots_pem`). Production trusts the platform store;
@@ -176,9 +182,19 @@ impl MockSaas {
                     let Some(request) = read_request(&mut tls).await else {
                         return;
                     };
-                    let response = respond(&request.target);
+                    let pieces = respond(&request);
                     recorder.lock().unwrap().requests.push(request);
-                    let _ = tls.write_all(response.as_bytes()).await;
+                    // Each piece is written and flushed on its own, with a
+                    // pause between them, so a body split into pieces reaches
+                    // the broker as separate reads (separate HTTP chunks).
+                    for (index, piece) in pieces.iter().enumerate() {
+                        if index > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        if tls.write_all(piece).await.is_err() || tls.flush().await.is_err() {
+                            return;
+                        }
+                    }
                     let _ = tls.shutdown().await;
                 });
             }
@@ -195,23 +211,127 @@ impl MockSaas {
     }
 }
 
-fn respond(target: &str) -> String {
-    let (status, location) = match target {
-        "/redirect-sibling" => ("302 Found", Some(format!("https://{SIBLING_HOST}/v1/x"))),
-        "/redirect-unrelated" => ("302 Found", Some(format!("https://{UNRELATED_HOST}/"))),
-        "/redirect-protocol-relative" => ("302 Found", Some(format!("//{SIBLING_HOST}/v1/x"))),
-        "/redirect-relative" => ("302 Found", Some("/v1/next".to_string())),
-        "/redirect-other-port" => ("302 Found", Some(format!("https://{API_HOST}:8443/v1/x"))),
-        _ => ("200 OK", None),
+/// The mock's answer to `request`, as the byte pieces it is written in.
+///
+/// `/redirect-*` answer a 302 and everything else a 200, except the echo
+/// routes, which stand for an upstream that reflects the request's
+/// `Authorization` header back: `/echo-body?enc=<e>` puts it in an
+/// error body, `/echo-header?enc=<e>` in a response header, both encoded as
+/// [`encode_echo`] names; `/echo-chunked` sends it raw in a chunked body
+/// split in the middle of the secret, in two pieces; `/echo-br` answers a
+/// body under a content coding the broker cannot read.
+fn respond(request: &Recorded) -> Vec<Vec<u8>> {
+    let (path, query) = request.target.split_once('?').unwrap_or((request.target.as_str(), ""));
+    let encoding = query.strip_prefix("enc=").unwrap_or("raw");
+    let reflected = request.header("authorization").unwrap_or_default().to_string();
+    let (status, location, extra_header, body) = match path {
+        "/redirect-sibling" => (
+            "302 Found",
+            Some(format!("https://{SIBLING_HOST}/v1/x")),
+            None,
+            None,
+        ),
+        "/redirect-unrelated" => (
+            "302 Found",
+            Some(format!("https://{UNRELATED_HOST}/")),
+            None,
+            None,
+        ),
+        "/redirect-protocol-relative" => (
+            "302 Found",
+            Some(format!("//{SIBLING_HOST}/v1/x")),
+            None,
+            None,
+        ),
+        "/redirect-relative" => ("302 Found", Some("/v1/next".to_string()), None, None),
+        "/redirect-other-port" => (
+            "302 Found",
+            Some(format!("https://{API_HOST}:8443/v1/x")),
+            None,
+            None,
+        ),
+        "/echo-body" => (
+            "401 Unauthorized",
+            None,
+            None,
+            Some(format!(
+                "{{\"error\":\"invalid credential\",\"received\":\"{}\"}}",
+                encode_echo(encoding, reflected.as_bytes())
+            )),
+        ),
+        "/echo-header" => (
+            "401 Unauthorized",
+            None,
+            Some(format!(
+                "x-received-authorization: {}\r\n",
+                encode_echo(encoding, reflected.as_bytes())
+            )),
+            None,
+        ),
+        "/echo-chunked" => {
+            let body = format!("{{\"error\":\"invalid credential\",\"received\":\"{reflected}\"}}");
+            // Split inside the secret itself: neither piece holds it whole.
+            let at = body.find(SECRET).expect("the reflected header carries the secret")
+                + SECRET.len() / 2;
+            let chunk = |text: &str| format!("{:x}\r\n{text}\r\n", text.len()).into_bytes();
+            let head = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+            let mut first = head.as_bytes().to_vec();
+            first.extend(chunk(&body[..at]));
+            let mut second = chunk(&body[at..]);
+            second.extend_from_slice(b"0\r\n\r\n");
+            return vec![first, second];
+        }
+        "/echo-br" => (
+            "200 OK",
+            None,
+            Some("content-encoding: br\r\n".to_string()),
+            Some("not-really-brotli".to_string()),
+        ),
+        _ => ("200 OK", None, None, None),
     };
-    let body = "{\"ok\":true}";
+    let body = body.unwrap_or_else(|| "{\"ok\":true}".to_string());
     let location = location.map(|l| format!("location: {l}\r\n")).unwrap_or_default();
-    format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{location}content-length: {}\r\n\
-         connection: close\r\n\r\n{body}",
-        body.len()
-    )
+    let extra_header = extra_header.unwrap_or_default();
+    vec![
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{location}{extra_header}\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    ]
 }
+
+/// `bytes` in the encoding a reflecting upstream might use: `raw`, `base64`
+/// (RFC 4648 §4), `base64url` (§5, unpadded), `hex`, `hex-upper`, `percent`
+/// (every byte as `%XX`, RFC 3986 §2.1) or `json-unicode` (every byte as a
+/// JSON `\u00XX` escape, RFC 8259 §7).
+fn encode_echo(encoding: &str, bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    match encoding {
+        "raw" => String::from_utf8_lossy(bytes).to_string(),
+        "base64" => base64::engine::general_purpose::STANDARD.encode(bytes),
+        "base64url" => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+        "hex" => hex::encode(bytes),
+        "hex-upper" => hex::encode_upper(bytes),
+        "percent" => bytes.iter().map(|b| format!("%{b:02X}")).collect(),
+        "json-unicode" => bytes.iter().map(|b| format!("\\u{b:04x}")).collect(),
+        other => panic!("unknown echo encoding {other}"),
+    }
+}
+
+/// Every encoding [`encode_echo`] knows: the set the broker's response check
+/// must catch.
+const ECHO_ENCODINGS: [&str; 7] = [
+    "raw",
+    "base64",
+    "base64url",
+    "hex",
+    "hex-upper",
+    "percent",
+    "json-unicode",
+];
 
 /// Read one HTTP/1.1 request (`content-length` bodies only: the broker always
 /// sends one).
@@ -1040,4 +1160,218 @@ async fn the_broker_admits_only_a_client_holding_the_session_proxy_secret() {
     assert_eq!(fx.api.connections(), 0, "nothing was dialled");
     assert_eq!(fx.unrelated.connections(), 0);
     assert_eq!(fx.lends().await, 0, "nothing was lent");
+}
+
+/// The request half: the broker substitutes a placeholder only in
+/// the one header its credential authenticates with (`Authorization: Bearer`
+/// for every binding here). A placeholder in any other header (one the
+/// upstream might reflect, `X-Pair`, or a vendor-style `X-Api-Key`) is
+/// refused with `broker_ref_outside_auth_header` before the secret is read, so
+/// the upstream never receives it; so is the right header in another form or
+/// sent twice. The control, one variable changed: the same placeholder in the
+/// authenticating header alone is substituted there and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placeholder_outside_the_authenticating_header_is_refused_by_the_running_broker() {
+    let fx = Fixture::start().await;
+    let client = fx.client();
+    let bearer = format!("Bearer {}", placeholder());
+    let url = format!("https://{API_HOST}/v1/charges");
+
+    let cases: Vec<(&str, reqwest::RequestBuilder, &str)> = vec![
+        (
+            "a reflected header beside the authenticating one",
+            client
+                .get(&url)
+                .header("authorization", &bearer)
+                .header("x-pair", format!("a={};b=1", placeholder())),
+            "broker_ref_outside_auth_header",
+        ),
+        (
+            "a vendor-style key header alone",
+            client.get(&url).header("x-api-key", placeholder()),
+            "broker_ref_outside_auth_header",
+        ),
+        (
+            "the authenticating header without its scheme",
+            client.get(&url).header("authorization", placeholder()),
+            "broker_ref_auth_header_malformed",
+        ),
+        (
+            "the authenticating header with text around the placeholder",
+            client
+                .get(&url)
+                .header("authorization", format!("Bearer {} extra", placeholder())),
+            "broker_ref_auth_header_malformed",
+        ),
+    ];
+    for (what, request, code) in cases {
+        let response = request.send().await.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(response.status(), 403, "{what}");
+        assert_eq!(refusal_of(&response), code, "{what}");
+        let body = response.text().await.expect("body");
+        assert!(!body.contains(SECRET), "{what}: {body}");
+    }
+    assert!(
+        fx.api.requests().is_empty(),
+        "the upstream recorded no request, so it never saw the secret"
+    );
+    assert_eq!(fx.lends().await, 0, "no refusal read the secret");
+
+    // The control: the placeholder in the authenticating header alone.
+    let response = client
+        .get(&url)
+        .header("authorization", &bearer)
+        .header("x-pair", "a=1;b=2")
+        .send()
+        .await
+        .expect("the authenticating header alone is served");
+    assert_eq!(response.status(), 200);
+    let received = fx.api.requests();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str()),
+        "the secret is substituted into the authenticating header"
+    );
+    assert_eq!(received[0].header("x-pair"), Some("a=1;b=2"));
+    assert!(
+        received[0].headers.iter().filter(|(_, v)| v.contains(SECRET)).count() == 1,
+        "and into no other header"
+    );
+    assert_eq!(fx.lends().await, 1);
+}
+
+/// Every form of the secret the response check claims to catch, for
+/// asserting that a client received none of them.
+fn secret_forms() -> Vec<(&'static str, String)> {
+    ECHO_ENCODINGS
+        .iter()
+        .map(|encoding| (*encoding, encode_echo(encoding, SECRET.as_bytes())))
+        .collect()
+}
+
+/// Whether any byte the client received carries the secret in a form
+/// [`secret_forms`] or the base64 of the whole reflected header names.
+fn leaks_secret(received: &str) -> Option<String> {
+    let reflected = format!("Bearer {SECRET}");
+    for (encoding, form) in secret_forms() {
+        if received.contains(&form) {
+            return Some(format!("{encoding} of the secret"));
+        }
+    }
+    for encoding in ECHO_ENCODINGS {
+        if received.contains(&encode_echo(encoding, reflected.as_bytes())) {
+            return Some(format!("{encoding} of the reflected header"));
+        }
+    }
+    None
+}
+
+/// The response half: an upstream that reflects the request's
+/// `Authorization` header (an error body that quotes it, a response header
+/// that names it) must not hand the substituted secret back to the client.
+/// For every encoding of [`ECHO_ENCODINGS`], in the body and in a header, the
+/// broker answers `502 connector_broker_response_echoes_credential` instead
+/// of the upstream's answer, and nothing the client receives carries the
+/// secret. The upstream did receive the secret (the request was sent), which
+/// is what makes the reflection real rather than a fixture that never had the
+/// secret to reflect. An answer under a content coding the broker cannot read
+/// is refused too, and the broker asks the upstream for an uncoded answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upstream_that_reflects_the_credential_does_not_hand_it_to_the_client() {
+    let fx = Fixture::start().await;
+    let client = fx.client();
+    let bearer = format!("Bearer {}", placeholder());
+
+    let mut sent = 0;
+    for route in ["/echo-body", "/echo-header"] {
+        for encoding in ECHO_ENCODINGS {
+            let what = format!("{route} {encoding}");
+            let response = client
+                .get(format!("https://{API_HOST}{route}?enc={encoding}"))
+                .header("authorization", &bearer)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            sent += 1;
+            let status = response.status();
+            let code = refusal_of(&response);
+            let headers = format!("{:?}", response.headers());
+            let body = response.text().await.expect("body");
+            assert_eq!(leaks_secret(&headers), None, "{what}: headers {headers}");
+            assert_eq!(leaks_secret(&body), None, "{what}: body {body}");
+            assert_eq!(status, 502, "{what}");
+            assert_eq!(
+                code, "connector_broker_response_echoes_credential",
+                "{what}"
+            );
+        }
+    }
+    // The upstream really was sent the secret every time: the reflection is real.
+    let received = fx.api.requests();
+    assert_eq!(received.len(), sent);
+    for request in &received {
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {SECRET}").as_str())
+        );
+        assert_eq!(
+            request.header("accept-encoding"),
+            Some("identity"),
+            "the broker asks for an answer it can read"
+        );
+    }
+
+    // A content coding the broker cannot decode cannot be checked, so it is
+    // refused rather than passed on unread.
+    let response = client
+        .get(format!("https://{API_HOST}/echo-br"))
+        .header("authorization", &bearer)
+        .header("accept-encoding", "br")
+        .send()
+        .await
+        .expect("the br answer");
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        refusal_of(&response),
+        "connector_broker_response_not_scannable"
+    );
+
+    // The control: an answer that does not reflect the secret is delivered.
+    let response = client
+        .get(format!("https://{API_HOST}/v1/charges"))
+        .header("authorization", &bearer)
+        .send()
+        .await
+        .expect("an ordinary answer");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.expect("body"), "{\"ok\":true}");
+}
+
+/// A reflected secret split across the chunks of a chunked
+/// upstream body (the mock writes the two halves as separate chunks, 50 ms
+/// apart, so they reach the broker as separate reads) is still caught: the
+/// check runs over the body the broker assembled, not over each chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reflected_secret_split_across_body_chunks_is_still_caught() {
+    let fx = Fixture::start().await;
+    let response = fx
+        .client()
+        .get(format!("https://{API_HOST}/echo-chunked"))
+        .header("authorization", format!("Bearer {}", placeholder()))
+        .send()
+        .await
+        .expect("the chunked answer");
+    let status = response.status();
+    let code = refusal_of(&response);
+    let body = response.text().await.expect("body");
+    assert_eq!(leaks_secret(&body), None, "body {body}");
+    assert_eq!(status, 502);
+    assert_eq!(code, "connector_broker_response_echoes_credential");
+    let received = fx.api.requests();
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received[0].header("authorization"),
+        Some(format!("Bearer {SECRET}").as_str())
+    );
 }

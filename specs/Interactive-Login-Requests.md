@@ -440,6 +440,8 @@ current failure mode:
 3. **No ad-hoc `/remote-view`.** There is no globally reachable remote-view
    session; the surface is created, scoped, authorized, and torn down through
    the request, and the `/novnc/` proxy is scoped to the request id and owner.
+   An agent session's credential, a Manager's token included, does not open it
+   (`403`), and the refusal is audited.
 4. **Durable, resumable wait.** The requester parks on the same substrate as
    feedback; process death does not lose the login — the request persists and
    the session resumes on completion.

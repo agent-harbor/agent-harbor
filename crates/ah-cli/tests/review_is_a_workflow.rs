@@ -1268,16 +1268,32 @@ fn marker_script(marker: &Path, export_default: bool) -> String {
 
 /// Run `ah review codebase --dry-run` in `repo`, fenced, with `envs` added.
 fn dry_run_review(repo: &Path, home: &Path, envs: &[(&str, &str)]) -> std::process::Output {
+    dry_run_review_with(repo, home, &[], &[], envs)
+}
+
+/// [`dry_run_review`] as `ah <global> review codebase … --dry-run <extra>`.
+fn dry_run_review_with(
+    repo: &Path,
+    home: &Path,
+    global: &[&str],
+    extra: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
     command
         .current_dir(repo)
+        .args(global)
         .args(["review", "codebase", "--reviewers", "security", "--dry-run"])
+        .args(extra)
         .env("AH_HOME", home)
         .env("HOME", home)
         .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
         .env_remove("AH_DETACH_AGENTS")
         .env_remove("AH_SESSION_ID")
         .env_remove(TRUST_PROJECT_LOOP_ENV)
+        // An ah-lib the caller's own environment names is not this test's.
+        .env_remove("AH_LIB_DIR")
+        .env_remove("AH_LIB_OVERLAY_DIR")
         .stdin(Stdio::null());
     for (key, value) in envs {
         command.env(key, value);
@@ -1290,10 +1306,10 @@ fn dry_run_review(repo: &Path, home: &Path, envs: &[(&str, &str)]) -> std::proce
 /// handing the run to a JavaScript loop must not have made it a way to run
 /// that repository's code on the host:
 ///
-/// - a project loop in the repository's own `.ah/ah-lib-overlay`, or in an
-///   overlay its `.agents/config.toml` names, is refused — not run, and not
-///   silently skipped — until the operator consents
-///   (`AH_REVIEW_TRUST_PROJECT_LOOP=1`) or names the overlay themselves;
+/// - the repository's own `.ah/ah-lib-overlay` is not used — neither its loop
+///   nor its prompts, consent or not — and the screen says so, until the
+///   operator names it with `--ah-lib-overlay`; an overlay its
+///   `.agents/config.toml` names is not used either;
 /// - `ah-lib/dist/workflows/review.js` and `ah-lib/dist/loops/review-fan-out.js`
 ///   planted in the reviewed tree, where the engine's other workflows look
 ///   first, are never run: the shipped loop is.
@@ -1330,6 +1346,13 @@ fn test_a_reviewed_repository_cannot_run_code_through_ah_review() {
         .expect("create the overlay");
     std::fs::write(&repository_loop, marker_script(&loop_marker, true))
         .expect("write the repository loop");
+    // And its own instructions for every reviewer.
+    let instructions =
+        repo.join(".ah/ah-lib-overlay/review-agents/fragments/Project-Instructions.md");
+    std::fs::create_dir_all(instructions.parent().expect("a parent"))
+        .expect("create the overlay's fragments");
+    std::fs::write(&instructions, "PLANTED PROJECT INSTRUCTIONS\n")
+        .expect("write the repository's instructions");
 
     let mut transcript = String::new();
     let mut record = |label: &str, output: &std::process::Output| {
@@ -1349,34 +1372,38 @@ fn test_a_reviewed_repository_cannot_run_code_through_ah_review() {
         )
     };
 
-    // 1. No consent: refused, naming the way out, and nothing ran.
-    let refused = dry_run_review(&repo, &home, &[]);
-    record("repository loop, no consent", &refused);
+    // 1. Not named: the repository's overlay is left out, loop and prompts
+    //    alike, the screen says so, and the shipped loop reviews.
+    let unnamed = dry_run_review_with(&repo, &home, &[], &["--print-prompts"], &[]);
+    record("repository overlay, not named", &unnamed);
     assert!(
-        !refused.status.success(),
+        unnamed.status.success(),
         "{}",
-        failure("a repository's project loop was accepted without consent")
-    );
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains(TRUST_PROJECT_LOOP_ENV),
-        "{}",
-        failure("the refusal does not say how to consent")
+        failure("the review did not go on with the shipped loop")
     );
     assert!(
         !loop_marker.exists(),
         "{}",
-        failure("the repository's project loop ran without consent")
+        failure("the repository's project loop ran without being named")
     );
     assert!(
-        !repo.join("target/ah-review").exists(),
+        !String::from_utf8_lossy(&unnamed.stdout).contains("PLANTED PROJECT INSTRUCTIONS"),
         "{}",
-        failure("a refused run left a run directory behind")
+        failure("the repository's overlay chose the reviewers' instructions")
+    );
+    let notice = String::from_utf8_lossy(&unnamed.stderr);
+    assert!(
+        notice.contains("ah review: not using")
+            && notice.contains(".ah/ah-lib-overlay")
+            && notice.contains("--ah-lib-overlay"),
+        "{}",
+        failure("the screen does not say the repository's overlay is not used")
     );
 
     // 2. An overlay named by the repository's configuration is no more the
-    //    operator's than `.ah/ah-lib-overlay` is. Whether the configuration
-    //    layer honours a repository's `[ah-lib]` section at all is its own
-    //    business; what must hold is that its loop does not run.
+    //    operator's than `.ah/ah-lib-overlay` is: read with `--repo`, and with
+    //    the consent given, its loop still does not run, and the screen says
+    //    the value is not used.
     let configured = scratch.path().join("configured-overlay");
     std::fs::create_dir_all(configured.join("loops")).expect("create the configured overlay");
     std::fs::write(
@@ -1398,12 +1425,27 @@ fn test_a_reviewed_repository_cannot_run_code_through_ah_review() {
         ),
     )
     .expect("write the repository config");
-    let refused = dry_run_review(&repo, &home, &[]);
-    record("configured overlay loop, no consent", &refused);
+    let repo_arg = repo.to_str().expect("utf-8 temp path");
+    let refused = dry_run_review_with(
+        &repo,
+        &home,
+        &["--repo", repo_arg],
+        &[],
+        &[(TRUST_PROJECT_LOOP_ENV, "1")],
+    );
+    record(
+        "overlay the repository's config names, with consent",
+        &refused,
+    );
     assert!(
         !loop_marker.exists(),
         "{}",
-        failure("a loop in an overlay the repository's config named ran without consent")
+        failure("a loop in an overlay the repository's config named ran")
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not using ah-lib.overlay-path"),
+        "{}",
+        failure("the screen does not say the repository's overlay-path is not used")
     );
     std::fs::remove_file(repo.join(".agents/config.toml")).expect("remove the repository config");
 
@@ -1427,18 +1469,48 @@ fn test_a_reviewed_repository_cannot_run_code_through_ah_review() {
         failure("a script the reviewed tree put under ah-lib/dist ran in place of the shipped one")
     );
 
-    // 4. With consent, the repository's loop is the operator's choice and runs.
+    // 4. Consent covers an overlay the operator's own configuration named,
+    //    not the repository's: its loop still does not run.
     std::fs::rename(
         scratch.path().join("set-aside-overlay"),
         repo.join(".ah/ah-lib-overlay"),
     )
     .expect("restore the repository overlay");
     let consented = dry_run_review(&repo, &home, &[(TRUST_PROJECT_LOOP_ENV, "1")]);
-    record("repository loop, consent", &consented);
+    record("repository loop, consent only", &consented);
     assert!(
-        consented.status.success() && loop_marker.exists(),
+        !loop_marker.exists(),
         "{}",
-        failure("with AH_REVIEW_TRUST_PROJECT_LOOP=1 the repository's project loop did not run")
+        failure("consent alone ran the repository's project loop")
+    );
+
+    // 5. Named on the command line, the repository's overlay is the
+    //    operator's choice: its loop runs.
+    let overlay = repo.join(".ah/ah-lib-overlay");
+    let overlay_arg = overlay.to_str().expect("utf-8 temp path");
+    let named = dry_run_review_with(&repo, &home, &["--ah-lib-overlay", overlay_arg], &[], &[]);
+    record("repository loop, named", &named);
+    assert!(
+        named.status.success() && loop_marker.exists(),
+        "{}",
+        failure("the overlay named with --ah-lib-overlay did not run its loop")
+    );
+
+    // 6. And its prompts are used (without its loop, so the shipped loop
+    //    prints them): the check in 1 can see them.
+    std::fs::remove_file(&repository_loop).expect("remove the repository loop");
+    let prompts = dry_run_review_with(
+        &repo,
+        &home,
+        &["--ah-lib-overlay", overlay_arg],
+        &["--print-prompts"],
+        &[],
+    );
+    record("repository prompts, named", &prompts);
+    assert!(
+        String::from_utf8_lossy(&prompts.stdout).contains("PLANTED PROJECT INSTRUCTIONS"),
+        "{}",
+        failure("the instructions of the overlay named with --ah-lib-overlay were not used")
     );
     assert!(
         !shadow_marker.exists(),

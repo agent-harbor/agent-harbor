@@ -4689,6 +4689,10 @@ t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent:
 test-dependency-manifest-contract:
     python3 tests/dependency_manifest_contract.py
 
+# Guard that cfg(ah_shim_own_strip_macos) stays unset in default repo configs and build scripts.
+test-shim-own-strip-macos-cfg-guard:
+    python3 tests/shim_own_strip_macos_cfg_guard_test.py
+
 # Build WebUI application in static mode for Electron embedding
 webui-build-static:
     WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build
