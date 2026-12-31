@@ -82,21 +82,16 @@ async fn run_probe(session: &ah_rest_api_contract::Session, workspace: &Path) ->
         timeout: Some(Duration::from_secs(120)),
     };
     // Not under `/tmp`, which the sandbox replaces with its own.
-    let run_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("run root");
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("scratch");
+    // Not there yet: the run makes it, private whatever the umask is.
+    let run_root = scratch.path().join("runs");
     let identity = RunIdentity {
         operation_id: "op_0123456789abcdef0123456789abcdef".into(),
         attempt: 1,
         task_id: "t-op-sandbox".into(),
     };
-    let (_handle, finished) = start_run(
-        &plan,
-        run_root.path(),
-        &identity,
-        workspace,
-        wrap.as_ref(),
-        &[],
-    )
-    .expect("the run starts");
+    let (_handle, finished) = start_run(&plan, &run_root, &identity, workspace, wrap.as_ref(), &[])
+        .expect("the run starts");
     let finished = finished.await.expect("the run finishes");
     match finished.outcome {
         Some(ExecutionOutcome::Exited {
