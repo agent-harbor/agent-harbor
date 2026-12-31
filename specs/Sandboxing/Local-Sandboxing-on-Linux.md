@@ -297,6 +297,8 @@ This applies to `ah sandbox` and `ah agent start` (and every launcher built on i
 
 The security floor of §5.4.1 and §5.2 is unchanged: hidden paths stay hidden, and Agent Harbor's configuration and endpoint directories stay read‑only, inside a home as anywhere else. A `readonly_paths` entry inside one of the areas above, or equal to one, is sealed again after the area is re‑opened, so it stays read‑only, and an area inside that entry is re‑opened after it; the entries are taken resolved, outermost first; `--overlay` paths are a static‑mode feature and are not mounted in dynamic mode.
 
+**The temporary directory.** _Pending approval._ A session always has a `TMPDIR` it can write. Where the caller's `TMPDIR`, `TMP` or `TEMP` names a directory that is read‑only in the sandbox, in either posture, the session gets its private `/tmp` in its place, or the private `/var/tmp` where `--tmpfs-size 0` leaves `/tmp` read‑only. The caller's directory itself stays read‑only. A value inside a writable area (the private `/tmp`, a home with a layer, a `--mount-rw` directory) is kept.
+
 **The shared build caches.** Only these, from one table in `sandbox-fs` (`SHARED_BUILD_CACHES`):
 
 1. The dev shell's build target: `$CARGO_TARGET_DIR` as the launcher's environment names it, else `${XDG_CACHE_HOME:-~/.cache}/ah/cargo-target/<workspace id>`, the directory the Agent Harbor dev shell keys by its workspace. Only that workspace's directory, not the root that holds other workspaces'.

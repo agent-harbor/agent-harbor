@@ -4561,7 +4561,7 @@ async fn run_raw_tls_mitm_launch(
                 "Starting raw MITM launch notification socket at {:?}",
                 socket_path
             );
-            Some(NotificationSocketServer::bind(&socket_path).await?)
+            Some(NotificationSocketServer::bind_or_sink_only(&socket_path).await?)
         }
         (None, Some(sink)) => {
             tracing::info!(

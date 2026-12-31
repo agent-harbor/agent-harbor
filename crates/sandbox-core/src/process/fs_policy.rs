@@ -580,6 +580,37 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Point the workload's temporary directory at a private one when the one
+    /// it inherits takes no writes in the sandbox (a `TMPDIR` outside every
+    /// writable area, such as `/scratch/me`, or in a hidden directory). A
+    /// program that finds its `TMPDIR` read-only fails at its first temporary
+    /// file. The inherited directory itself stays as the policy left it.
+    ///
+    /// Runs last, on the finished mount tree and environment. `/tmp` is
+    /// the private tmpfs; `/var/tmp` is the private one beside the home
+    /// layers, for a sandbox without a private `/tmp` (`--tmpfs-size 0`).
+    /// Where neither takes writes (static mode without a private `/tmp`), the
+    /// variables stay as they are.
+    pub(super) fn keep_temp_dir_writable(child_env: &mut ChildEnv) {
+        let Some(private) = ["/tmp", "/var/tmp"].into_iter().find(|d| takes_writes(Path::new(d)))
+        else {
+            debug!("no writable temporary directory in the sandbox; TMPDIR stays");
+            return;
+        };
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            let inherited = match child_env.get(key) {
+                Some(dir) => PathBuf::from(dir),
+                // Without a `TMPDIR` programs use `/tmp`.
+                None if key == "TMPDIR" => PathBuf::from("/tmp"),
+                None => continue,
+            };
+            if inherited.is_absolute() && !takes_writes(&inherited) {
+                debug!(key, inherited = %inherited.display(), private, "the inherited temporary directory takes no writes in the sandbox");
+                child_env.set(key, private);
+            }
+        }
+    }
+
     fn tmpfs_size(&self) -> &str {
         self.config.tmpfs_size.as_deref().unwrap_or("256m")
     }
@@ -1230,6 +1261,12 @@ fn pin_renamable_ancestors<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> 
         debug!(dir = %ancestor.display(), "pinned against renaming");
     }
     Ok(())
+}
+
+/// Whether `dir` is a directory on a mount that is not read-only.
+fn takes_writes(dir: &Path) -> bool {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    dir.is_dir() && statvfs(dir).is_ok_and(|fs| !fs.flags().contains(FsFlags::ST_RDONLY))
 }
 
 /// Whether `file` is covered the way the hidden set covers a file: by

@@ -902,7 +902,7 @@ pub(crate) fn sweep_closed_capture_dirs() {
     llm_api_proxy::capture_dir::enforce_total_cap(&root, settings.total_max_bytes, now);
 }
 
-fn request_capture_notification_socket(session_id: &str) -> PathBuf {
+fn request_capture_notification_socket(session_id: &str, sandbox: WrapperSandbox) -> PathBuf {
     let short_session: String =
         session_id.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(8).collect();
     let short_session = if short_session.is_empty() {
@@ -912,9 +912,17 @@ fn request_capture_notification_socket(session_id: &str) -> PathBuf {
     };
 
     // macOS sockaddr_un paths are short (104 bytes including the NUL). Keeping
-    // this socket directly under the OS temp dir prevents long artifact paths
-    // from breaking transparent request capture before the agent starts.
-    std::env::temp_dir().join(format!("ahrc-{}-{short_session}.sock", std::process::id()))
+    // this socket directly under a temp dir prevents long artifact paths from
+    // breaking transparent request capture before the agent starts.
+    let dir = if sandbox == WrapperSandbox::LinuxNamespace {
+        // The sandbox's private `/tmp`, by its path: this process's `TMPDIR`
+        // may lie where the sandbox is read-only, and the bind fails there
+        // (specs/LLM-Request-Capture.md, "The notification sink").
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    dir.join(format!("ahrc-{}-{short_session}.sock", std::process::id()))
 }
 
 fn inherited_notification_socket() -> Option<String> {
@@ -962,7 +970,7 @@ fn append_raw_mitm_proxy_child_env(
 
 fn recording_notification_socket(session_id: &str) -> String {
     inherited_notification_socket().unwrap_or_else(|| {
-        let socket_path = request_capture_notification_socket(session_id);
+        let socket_path = request_capture_notification_socket(session_id, WrapperSandbox::None);
         if let Some(parent) = socket_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -2639,8 +2647,12 @@ pub(crate) fn request_capture_notification_endpoint(
     let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
-            let socket = request_capture_notification_socket(session_id);
-            if !socket.parent().is_some_and(capture_dir_is_writable) {
+            let socket = request_capture_notification_socket(session_id, sandbox);
+            // The Linux sandbox's `/tmp` is its own: whether the host's takes
+            // writes says nothing about it.
+            if sandbox != WrapperSandbox::LinuxNamespace
+                && !socket.parent().is_some_and(capture_dir_is_writable)
+            {
                 return None;
             }
             socket
@@ -8498,6 +8510,13 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0] == "--notification-sink" && pair[1] == sink),
             "a sandboxed wrapper is handed the recorder's sink: {sandboxed_args:?}"
+        );
+        // Its own socket lies in the sandbox's private `/tmp`, wherever this
+        // process's `TMPDIR` points.
+        assert_eq!(
+            Path::new(&sandboxed_socket).parent(),
+            Some(Path::new("/tmp")),
+            "the sandboxed wrapper's own socket"
         );
         assert!(
             args.windows(2)

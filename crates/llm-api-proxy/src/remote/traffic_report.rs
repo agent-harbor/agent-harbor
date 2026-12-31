@@ -97,7 +97,7 @@ impl ReportSocket {
     /// Bind the notification socket at `socket` (where the recorder connects)
     /// and, when the recorder offers one, also deliver to its `sink`.
     pub async fn start(socket: &Path, sink: Option<&Path>) -> std::io::Result<Self> {
-        let server = NotificationSocketServer::bind(socket).await?;
+        let server = NotificationSocketServer::bind_or_sink_only(socket).await?;
         if let Some(sink) = sink {
             // Fail open, as the capture wrapper does: without the sink the
             // recorder gets nothing, and the agent's traffic is unaffected.

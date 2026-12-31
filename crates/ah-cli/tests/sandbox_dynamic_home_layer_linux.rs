@@ -3292,3 +3292,185 @@ fn a_home_below_var_tmp_keeps_its_own_directories_read_only() {
         h.fail("/var/tmp beside a home there was writable");
     }
 }
+
+/// One launch of [`a_session_has_a_writable_temporary_directory`]: `TMPDIR`
+/// is `tmpdir`; the workload prints it and writes a file in it.
+fn temp_dir_launch(h: &mut Harness, label: &str, launcher: Launcher, home: &Path, tmpdir: &Path) {
+    let ws = h.workspace(label);
+    let script = format!(
+        "echo tmpdir=\"$TMPDIR\"; \
+         if printf x > \"$TMPDIR/{label}\"; then echo write=done; else echo write=refused; fi; \
+         if printf x > '{t}/named-{label}' 2>/dev/null; then echo named=done; else echo named=refused; fi; \
+         echo done=1",
+        t = tmpdir.display()
+    );
+    let out = match launcher {
+        Launcher::AgentStart => {
+            let agent = h.stand_in_agent(label, &script);
+            h.ah(&ws, home)
+                .args(["agent", "start", "--agent", "claude", "--sandbox"])
+                .args([
+                    "--non-interactive",
+                    "--no-record",
+                    "--working-copy",
+                    "in-place",
+                ])
+                .args(["--prompt", "hi", "--cwd"])
+                .arg(&ws)
+                .env("AH_CLAUDE_BINARY", &agent)
+                .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+                .env("AH_REQUEST_CAPTURE", "required")
+                .env("TMPDIR", tmpdir)
+                .reliable_output()
+                .expect("ah agent start")
+        }
+        Launcher::Sandbox => h
+            .ah(&ws, home)
+            .args([
+                "sandbox",
+                "--fs-snapshots",
+                "disable",
+                "--",
+                "/bin/sh",
+                "-c",
+            ])
+            .arg(&script)
+            .env("TMPDIR", tmpdir)
+            .reliable_output()
+            .expect("ah sandbox"),
+        Launcher::Host => unreachable!("every launch here is sandboxed"),
+    };
+    h.record(
+        &format!("{launcher:?} [{label}] TMPDIR={}", tmpdir.display()),
+        &out,
+    );
+    let inside = report(&out);
+    let said = |key: &str| inside.get(key).map(String::as_str);
+    if said("done") != Some("1") {
+        h.fail(format!("{label}: the session did not run to its end"));
+    }
+    if said("write") != Some("done") {
+        h.fail(format!(
+            "{label}: the session's TMPDIR takes no writes: {:?}",
+            said("tmpdir")
+        ));
+    }
+    // Only a temporary directory the session cannot write is replaced, and it
+    // stays read-only under its own name.
+    let writable = tmpdir.starts_with(home) || tmpdir == Path::new("/tmp");
+    let (want_dir, want_named) = if writable {
+        (tmpdir, "done")
+    } else {
+        (Path::new("/tmp"), "refused")
+    };
+    if said("tmpdir").map(Path::new) != Some(want_dir) {
+        h.fail(format!(
+            "{label}: TMPDIR is {:?}, not {}",
+            said("tmpdir"),
+            want_dir.display()
+        ));
+    }
+    if said("named") != Some(want_named) {
+        h.fail(format!(
+            "{label}: a write in {} was {:?}",
+            tmpdir.display(),
+            said("named")
+        ));
+    }
+    // Nothing reaches the host, wherever the write went.
+    for file in [label.to_string(), format!("named-{label}")] {
+        if tmpdir.join(&file).exists() || Path::new("/tmp").join(&file).exists() {
+            h.fail(format!(
+                "{label}: the session's temporary file {file} is on the host"
+            ));
+        }
+    }
+}
+
+/// A session starts and has a `TMPDIR` it can write, wherever the caller's
+/// points (§5.4.3, "The temporary directory"): outside the home and `/tmp`,
+/// where the sandbox is read-only, the session gets its private `/tmp`; in
+/// the home (which has a layer) and in `/tmp` the caller's value stays. The
+/// launches through `ah agent start` capture requests, so the proxy binds its
+/// notification socket inside. Control: the host takes a write in the outside
+/// directory, so a refusal there is the sandbox's.
+#[test]
+fn a_session_has_a_writable_temporary_directory() {
+    let mut h = Harness::new("a_session_has_a_writable_temporary_directory");
+    let outside = h.scratch.path().join("outside-tmp");
+    std::fs::create_dir_all(&outside).expect("outside temporary directory");
+    std::fs::write(outside.join("control"), "x").expect("control: the host writes there");
+    for (launcher, name) in [
+        (Launcher::Sandbox, "sandbox"),
+        (Launcher::AgentStart, "agent"),
+    ] {
+        let home = h.home(&format!("tmpdir-{name}"));
+        let in_home = home.join(".cache/tmp");
+        std::fs::create_dir_all(&in_home).expect("temporary directory in the home");
+        assert!(
+            !outside.starts_with("/tmp") && !outside.starts_with(&home),
+            "{} must lie outside /tmp and the home",
+            outside.display()
+        );
+        for (place, tmpdir) in [
+            ("outside", outside.as_path()),
+            ("home", in_home.as_path()),
+            ("tmp", Path::new("/tmp")),
+        ] {
+            let label = format!("ah-tmpdir-{}-{name}-{place}", std::process::id());
+            temp_dir_launch(&mut h, &label, launcher, &home, tmpdir);
+        }
+    }
+}
+
+/// Without a private `/tmp` (`tmpfs-size = 0`) the host's `/tmp` is read-only
+/// in the session: an agent whose requests are captured still starts, with
+/// the private `/var/tmp` as its temporary directory.
+#[test]
+fn an_agent_starts_without_a_private_tmp() {
+    let mut h = Harness::new("an_agent_starts_without_a_private_tmp");
+    let home = h.home("no-private-tmp");
+    let ws = h.workspace("no-private-tmp");
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(home.join("ah/config.toml"))
+        .expect("user configuration");
+    writeln!(config, "\n[sandbox]\ntmpfs-size = \"0\"").expect("tmpfs-size");
+    let agent = h.stand_in_agent(
+        "no-private-tmp",
+        "echo tmpdir=\"$TMPDIR\"\n\
+         if printf x > \"$TMPDIR/own\"; then echo write=done; else echo write=refused; fi\n\
+         if printf x > \"/tmp/ah-no-private-tmp-$$\" 2>/dev/null; then echo host_tmp=done; \
+         else echo host_tmp=refused; fi\n\
+         echo done=1",
+    );
+    let out = h
+        .ah(&ws, &home)
+        .args(["agent", "start", "--agent", "claude", "--sandbox"])
+        .args([
+            "--non-interactive",
+            "--no-record",
+            "--working-copy",
+            "in-place",
+        ])
+        .args(["--prompt", "hi", "--cwd"])
+        .arg(&ws)
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_REQUEST_CAPTURE", "required")
+        .env("TMPDIR", "/tmp")
+        .reliable_output()
+        .expect("ah agent start");
+    h.record("tmpfs-size 0", &out);
+    let inside = report(&out);
+    for (key, want) in [
+        ("done", "1"),
+        ("host_tmp", "refused"),
+        ("tmpdir", "/var/tmp"),
+        ("write", "done"),
+    ] {
+        if inside.get(key).map(String::as_str) != Some(want) {
+            h.fail(format!("{key} is {:?}, not {want}", inside.get(key)));
+        }
+    }
+}

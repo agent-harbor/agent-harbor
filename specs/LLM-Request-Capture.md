@@ -1045,6 +1045,9 @@ for that case:
 - A capture wrapper built for the Linux local sandbox binds its own
   notification socket in the sandbox's private temporary directory (nothing
   outside can reach it) and passes the proxy `--notification-sink <path>`.
+  That directory is the sandbox's `/tmp`, wherever the launcher's `TMPDIR`
+  points; where the sandbox has no writable `/tmp`, the wrapper binds no
+  socket and the agent starts all the same.
   One built for the macOS default sandbox binds no socket at all and passes
   only `--notification-sink <path>`, because Seatbelt refuses a sandboxed
   `bind(2)` ([LRC-REQ6](#lrc-req6)). The

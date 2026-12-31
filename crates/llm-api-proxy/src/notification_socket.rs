@@ -1414,6 +1414,28 @@ impl NotificationSocketServer {
         Ok(Self::with_listener(Some(listener), Some(socket_path)))
     }
 
+    /// [`Self::bind`], or [`Self::sink_only`] where `socket_path` lies on a
+    /// read-only mount (a Linux sandbox without a writable `/tmp`): the
+    /// notifications are observation, so the agent starts without a listener,
+    /// as it does for a recorder that never attaches.
+    ///
+    /// # Errors
+    ///
+    /// Every other error of [`Self::bind`].
+    pub async fn bind_or_sink_only(socket_path: &Path) -> Result<Self, io::Error> {
+        match Self::bind(socket_path).await {
+            Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                warn!(
+                    socket = %socket_path.display(),
+                    %error,
+                    "no notification socket on a read-only mount; delivering to the recorder's sink only"
+                );
+                Ok(Self::sink_only())
+            }
+            bound => bound,
+        }
+    }
+
     /// A server that binds no socket: it delivers its notifications only over
     /// the connections it makes itself ([`Self::attach_outbound`]).
     ///

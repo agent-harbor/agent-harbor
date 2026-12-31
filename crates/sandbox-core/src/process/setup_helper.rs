@@ -1025,6 +1025,13 @@ impl ProcessManager {
             );
         }
 
+        // The environment is final: nothing below adds to it. A caller's
+        // `TMPDIR` that the sandbox made read-only is replaced here, not
+        // where the mounts are made, because `config.env` carries it again.
+        if has_mount_ns && self.mount_namespace_scope == MountNamespaceScope::Sandbox {
+            Self::keep_temp_dir_writable(&mut child_env);
+        }
+
         // Re-arm the parent-death signal: the privilege drop above
         // (a credential change) clears it. It survives the execve
         // below because NO_NEW_PRIVS rules out setuid transitions.

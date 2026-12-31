@@ -214,7 +214,9 @@ view of the same history going forward.
   other repositories or dotfiles in your home. To keep a directory, pass
   `--mount-rw <PATH>` when you start the session. When a session ends, the
   launch prints how many files it discarded and names the first few. A
-  session's `/var/tmp` is private too, and is gone when it ends. A session
+  session's `/var/tmp` is private too, and is gone when it ends. If your
+  `TMPDIR` lies outside your home and `/tmp`, a session uses its private
+  `/tmp` instead. A session
   resumed in a new launch starts without the earlier session's discarded
   writes. In a worktree made with `git worktree add` whose repository lies in
   your home, you can commit in the session, and the commits come back to the
