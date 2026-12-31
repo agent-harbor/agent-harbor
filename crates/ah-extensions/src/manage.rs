@@ -354,8 +354,9 @@ pub fn store_dir_for(name: &str) -> Option<PathBuf> {
 }
 
 /// The manifest of the Extension `name` as the local store holds it:
-/// `Ok(None)` only when no manifest file is there, `Err` when one is there and
-/// does not load, or when whether one is there cannot be read.
+/// `Ok(None)` only when the store has no entry of that name with a manifest,
+/// `Err` when the manifest does not load, when the store has an entry of that
+/// name and does not use it, or when what it has cannot be read.
 pub fn load_installed_manifest(
     name: &str,
 ) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> {
@@ -364,31 +365,21 @@ pub fn load_installed_manifest(
 
 /// How a caller reads an Extension's installed manifest, as
 /// [`load_installed_manifest`] does outside tests: `Ok(None)` when the store
-/// does not hold the Extension, `Err` when its manifest is there and does not
-/// load.
+/// does not hold the Extension, `Err` when its manifest does not load or the
+/// store does not use the entry of that name.
 pub type InstalledManifestReader<'a> =
     dyn Fn(&str) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> + Sync + 'a;
 
-/// [`load_installed_manifest`] over the store `roots`, searched in order with
-/// the manifest names [`store_dir_for`] accepts. A manifest path whose
-/// existence cannot be read (any error but "not found") is an error, so a
-/// failing read never reads as an Extension that is not there.
-fn load_installed_manifest_in(
+/// [`load_installed_manifest`] over the store `roots`: the manifest in the folder
+/// that [`DirExtensionStore::find`] finds.
+pub fn load_installed_manifest_in(
     roots: &[PathBuf],
     name: &str,
 ) -> Result<Option<crate::ExtensionManifest>, crate::ExtensionError> {
-    for root in roots {
-        let dir = root.join(name);
-        for manifest in ah_config_types::extensions::MANIFEST_FILENAMES.iter() {
-            let path = dir.join(manifest);
-            match path.try_exists() {
-                Ok(false) => {}
-                Ok(true) => return load_extension(&dir).map(|loaded| Some(loaded.manifest)),
-                Err(source) => return Err(crate::ExtensionError::Io { path, source }),
-            }
-        }
+    match DirExtensionStore::new(roots.to_vec()).find(name)? {
+        Some(dir) => load_extension(&dir).map(|loaded| Some(loaded.manifest)),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 /// The manifest of the Extension `name` as the local store holds it, if it is
@@ -651,20 +642,42 @@ pub fn add_extra(
 
 /// Remove `name` from the `[extensions] default` set at `scope`, optionally purging
 /// the Extension's files from the store.
+///
+/// # Errors
+///
+/// Among others when the files cannot be deleted because the store does not use
+/// what it has under the name, or cannot be read, and when `name` is not an
+/// Extension's name alone. The error says why, and nothing is changed.
 pub fn remove_extra(
     paths: &Paths,
     name: &str,
     scope: ExtensionsScope,
     purge: bool,
 ) -> Result<Vec<String>> {
+    let installed = if purge { folder_to_purge(name)? } else { None };
     let default = write_extras_default(scope, paths, name, false)?;
-    if purge {
-        if let Some(dir) = store_dir_for(name) {
-            std::fs::remove_dir_all(&dir)
-                .with_context(|| format!("failed to purge store dir {}", dir.display()))?;
-        }
+    if let Some(dir) = installed {
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("failed to purge store dir {}", dir.display()))?;
     }
     Ok(default)
+}
+
+/// The folder that a purge of the Extension `name` deletes, `None` when the
+/// store has nothing of that name.
+fn folder_to_purge(name: &str) -> Result<Option<PathBuf>> {
+    if let Some(bare) = ref_name(name).filter(|bare| bare != name) {
+        bail!("nothing was changed: to delete the files, name the Extension alone: {bare}");
+    }
+    let roots = extensions_store_roots();
+    DirExtensionStore::new(roots.clone()).find(name).map_err(|error| {
+        let roots: Vec<String> = roots.iter().map(|root| root.display().to_string()).collect();
+        anyhow::anyhow!(
+            "nothing was changed, and no file was deleted: {error} (Extension store: {}). Without \
+             the purge only the default set is changed.",
+            roots.join(", ")
+        )
+    })
 }
 
 /// Install `spec` (`name[@version]`). Three sources, in precedence order:
@@ -1003,6 +1016,169 @@ mod tests {
             matches!(&read, Err(crate::ExtensionError::Io { .. })),
             "{read:?}"
         );
+    }
+
+    /// Write the folder `dir` of an Extension: a manifest that names it `name`,
+    /// with `description`.
+    fn write_folder(dir: &Path, name: &str, description: &str) {
+        std::fs::create_dir_all(dir).expect("create the folder");
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!("name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{description}\"\n"),
+        )
+        .expect("write the manifest");
+    }
+
+    /// The description in the manifest of `toy` that `roots` give, and the
+    /// folder the store finds for it.
+    fn toy_of(
+        roots: &[PathBuf],
+    ) -> (
+        Result<Option<String>, crate::ExtensionError>,
+        Option<PathBuf>,
+    ) {
+        (
+            super::load_installed_manifest_in(roots, "toy")
+                .map(|manifest| manifest.map(|manifest| manifest.description)),
+            DirExtensionStore::new(roots.to_vec()).extension_dir("toy"),
+        )
+    }
+
+    /// A link in the store is not used, and the reader of the manifest says so:
+    /// it does not read the manifest the link leads to, and does not answer that
+    /// the Extension is not there. So for a linked folder and a linked manifest.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_store_is_an_error_not_an_absent_extension() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        write_folder(&outside, "toy", "outside");
+
+        let folder = temp.path().join("folder");
+        std::fs::create_dir_all(&folder).expect("create the root");
+        std::os::unix::fs::symlink(&outside, folder.join("toy")).expect("link the folder");
+        let (read, dir) = toy_of(&[folder]);
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::PassedOver(why)) if why.contains("is a link")),
+            "a linked folder: {read:?}"
+        );
+        assert_eq!(dir, None);
+
+        let manifest = temp.path().join("manifest");
+        std::fs::create_dir_all(manifest.join("toy")).expect("create the folder");
+        std::os::unix::fs::symlink(
+            outside.join("extension.toml"),
+            manifest.join("toy/extension.toml"),
+        )
+        .expect("link the manifest");
+        let (read, dir) = toy_of(&[manifest]);
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::PassedOver(why)) if why.contains("manifest file of its own")),
+            "a linked manifest: {read:?}"
+        );
+        assert_eq!(dir, None);
+    }
+
+    /// A folder whose manifest has another name is not used, and the reader of
+    /// the manifest says so. What is not an Extension's name is no path.
+    #[test]
+    fn a_folder_of_another_name_is_an_error_not_an_absent_extension() {
+        let root = tempfile::tempdir().expect("tempdir");
+        write_folder(&root.path().join("toy"), "other", "of another name");
+        let roots = [root.path().join("store"), root.path().to_path_buf()];
+        let (read, dir) = toy_of(&roots);
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::PassedOver(why)) if why.contains("another name")),
+            "{read:?}"
+        );
+        assert_eq!(dir, None);
+
+        let read = super::load_installed_manifest_in(&roots, "../toy");
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::PassedOver(_))),
+            "no name: {read:?}"
+        );
+
+        // `Tall` is not `tall`. Where the filesystem does not tell them apart, the
+        // entry is there and is not used.
+        write_folder(&root.path().join("Tall"), "tall", "in another spelling");
+        let read = super::load_installed_manifest_in(&roots, "tall");
+        if root.path().join("tall").exists() {
+            assert!(
+                matches!(&read, Err(crate::ExtensionError::PassedOver(_))),
+                "{read:?}"
+            );
+        } else {
+            assert!(matches!(&read, Ok(None)), "{read:?}");
+        }
+    }
+
+    /// The first root that holds the Extension decides, for the store and for
+    /// the reader of its manifest: an entry passed over hides no later root's.
+    #[test]
+    fn the_first_root_that_holds_the_extension_decides() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = |name: &str| temp.path().join(name);
+        write_folder(&root("renamed").join("toy"), "other", "of another name");
+        write_folder(&root("first").join("toy"), "toy", "first");
+        write_folder(&root("second").join("toy"), "toy", "second");
+        let roots = [
+            root("absent"),
+            root("renamed"),
+            root("first"),
+            root("second"),
+        ];
+        let (read, dir) = toy_of(&roots);
+        assert!(
+            matches!(&read, Ok(Some(of)) if of == "first"),
+            "after an entry passed over: {read:?}"
+        );
+        assert_eq!(dir, Some(root("first").join("toy")));
+    }
+
+    /// An entry that cannot be read ends the search, for the store and for the
+    /// reader of the manifest: a later root's folder does not stand in for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_read_ends_the_search() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("first");
+        std::fs::create_dir_all(&first).expect("create the root");
+        std::fs::write(first.join("toy"), "a file, not a folder").expect("write");
+        let second = temp.path().join("second");
+        write_folder(&second.join("toy"), "toy", "second");
+        let roots = [first, second.clone()];
+        let (read, dir) = toy_of(&roots);
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::Io { .. })),
+            "{read:?}"
+        );
+        assert_eq!(dir, None);
+        assert!(DirExtensionStore::new(roots.to_vec()).extension_names().is_empty());
+
+        // A root that is a file cannot be read either.
+        let file = temp.path().join("first/toy");
+        let (read, _) = toy_of(&[file]);
+        assert!(
+            matches!(&read, Err(crate::ExtensionError::Io { .. })),
+            "a root that is a file: {read:?}"
+        );
+
+        // Nor can a folder that may not be looked into. A superuser may.
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = temp.path().join("closed");
+        write_folder(&closed.join("toy"), "toy", "closed");
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(closed.join("toy"), mode(0o000)).expect("close the folder");
+        let is_closed = std::fs::read_dir(closed.join("toy")).is_err();
+        let (read, _) = toy_of(&[closed.clone(), second]);
+        std::fs::set_permissions(closed.join("toy"), mode(0o700)).expect("open the folder");
+        if is_closed {
+            assert!(
+                matches!(&read, Err(crate::ExtensionError::Io { .. })),
+                "a closed folder: {read:?}"
+            );
+        }
     }
 
     /// Self-Hosted-Fleet M9: `ah extensions add/remove` edit `[extensions] default`

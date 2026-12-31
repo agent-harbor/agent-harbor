@@ -683,6 +683,63 @@ mod tests {
         );
     }
 
+    /// A relaunch leaves out a setup's recorded fragment when the store has an
+    /// entry of its Extension's name and does not use it, a link or a folder with
+    /// a manifest of another name. One whose Extension is in the store, and one
+    /// whose Extension is not there at all, are read as recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_relaunch_leaves_out_a_setup_fragment_whose_store_entry_is_not_used() {
+        fn options(extension: &str) -> serde_json::Value {
+            serde_json::json!({"extensions": {extension: {"options": {"room": "hall"}}}})
+        }
+        // `toy` is the Extension's own folder. `linked` is a link to a folder with a
+        // manifest that would load, and `renamed` a folder with a manifest of
+        // another name: the store uses neither. `elsewhere` is not there.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_root = temp.path().join("store");
+        let outside = temp.path().join("outside");
+        for (folder, name) in [
+            (store_root.join("toy"), "toy"),
+            (outside.clone(), "linked"),
+            (store_root.join("renamed"), "other"),
+        ] {
+            std::fs::create_dir_all(&folder).expect("create the folder");
+            std::fs::write(
+                folder.join("extension.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+                     [[options]]\nkey = \"room\"\ntype = \"string\"\n"
+                ),
+            )
+            .expect("write the manifest");
+        }
+        std::os::unix::fs::symlink(&outside, store_root.join("linked")).expect("link");
+        let roots = [store_root];
+        let recorded = TaskConfigInputs {
+            db_layers: ["toy", "linked", "renamed", "elsewhere"]
+                .map(|name| TaskDbLayer {
+                    scope: TaskDbScope::Workspace,
+                    document: options(name),
+                    fragment: Some(format!("extension-setup:{name}")),
+                })
+                .to_vec(),
+            ..TaskConfigInputs::empty()
+        };
+        write_task_config_file(temp.path(), &recorded).expect("write");
+        let read = read_recorded_task_config(&temp.path().join(TASK_CONFIG_FILE_NAME), &|name| {
+            ah_extensions::manage::load_installed_manifest_in(&roots, name)
+        })
+        .expect("the recorded inputs");
+        let names: Vec<_> =
+            read.db_layers.iter().filter_map(|layer| layer.fragment.clone()).collect();
+        assert_eq!(
+            names,
+            ["extension-setup:toy", "extension-setup:elsewhere"],
+            "the setup fragments a relaunch reads"
+        );
+    }
+
     /// The inputs survive the file the executor writes and the launcher reads,
     /// and a file in another format is refused rather than misread.
     #[test]

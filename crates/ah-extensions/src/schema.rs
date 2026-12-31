@@ -45,6 +45,12 @@ pub enum ExtensionError {
         source: std::io::Error,
     },
 
+    /// The Extension store has an entry of the name asked for and does not use
+    /// it, or what was asked for is not an Extension's name
+    /// ([`crate::store::DirExtensionStore::find`]). The text says why.
+    #[error("{0}")]
+    PassedOver(String),
+
     /// TOML parse error. Wraps `toml::de::Error`, which carries span info and
     /// produces the `unknown field` / `unknown variant` diagnostics that make
     /// unknown fields and unregistered credential kinds fail with a clear

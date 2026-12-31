@@ -268,7 +268,10 @@ as the `[extensions]` section's own keys. The section's keys are therefore
 A name has 1 to 64 ASCII letters, digits, `-` and `_`, begins with a letter or a
 digit, and is no name that Windows keeps for a device. It is one key segment and
 one folder of the store. That folder has the name of its manifest, and neither
-it nor its manifest is a link.
+it nor its manifest is a link. The store's roots are searched in order, and the
+first that holds the Extension decides. An entry of the name that is not used (a
+link, or a folder whose manifest is a link or has another name) hides no later
+root's; one that cannot be read ends the search. _Pending approval._
 The manifest validator refuses a reserved or dotted `name` wherever a manifest is
 validated — `ah extensions add|install`, a Marketplace fetch, and the
 discovery of a built-in, which is then reported rather than listed. A
@@ -2136,6 +2139,13 @@ remove <name> | install <name>[@version] | publish` — manage the
   declared/default set. `add` / `remove` write the `extensions.<name>.enabled` key
   in the `extensions` fragment at the chosen scope. `--from <path>` adds an Extension
   from a local file/directory (the primitive the Marketplace install reduces to).
+  `remove <name> --purge` also deletes the Extension's files from the store. When it
+  cannot, because the store does not use its entry of that name
+  ([Reserved names](#reserved-names)), or that entry or the store cannot be read, it
+  fails, changes nothing, and says what is left and where; so does a purge of a name with
+  a version, or of what is not an Extension's name. An installed Extension of that name in a
+  later root of the store is purged all the same when an earlier root has an entry that is not
+  used. _Pending approval._
 - `ah extensions options <name> --set key=value [--scope
 org|team|workspace|repo]` — write the `extensions.<name>.options.<key>` keys into
   the `extensions` fragment at a scope.
@@ -2434,6 +2444,11 @@ never touches what the user or another subsystem set:
   of those layers, and reported, since which of its values that rule leaves out cannot be
   told; one whose Extension the store does not hold is kept. _Approved 2026-12-28 by the Principles
   Council (design choice, reversible)._
+  For a setup, three more cases count as an installed manifest that does not load: no root of the
+  store holds the Extension and one has an entry of its name that is not used
+  ([Reserved names](#reserved-names)); the search ends at an entry that cannot be read; the name is
+  not an Extension's. The setup's fragment is then left out of those layers, and an operation of its
+  plan is refused and writes nothing. _Pending approval._
   A relaunch that reads the layers its launch recorded leaves out of them, too, a setup's
   fragment and a value that these rules leave out, and a setup's fragment whose Extension's
   installed manifest does not load. _Approved 2026-12-28 by the Principles Council (design choice, reversible)._

@@ -20,8 +20,9 @@
 //! - while the Extension's folder is missing from the store and its install
 //!   record is there, as during an update, an operation is refused (409), and
 //!   while its manifest does not load it fails (500), and a plan submitted
-//!   then is refused for that manifest (500); each time nothing is written,
-//!   and the plan still applies afterwards;
+//!   then is refused for that manifest (500); so while the store has a link in
+//!   the folder's place, or a folder whose manifest has another name; each time
+//!   nothing is written, and the plan still applies afterwards;
 //! - the user changes one target; removing the Extension restores every
 //!   before-value the user did not change since and lists the changed one;
 //! - a plan still pending when the Extension is removed, approved afterwards,
@@ -127,6 +128,41 @@ async fn call(client: &Client, request: reqwest::RequestBuilder) -> (StatusCode,
         status,
         serde_json::from_str(&text).unwrap_or(Value::String(text)),
     )
+}
+
+/// Ask to apply `operation`, then submit a plan of one state file: the status
+/// and the `error` of each answer.
+async fn apply_and_submit(
+    client: &Client,
+    apply: &str,
+    plans: &str,
+    operation: &Value,
+) -> [(StatusCode, Value); 2] {
+    let (applied, apply_body) = call(
+        client,
+        client.post(apply).json(&json!({"operation": operation})),
+    )
+    .await;
+    let (submitted, submit_body) = call(
+        client,
+        client.post(plans).json(&json!({"operations": [
+            {"kind": "state_file", "path": "ok", "contents": ""}
+        ]})),
+    )
+    .await;
+    [
+        (applied, apply_body["error"].clone()),
+        (submitted, submit_body["error"].clone()),
+    ]
+}
+
+/// What [`apply_and_submit`] answers while the installed manifest does not load.
+fn does_not_load() -> [(StatusCode, Value); 2] {
+    let answer = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!("the installed manifest of Extension setup-fixture does not load"),
+    );
+    [answer.clone(), answer]
 }
 
 async fn decide(state: &AppState, ui_token: &str, request_id: &str) {
@@ -455,6 +491,34 @@ async fn extension_setup_plan_roundtrip() {
         ),
         "a plan submitted while the manifest does not load"
     );
+    assert_eq!(
+        org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
+        None
+    );
+
+    // An entry that the store does not use, a link in the folder's place or a
+    // manifest of another name, though the manifest itself would load: an
+    // operation and a new plan are refused as for a manifest that does not load,
+    // nothing is written, and the plan stays approved.
+    #[cfg(unix)]
+    {
+        std::fs::rename(&store_dir, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &store_dir).unwrap();
+        let answers = apply_and_submit(&client, &apply, &plans, &ops[0]).await;
+        std::fs::remove_file(&store_dir).unwrap();
+        std::fs::rename(&aside, &store_dir).unwrap();
+        assert_eq!(answers, does_not_load(), "a link in the folder's place");
+    }
+    std::fs::write(
+        &manifest_file,
+        "name = \"other-fixture\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+         [[options]]\nkey = \"room\"\ntype = \"string\"\n\n\
+         [setup]\nprompt = \"setup/setup.md\"\n",
+    )
+    .unwrap();
+    let answers = apply_and_submit(&client, &apply, &plans, &ops[0]).await;
+    std::fs::write(&manifest_file, &manifest_text).unwrap();
+    assert_eq!(answers, does_not_load(), "a manifest of another name");
     assert_eq!(
         org_layer(&state).await.pointer("/extensions/setup-fixture/options/room"),
         None

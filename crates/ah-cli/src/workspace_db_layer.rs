@@ -920,6 +920,54 @@ mod tests {
         );
     }
 
+    /// A setup's fragment is not merged when the store has an entry of its
+    /// Extension's name and does not use it, a link or a folder with a manifest
+    /// of another name. One whose Extension is in the store, and one whose
+    /// Extension is not there at all, are merged.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setup_fragment_whose_store_entry_is_not_used_is_not_merged() {
+        fn options(extension: &str) -> serde_json::Value {
+            serde_json::json!({"extensions": {extension: {"options": {"room": "hall"}}}})
+        }
+        // `toy` is the Extension's own folder. `linked` is a link to a folder with a
+        // manifest that would load, and `renamed` a folder with a manifest of
+        // another name: the store uses neither. `elsewhere` is not there.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_root = temp.path().join("store");
+        let outside = temp.path().join("outside");
+        for (folder, name) in [
+            (store_root.join("toy"), "toy"),
+            (outside.clone(), "linked"),
+            (store_root.join("renamed"), "other"),
+        ] {
+            std::fs::create_dir_all(&folder).expect("create the folder");
+            std::fs::write(
+                folder.join("extension.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+                     [[options]]\nkey = \"room\"\ntype = \"string\"\n"
+                ),
+            )
+            .expect("write the manifest");
+        }
+        std::os::unix::fs::symlink(&outside, store_root.join("linked")).expect("link");
+        let roots = [store_root];
+        let fragments = ["toy", "linked", "renamed", "elsewhere"]
+            .map(|name| (format!("extension-setup:{name}"), options(name), Vec::new()));
+        let layers = injected_layers(fragments.to_vec(), &|name| {
+            ah_extensions::manage::load_installed_manifest_in(&roots, name)
+        });
+        let names: Vec<_> =
+            layers.iter().map(|layer| layer.fragment.clone().unwrap_or_default()).collect();
+        assert_eq!(
+            names,
+            ["extension-setup:toy", "extension-setup:elsewhere"],
+            "the setup fragments merged"
+        );
+    }
+
     /// The layer's report lists the fragments it merges, not one left out.
     #[test]
     #[serial_test::parallel(env)]

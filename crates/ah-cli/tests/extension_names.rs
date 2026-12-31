@@ -285,3 +285,42 @@ fn removing_an_entry_that_is_no_name_purges_nothing() {
         );
     }
 }
+
+/// `ah extensions remove --purge` that cannot delete the files fails and says
+/// what is left, where, and that it is deleted by hand; it changes nothing.
+/// Once that is done, the same command succeeds. Control: it deletes an
+/// installed Extension.
+#[test]
+#[serial_test::serial(env)]
+fn a_purge_that_would_delete_nothing_says_so_and_fails() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let user = "[extensions]\ndefault = [\"linked\", \"kept\"]\n";
+    let home = Home::new(user, "");
+    let store = home.path("ah/extensions");
+    let outside = home.path("outside");
+    write_extension(&outside, "linked");
+    write_extension(&store.join("kept"), "kept");
+    std::os::unix::fs::symlink(&outside, store.join("linked")).expect("a link");
+
+    let purge = |name: &str| {
+        let output = home.run(&["extensions", "remove", name, "--purge"]);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    let (done, said) = purge("linked");
+    assert!(
+        !done
+            && said.contains("nothing was changed")
+            && said.contains("delete linked in the Extension store")
+            && said.contains(store.to_str().expect("a UTF-8 path")),
+        "the purge of a link: success {done}, {said}"
+    );
+    let configured = std::fs::read_to_string(home.path("ah/config.toml")).expect("a file");
+    assert_eq!(configured, user, "the configuration");
+
+    std::fs::remove_file(store.join("linked")).expect("delete the link");
+    let (done, said) = purge("linked");
+    assert!(done, "after the link was deleted: {said}");
+    let (done, said) = purge("kept");
+    assert!(done && !store.join("kept").exists(), "{said}");
+}

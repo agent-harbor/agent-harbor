@@ -5158,6 +5158,85 @@ mod toml_tests {
         );
     }
 
+    /// A setup's fragment is left out of the database layers when the store has
+    /// an entry of its Extension's name and does not use it, a link or a folder
+    /// with a manifest of another name. One whose Extension is in the store, and
+    /// one whose Extension is not there at all, are injected.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_setup_fragment_whose_store_entry_is_not_used_is_not_injected() {
+        use ah_local_db::{Database as Db, NewConfigFragment};
+
+        let mut log = super::tests::TestLog::new(
+            "a_setup_fragment_whose_store_entry_is_not_used_is_not_injected",
+        );
+        // `toy` is the Extension's own folder. `linked` is a link to a folder with a
+        // manifest that would load, and `renamed` a folder with a manifest of
+        // another name: the store uses neither. `elsewhere` is not there.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store_root = temp.path().join("store");
+        let outside = temp.path().join("outside");
+        for (folder, name) in [
+            (store_root.join("toy"), "toy"),
+            (outside.clone(), "linked"),
+            (store_root.join("renamed"), "other"),
+        ] {
+            std::fs::create_dir_all(&folder).expect("create the folder");
+            std::fs::write(
+                folder.join("extension.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\n\
+                     [[options]]\nkey = \"room\"\ntype = \"string\"\n"
+                ),
+            )
+            .expect("write the manifest");
+        }
+        std::os::unix::fs::symlink(&outside, store_root.join("linked")).expect("link");
+        let roots = [store_root];
+        let org = "66666666-6666-6666-6666-666666666666";
+        let db = Db::open_in_memory().await.expect("open in-memory db");
+        let store = ConfigFragmentsStore::new(db.pool());
+        for name in ["toy", "linked", "renamed", "elsewhere"] {
+            store
+                .upsert_fragment(
+                    org,
+                    &NewConfigFragment {
+                        scope: FragmentScope::Workspace,
+                        scope_key: "ws-1".to_string(),
+                        fragment_name: format!("extension-setup:{name}"),
+                        document: serde_json::json!({
+                            "extensions": { name: { "options": { "room": "hall" } } }
+                        }),
+                        enforced: vec![],
+                        updated_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let layers = assemble_db_injected_layers_with(
+            &db,
+            &DbLayerSelectors {
+                org_id: org,
+                team_key: None,
+                workspace_key: Some("ws-1"),
+                repo_key: None,
+            },
+            &|name: &str| ah_extensions::manage::load_installed_manifest_in(&roots, name),
+        )
+        .await
+        .unwrap();
+        let mut names: Vec<_> = layers.iter().filter_map(|layer| layer.fragment.clone()).collect();
+        names.sort();
+        log.record(&format!("injected fragments: {names:?}"));
+        assert_eq!(
+            names,
+            ["extension-setup:elsewhere", "extension-setup:toy"],
+            "the setup fragments injected"
+        );
+    }
+
     /// The execution profiles of a setup's fragment, at the org scope where an
     /// `execution_profile` operation wrote them, are left out of the layer;
     /// its options stay, and the user's own fragment keeps the same profile.
