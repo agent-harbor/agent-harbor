@@ -38,7 +38,7 @@
 # Requires bash, cmp, sed, grep, tr, wc, and sha256sum or shasum.
 
 # The template's listed name and sha256 (with both placeholders), and the
-# configuration paths it may declare, space-separated. Proposed for the facet
+# configuration paths it may declare, space-separated. In the facet
 # composition's list of launcher templates.
 readonly AH_LAUNCHER_TEMPLATE_NAME=agent-harbor-prek-v2
 readonly AH_LAUNCHER_TEMPLATE_SHA256=0b1b79702b75aca89ba14e64ddc3a609ee589c25652a0aedefd61c680f1c4943
