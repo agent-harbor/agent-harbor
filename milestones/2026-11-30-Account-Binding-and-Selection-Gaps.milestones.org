@@ -97,8 +97,10 @@
     - [ ] A stated reset holds for at most 8 days from the refusal; clamping one logs a warning without values from the body.
     - [ ] The model a request names reaches the check before sending, the replay decision and the response observation. A request without a readable body (a WebSocket upgrade, a streamed gRPC request) names none.
     - [ ] The known-limited check, the alternates, the =moved_on= check and the earliest reset consider the request's group; a choice made before a model is known follows the spec's rule.
-    - [ ] A request whose alternate is held for the other group is detoured, before sending when the hold is already known, and logged and measured against the account it was sent on.
-    - [ ] The passed-on =429= names the earliest reset of the group in Google's fields too.
+    - [ ] An alternate held for no group is chosen before one held for the other group, and the session re-binds to it once.
+    - [ ] A request whose every alternate is held for the other group is detoured, before sending when the hold is already known, and logged and measured against the account it was sent on.
+    - [ ] The passed-on =429= names the earliest reset of the group in Google's fields too; one of a request with no group keeps Google's fields, and its =Retry-After= names the earliest release.
+    - [ ] Without Google's reset fields, a =Retry-After= is the refusal's stated reset and logs no warning.
     - [ ] The status document lists =limited_groups=; the warning for a refusal without a recognised reset.
     - [ ] The issue file is deleted by the change that completes this milestone.
 
@@ -152,13 +154,41 @@
       falsifying_mutation: Re-binding in place of the detour records a switch per request
       vacuity_guard: Asserts the number of detours and which account served each request
       negative_control: With B held for nothing, the first Gemini request re-binds the session once
+    - test_name: an_unhealthy_detour_account_moves_no_session
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A is held for Gemini, B and C for Claude, and B gives the organization refusal. A session on A has its Gemini request detoured to B and on to C, where it is served; there is no account_switched event and its next Claude request is served by A.
+      status: pending
+      falsifying_mutation: Treating the detour account's unhealthiness as the session's own re-binds the session from A to C
+      vacuity_guard: Asserts the 403 attempt on B, the two request_detoured events, both with reason model_group_limited, and that B's health record reads unhealthy with cause organization_refused
+      negative_control: With A itself giving the organization refusal to the Gemini request, the session is switched off A (account_switched, reason account_unhealthy)
+    - test_name: a_request_with_no_group_prefers_an_unheld_alternate
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A request naming a model of no group is refused on A. With B held for Claude and C held for nothing, the session re-binds to C. With C held for Gemini too, the request is detoured to B or C and the session stays on A.
+      status: pending
+      falsifying_mutation: Counting only the holds of the request's own group, which is none, re-binds the session to B, the best-scored alternate
+      vacuity_guard: Asserts the account that served each request and the account_switched and request_detoured events
+      negative_control: With every account refusing that model, the passed-on 429 keeps the refusal's own quotaResetTimeStamp and its Retry-After names the earliest whole-account release
+    - test_name: a_retry_after_alone_is_a_stated_reset
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A Gemini refusal with no Google reset field and a Retry-After of 120 seconds holds the Gemini group for 120 seconds, as the status document shows, and logs no warning.
+      status: pending
+      falsifying_mutation: Ignoring Retry-After for an agy refusal holds the group for five minutes and logs the warning
+      vacuity_guard: The same refusal without Retry-After holds for five minutes and logs one warning
+      negative_control: The account still serves a Claude request
+    - test_name: an_alternate_held_for_nothing_is_preferred_to_a_detour
+      file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
+      description: A is held for Gemini, B for Claude and C for nothing, and B is the alternate the scores alone would choose. The Gemini request of a session on A re-binds the session to C once and is served there; its next five Gemini and Claude requests are served by C with no further account_switched event and no request_detoured event.
+      status: pending
+      falsifying_mutation: Choosing the best-scored alternate regardless of its holds detours the Gemini request to B and never re-binds
+      vacuity_guard: A learning session meeting A's limit while B and C are held for nothing is moved to B first, then to C, so B outscores C
+      negative_control: With C also held for Claude, the Gemini request is detoured to B or C and the session stays on A
     - test_name: an_agy_refusal_without_a_reset_holds_its_group_for_five_minutes
       file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
       description: A refusal with no reset holds its group for five minutes, a refusal of a model outside both groups holds the whole account for five minutes even when it states two days, and each refusal without a recognised reset logs one warning with field names and none of the body's values.
       status: pending
       falsifying_mutation: Dropping the five-minute cap holds the account for two days
       vacuity_guard: The hold's end is asserted within a bounded interval on both sides, and the warning's text is matched
-      negative_control: A refusal with a recognised reset logs no such warning
+      negative_control: A refusal with a recognised reset logs no such warning, and the two-day refusal of a model outside both groups logs no clamp warning
     - test_name: a_stated_reset_is_held_for_at_most_eight_days
       file: crates/llm-api-proxy/tests/remote_agy_model_groups.rs
       description: A refusal that states a reset in year 9999 and one whose quotaResetDelay overflows each hold only their group, until 8 days after the refusal, and each logs one clamp warning with none of the body's values.
