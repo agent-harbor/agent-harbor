@@ -667,7 +667,15 @@ async fn run_recorded_launch(
     let log_path = unique_test_log(&format!("{label}-{}", agent.launcher));
     let temp = tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");
-    let stand_in_dir = temp.path().join("stand-in");
+    // The stand-in's programs and logs. The workspace is the one folder that a
+    // sandbox shows at its path and lets the agent write, wherever `temp` is:
+    // beside it a sandbox can refuse the write, and has a `/tmp` of its own.
+    let stand_in_root = if sandboxed {
+        workspace.as_path()
+    } else {
+        temp.path()
+    };
+    let stand_in_dir = stand_in_root.join("stand-in");
     for dir in [&workspace, &stand_in_dir] {
         std::fs::create_dir_all(dir).expect("create launch directory");
     }
@@ -699,8 +707,9 @@ async fn run_recorded_launch(
     // Another package's binary: built for this run by the nextest setup
     // script, so it is never an older build left in the target directory.
     let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
-    let argv_log = temp.path().join("argv.log");
-    let env_log = temp.path().join("env.log");
+    let argv_log = stand_in_root.join("argv.log");
+    let env_log = stand_in_root.join("env.log");
+    let sender_dir = stand_in_root.join("sender");
     let stand_in = ah_agents::fake_agent_cli::install(
         &fake_agent_cli,
         &stand_in_dir,
@@ -725,14 +734,14 @@ async fn run_recorded_launch(
     let stand_in = match traffic {
         StandInTraffic::Host(sender) => {
             let paths = ["/agent-harbor/non-llm-probe", "/v1/messages"];
-            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender, &paths)
+            write_request_sending_stand_in(&sender_dir, &stand_in, sender, &paths)
         }
         StandInTraffic::InferenceOnly(sender) => {
             let paths = ["/v1/messages"];
-            write_request_sending_stand_in(&temp.path().join("sender"), &stand_in, sender, &paths)
+            write_request_sending_stand_in(&sender_dir, &stand_in, sender, &paths)
         }
         StandInTraffic::ProxiedCodex(client) => {
-            write_proxied_codex_stand_in(&temp.path().join("sender"), &stand_in, client)
+            write_proxied_codex_stand_in(&sender_dir, &stand_in, client)
         }
         StandInTraffic::None => stand_in,
     };
