@@ -47,7 +47,7 @@
 use ah_process_output::{ReliableOutput as _, ReliableWaitWithOutput as _};
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -3425,7 +3425,9 @@ fn a_session_has_a_writable_temporary_directory() {
 
 /// Without a private `/tmp` (`tmpfs-size = 0`) the host's `/tmp` is read-only
 /// in the session: an agent whose requests are captured still starts, with
-/// the private `/var/tmp` as its temporary directory.
+/// the private `/var/tmp` as its temporary directory. Its names still go to
+/// the sandbox's own resolver, and the `/tmp` it sees is the host's own, not
+/// the one that covers it while the resolver's files are staged.
 #[test]
 fn an_agent_starts_without_a_private_tmp() {
     let mut h = Harness::new("an_agent_starts_without_a_private_tmp");
@@ -3442,6 +3444,9 @@ fn an_agent_starts_without_a_private_tmp() {
          if printf x > \"$TMPDIR/own\"; then echo write=done; else echo write=refused; fi\n\
          if printf x > \"/tmp/ah-no-private-tmp-$$\" 2>/dev/null; then echo host_tmp=done; \
          else echo host_tmp=refused; fi\n\
+         if grep -q '^options timeout:2 attempts:2 single-request$' /etc/resolv.conf; \
+         then echo resolver=sandbox; else echo resolver=host; fi\n\
+         echo tmp_folder=\"$(stat -c %d:%i /tmp)\"\n\
          echo done=1",
     );
     let out = h
@@ -3463,11 +3468,15 @@ fn an_agent_starts_without_a_private_tmp() {
         .expect("ah agent start");
     h.record("tmpfs-size 0", &out);
     let inside = report(&out);
+    let host_tmp = std::fs::metadata("/tmp").expect("/tmp");
+    let host_tmp = format!("{}:{}", host_tmp.dev(), host_tmp.ino());
     for (key, want) in [
         ("done", "1"),
+        ("tmp_folder", host_tmp.as_str()),
         ("host_tmp", "refused"),
         ("tmpdir", "/var/tmp"),
         ("write", "done"),
+        ("resolver", "sandbox"),
     ] {
         if inside.get(key).map(String::as_str) != Some(want) {
             h.fail(format!("{key} is {:?}, not {want}", inside.get(key)));

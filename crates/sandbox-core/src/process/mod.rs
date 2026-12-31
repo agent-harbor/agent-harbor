@@ -34,7 +34,7 @@
 use ah_process_output::ReliableOutput;
 use ah_process_output::ReliableWaitWithOutput;
 use nix::fcntl::OFlag;
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::wait;
 use nix::unistd::{
@@ -5138,7 +5138,45 @@ impl ProcessManager {
     ///    resolver (observed on NixOS). Forcing `files dns` (the container
     ///    standard) guarantees `getaddrinfo` reaches the resolver while still
     ///    honouring `/etc/hosts`. All other NSS databases are preserved verbatim.
+    ///
+    /// Both files are staged in the private `/tmp`. Without one
+    /// (`tmpfs-size = 0`) the host's `/tmp` is in view, where the sandbox may
+    /// not write; a small tmpfs covers it while the files are staged. The
+    /// bind-mounts keep the files alive when the cover is gone.
     fn wire_guest_resolv_conf(&self) -> Result<()> {
+        let tmp = std::path::Path::new("/tmp");
+        let covered = !self.private_tmp_enabled();
+        if covered {
+            sandbox_fs::mount_api::mount_tmpfs(tmp, "size=1m,mode=0755").map_err(|e| {
+                Error::Execution(format!("Failed to stage the resolver files: {e}"))
+            })?;
+        }
+        self.mount_guest_resolver_files()?;
+        if covered {
+            // Not `mount_api::detach`, which also removes the directory.
+            umount2(tmp, MntFlags::MNT_DETACH).map_err(|e| {
+                Error::Execution(format!(
+                    "Failed to uncover /tmp after staging the resolver files: {e}"
+                ))
+            })?;
+        }
+
+        // Hide any nscd socket from the guest. When the host runs nscd, glibc
+        // routes `getaddrinfo` hosts lookups through `/var/run/nscd/socket`
+        // (which is visible inside the sandbox's shared `/run`) — and nscd
+        // resolves on the HOST, entirely bypassing our in-netns filtering
+        // resolver (and its allowlist). Shadowing the nscd directory with an
+        // empty tmpfs makes the connect fail, so glibc falls back to the normal
+        // `files dns` NSS path and reaches our resolver. Fail-closed: if an nscd
+        // socket is present and cannot be hidden, abort rather than let the guest
+        // resolve names through an unfiltered host cache.
+        self.hide_nscd_socket()
+    }
+
+    /// Stage the guest's `resolv.conf` and `nsswitch.conf` in `/tmp` and
+    /// bind-mount them over the ones in `/etc`
+    /// (see [`Self::wire_guest_resolv_conf`]).
+    fn mount_guest_resolver_files(&self) -> Result<()> {
         const RESOLV_SRC: &str = "/tmp/.ah-dns-resolv.conf";
         let resolv = "nameserver 127.0.0.1\noptions timeout:2 attempts:2 single-request\n";
         std::fs::write(RESOLV_SRC, resolv).map_err(|e| {
@@ -5190,17 +5228,6 @@ impl ProcessManager {
             ))
         })?;
         debug!("Guest /etc/nsswitch.conf hosts line now forces 'files dns'");
-
-        // Hide any nscd socket from the guest. When the host runs nscd, glibc
-        // routes `getaddrinfo` hosts lookups through `/var/run/nscd/socket`
-        // (which is visible inside the sandbox's shared `/run`) — and nscd
-        // resolves on the HOST, entirely bypassing our in-netns filtering
-        // resolver (and its allowlist). Shadowing the nscd directory with an
-        // empty tmpfs makes the connect fail, so glibc falls back to the normal
-        // `files dns` NSS path and reaches our resolver. Fail-closed: if an nscd
-        // socket is present and cannot be hidden, abort rather than let the guest
-        // resolve names through an unfiltered host cache.
-        self.hide_nscd_socket()?;
         Ok(())
     }
 
