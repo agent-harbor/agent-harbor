@@ -1632,7 +1632,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn a_status_the_program_plants_is_not_the_commands() {
         let base = tempfile::tempdir().unwrap();
-        let files = prepare_run_files(base.path(), &plan()).unwrap();
+        let files = prepare_run_files(&base.path().join("runs"), &plan()).unwrap();
         let wrap = SandboxWrap {
             ah_binary: "/opt/ah/bin/ah".into(),
             sandbox_type: "local".into(),
@@ -1916,7 +1916,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn run_files_live_in_a_private_directory() {
         let base = tempfile::tempdir().unwrap();
-        let files = prepare_run_files(base.path(), &plan()).unwrap();
+        let files = prepare_run_files(&base.path().join("runs"), &plan()).unwrap();
         assert!(files.dir.starts_with(&files.root) && files.root.starts_with(base.path()));
         assert_eq!(std::fs::read_to_string(&files.input).unwrap(), r#"{"a":1}"#);
         assert_eq!(
