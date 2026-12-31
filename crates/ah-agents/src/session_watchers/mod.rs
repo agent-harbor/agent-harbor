@@ -87,6 +87,7 @@ pub mod codex;
 pub mod copilot;
 pub mod copilot_chat;
 pub mod cursor;
+pub mod discovery_report;
 /// When native-session discovery runs its next pass.
 pub mod discovery_wake;
 pub mod gemini;

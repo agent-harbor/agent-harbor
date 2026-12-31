@@ -13549,13 +13549,15 @@ impl IncompleteRebuild {
 }
 
 /// Whether `event` is written to the recording only, and never sent to the
-/// daemon or viewers: a transcript line's ledger projection and the ledger's
-/// rebuild report (Session-Activity-States.md T10).
+/// daemon or viewers: a transcript line's ledger projection, the ledger's
+/// rebuild report (Session-Activity-States.md T10), and what native-session
+/// discovery decided and how it watches ([`NativeAttributionRecorder`]).
 fn is_recording_only(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::SessionActivityObservation(observed)
         if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
             || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes()
-            || observed.name == ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes())
+            || observed.name == ah_agents::NATIVE_ATTRIBUTION_EVENT.as_bytes()
+            || observed.name == ah_agents::NATIVE_DISCOVERY_WATCH_EVENT.as_bytes())
 }
 
 /// The attribution decisions a recording writes to its AHR
@@ -13565,11 +13567,16 @@ fn is_recording_only(event: &SessionEvent) -> bool {
 /// recording that runs without native ingestion because its agent declares
 /// no session map and another recording holds its tuple. Every agent's
 /// recording writes them, not only Claude Code's.
+///
+/// It also writes discovery's watch reports (§ "Discovery watch reports"):
+/// why the watcher runs on its timer, and when it watches again.
 struct NativeAttributionRecorder {
     /// The watcher plan's log, for a recording that watches.
     log: Option<ah_agents::AttributionLog>,
     /// Decisions taken before the watcher runs, written first.
     pending: Vec<ah_agents::AttributionRecord>,
+    /// The watcher plan's watch reports, for a recording that watches.
+    watch: Option<ah_agents::DiscoveryWatchLog>,
 }
 
 impl NativeAttributionRecorder {
@@ -13585,24 +13592,30 @@ impl NativeAttributionRecorder {
             } else {
                 Vec::new()
             },
+            watch: plan.map(ah_agents::NativeSessionWatchPlan::discovery_watch_log),
         }
     }
 
     /// The `session.native.attribution` observations of the decisions taken
-    /// since the last call, oldest first. They go to the recording only
+    /// since the last call, then the `session.native.discovery-watch` ones of
+    /// the reports made since, each oldest first. They go to the recording only
     /// ([`is_recording_only`]).
     fn take_events(&mut self) -> Vec<SessionEvent> {
         let mut records = std::mem::take(&mut self.pending);
         records.extend(self.log.as_ref().map(ah_agents::AttributionLog::drain).unwrap_or_default());
+        let reports =
+            self.watch.as_ref().map(ah_agents::DiscoveryWatchLog::drain).unwrap_or_default();
         let now_ms = session_state_clock_ms();
         records
             .iter()
-            .map(|record| {
-                SessionEvent::session_activity_observation(
-                    ah_agents::NATIVE_ATTRIBUTION_EVENT,
-                    record.payload(),
-                    now_ms,
-                )
+            .map(|record| (ah_agents::NATIVE_ATTRIBUTION_EVENT, record.payload()))
+            .chain(
+                reports
+                    .iter()
+                    .map(|report| (ah_agents::NATIVE_DISCOVERY_WATCH_EVENT, report.payload())),
+            )
+            .map(|(name, payload)| {
+                SessionEvent::session_activity_observation(name, payload, now_ms)
             })
             .collect()
     }
