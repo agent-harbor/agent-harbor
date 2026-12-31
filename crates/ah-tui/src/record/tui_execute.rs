@@ -2276,13 +2276,17 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     None => pipe,
                 }
             });
+    // Agent Harbor's own input, held while the agent shows a data-consent
+    // dialog (`own_input`).
+    let mut own_input =
+        own_input::OwnInput::new(Duration::from_millis(initial_input_submit_delay_ms));
     // Whether a fresh settle boundary is pending (PTY output arrived and has not
     // yet been fed to the question pipe as a settled screen). Set on every
     // `PtyEvent::Data`; cleared once the settle debounce fires.
     let mut question_settle_pending = false;
     // Debounce window after the last PTY output before the screen is considered
     // settled enough to run question detection.
-    const QUESTION_SETTLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+    const QUESTION_SETTLE_DEBOUNCE: std::time::Duration = own_input::SCREEN_SETTLE;
 
     // Create local task manager only when a viewer will be rendered. Headless recordings
     // don't surface the instruction UI, so avoid multiplexer initialization in that mode.
@@ -2873,8 +2877,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // A launch prompt that was not typed says so on the session's status
         // row (`specs/Configuration.md` § "The launch prompt of an
         // `assembly` launch"), until the person submits something.
+        // So do keys of theirs and a paste that a data-consent dialog kept back
+        // (`specs/Agent-Question-Automation.md` § Data-Consent Dialogs).
         if let Some((switchable, _, _)) = viewer_setup.as_mut() {
-            if switchable.set_launch_prompt_notice(tui_injection.launch_prompt_notice()) {
+            if switchable.set_launch_prompt_notice(tui_injection.status_notice().as_deref()) {
                 needs_redraw = true;
             }
         }
@@ -3577,7 +3583,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     _ = tui_offer_tick.tick(), if tui_injection.needs_offer_ticks() => {
                         // A delivered prompt goes first; the offer waits while
                         // one does (`TuiInjectionHost::maybe_offer`).
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
+                        let screen = || tui_injection_screen_facts(&mut session, question_pipe.as_ref(), recorded_declaration);
                         if let Some((paste, pending)) =
                             tui_injection.next_prompt_paste(std::time::Instant::now(), screen)
                         {
@@ -3590,7 +3596,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             let written = session.write_input(&paste).is_ok();
                             tui_injection.prompt_paste_outcome(pending, written, tokio::time::Instant::now());
                         }
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
+                        let screen = || tui_injection_screen_facts(&mut session, question_pipe.as_ref(), recorded_declaration);
                         tui_injection.maybe_offer(std::time::Instant::now(), screen);
                     }
                     // A delivered message for the agent: held for its prompt
@@ -3611,7 +3617,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // step of the loop, so no operator keystroke lands in between —
                     // and on the same InjectInput path task-manager frames take.
                     Some(event) = tui_injection.next_event() => {
-                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref(), recorded_declaration);
+                        let screen = || tui_injection_screen_facts(&mut session, question_pipe.as_ref(), recorded_declaration);
                         if let Some((paste, pending)) =
                             tui_injection.handle_event(event, std::time::Instant::now(), screen)
                         {
@@ -3632,7 +3638,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             None => future::pending::<()>().await,
                         }
                     } => {
-                        tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+                        own_input::press_submit_key(question_pipe.as_ref(), &mut session, &mut tui_injection);
                     }
                     // HD-AREQ6: an overload-resume wake is due, its probe
                     // answered, or its prompt's submit key is due.
@@ -3647,13 +3653,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 overload_resume_driver::ResumeAction::Record(event) => {
                                     record_overload_resume_event(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
-                                overload_resume_driver::ResumeAction::Type(bytes) => {
-                                    write_injected_input(
+                                overload_resume_driver::ResumeAction::Type(frame) => {
+                                    own_input.type_resume_frame(
+                                        question_pipe.as_ref(),
                                         &mut session,
                                         &mut tui_injection,
                                         &attended_at_ns,
-                                        InjectedInputOrigin::OverloadResume,
-                                        &bytes,
+                                        frame,
                                     );
                                 }
                             }
@@ -3668,8 +3674,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             None => future::pending::<()>().await,
                         }
                     } => {
-                        let composer = composer_on_screen(&session, recorded_declaration);
-                        tui_injection.verify(std::time::Instant::now(), composer, |bytes| session.write_input(bytes).is_ok());
+                        own_input::confirm_submit(question_pipe.as_ref(), &mut session, &mut tui_injection, recorded_declaration);
                     }
                     // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
                     injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
@@ -3685,12 +3690,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 update_row_metadata_with_autofollow(view_model, viewer_config);
                                 needs_redraw = true;
                             }
-                            write_injected_input(
+                            own_input.type_frame(
+                                question_pipe.as_ref(),
                                 &mut session,
                                 &mut tui_injection,
                                 &attended_at_ns,
                                 origin,
-                                &bytes,
+                                own_input::OwnFrame::new(bytes),
                             );
                         }
                     }
@@ -4089,6 +4095,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             if use_settle_heuristic {
                                 if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
                                     tui_injection.turn_started();
+                                    if let Some(pipe) = question_pipe.as_mut() {
+                                        pipe.observe_turn_started();
+                                    }
                                     let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                                     agent_event_idx = agent_event_idx.saturating_add(1);
                                     if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -4400,11 +4409,27 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // above): periodically re-run the pipe's settle so a question the
                     // debounced settle missed (e.g. cursor's dialog arriving as a final
                     // burst after the rolling buffer capped) is still recognized + answered.
-                    _ = question_safety_tick.tick(), if question_pipe.as_ref().is_some_and(|pipe| pipe.needs_settle()) => {
+                    // Agent Harbor's own held input (`own_input`) is released here too: two
+                    // ticks in a row that find no dialog are its two looks.
+                    _ = question_safety_tick.tick(), if question_pipe.as_ref().is_some_and(|pipe| pipe.needs_settle()) || own_input.is_holding() => {
                         if let Some(pipe) = question_pipe.as_mut() {
-                            let emitted = pipe.on_settled();
-                            emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
+                            if pipe.needs_settle() {
+                                let emitted = pipe.on_settled();
+                                emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
+                            }
                         }
+                        own_input.type_held_frame(
+                            question_pipe.as_ref(),
+                            &mut session,
+                            &mut tui_injection,
+                            &attended_at_ns,
+                            own_input::ReleaseMoment {
+                                now: std::time::Instant::now(),
+                                last_output_at: last_pty_output_at,
+                                resume_episode_open: overload_resume.episode_open(),
+                                declaration: recorded_declaration,
+                            },
+                        );
                     }
                     // Authoritative question content from the proxy's upfront tool-call
                     // signal (the earliest signal). Hand it to the native-TUI question
@@ -5154,6 +5179,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     )
                                 } else {
                                     tui_injection.turn_started();
+                                    if let Some(pipe) = question_pipe.as_mut() {
+                                        pipe.observe_turn_started();
+                                    }
                                     vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
                                 };
                                 let emitted = apply_hook_boundary(state_feed.as_mut(), &mut activity, awaiting_input, now);

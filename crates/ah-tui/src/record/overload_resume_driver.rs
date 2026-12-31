@@ -54,6 +54,7 @@ use ah_rest_api_contract::types::SessionEvent;
 use tracing::{debug, info};
 
 use super::overload_probe::OverloadProbeLink;
+use super::own_input::OwnFrame;
 
 /// The key that submits the pasted prompt: a carriage return, as a terminal
 /// sends for Enter, and as the `--initial-input` replay submits.
@@ -125,8 +126,9 @@ pub(crate) enum ResumeAction {
     /// Record this session event. Boxed: a session event is far larger
     /// than the bytes the other variant carries.
     Record(Box<SessionEvent>),
-    /// Type these bytes into the agent.
-    Type(Vec<u8>),
+    /// Type this frame into the agent, through
+    /// [`super::own_input::OwnInput::type_frame`]: nothing else can read it.
+    Type(OwnFrame),
 }
 
 /// The overload-resume driver of one recording. See the module docs.
@@ -265,9 +267,8 @@ impl OverloadResumeDriver {
                         if let Some(sequence) = held {
                             self.link.turn_started(sequence);
                         }
-                        actions.push(ResumeAction::Type(super::build_paste_payload(
-                            &prompt,
-                            bracketed_paste,
+                        actions.push(ResumeAction::Type(OwnFrame::new(
+                            super::build_paste_payload(&prompt, bracketed_paste),
                         )));
                         self.submit_due = Some(tokio::time::Instant::now() + self.submit_delay);
                     }
@@ -281,7 +282,7 @@ impl OverloadResumeDriver {
                 // Only while the episode still waits for this prompt: one a
                 // human ended meanwhile has their text in the composer now.
                 if self.monitor.with_tracker(|tracker| tracker.prompt_sent_at(now_ms)) {
-                    vec![ResumeAction::Type(SUBMIT_KEY.to_vec())]
+                    vec![ResumeAction::Type(OwnFrame::new(SUBMIT_KEY.to_vec()))]
                 } else {
                     Vec::new()
                 }
@@ -335,6 +336,12 @@ impl OverloadResumeDriver {
         closed
     }
 
+    /// Whether an episode is open. A resume prompt typed for one that closed
+    /// has no purpose any more.
+    pub(crate) fn episode_open(&self) -> bool {
+        self.monitor.with_tracker(|tracker| tracker.open_episode().is_some())
+    }
+
     /// The session ended (the agent exited, or the recorder is closing the
     /// session): close the open episode as
     /// [`EpisodeCloseReason::SessionEnded`], and stop any probe in flight.
@@ -356,7 +363,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! The driver over a real tracker, real tokio timers (scaled down
     //! through the configuration, never mocked) and a real
     //! `ExpectedEventsClient` connection to a scripted capture.
@@ -410,7 +417,7 @@ mod tests {
         );
     }
 
-    fn config(max_attempts: u32) -> OverloadResumeConfig {
+    pub(in super::super) fn config(max_attempts: u32) -> OverloadResumeConfig {
         OverloadResumeConfig {
             max_attempts,
             first_interval: Duration::from_millis(200),
@@ -421,7 +428,7 @@ mod tests {
     }
 
     /// A monitor under `config` whose episode for `seq` has just opened.
-    fn opened(config: OverloadResumeConfig) -> OverloadResumeMonitor {
+    pub(in super::super) fn opened(config: OverloadResumeConfig) -> OverloadResumeMonitor {
         let monitor = OverloadResumeMonitor::new(config);
         monitor.observe(&SessionEvent::ProxyOverloadHold(
             SessionProxyOverloadHoldEvent {
@@ -452,7 +459,9 @@ mod tests {
 
     /// A link to a capture that answers the probes it reads with `answers`,
     /// in order, then stays silent.
-    fn scripted_capture(answers: Vec<u8>) -> (OverloadProbeLink, tokio::task::JoinHandle<()>) {
+    pub(in super::super) fn scripted_capture(
+        answers: Vec<u8>,
+    ) -> (OverloadProbeLink, tokio::task::JoinHandle<()>) {
         let (capture, recorder) = tokio::io::duplex(64 * 1024);
         let mut client = ExpectedEventsClient::from_stream(Box::new(recorder));
         let link = OverloadProbeLink::default();
@@ -509,7 +518,7 @@ mod tests {
 
     /// Run the driver as the loop's arm does until `until` says stop or
     /// `limit` passes; returns every action with when it was taken.
-    async fn drive(
+    pub(in super::super) async fn drive(
         driver: &mut OverloadResumeDriver,
         limit: Duration,
         mut until: impl FnMut(&[ResumeAction]) -> bool,
@@ -547,7 +556,9 @@ mod tests {
             OverloadResumeDriver::new(monitor.clone(), link, Duration::from_millis(150));
         let started = tokio::time::Instant::now();
         let taken = drive(&mut driver, Duration::from_secs(10), |actions| {
-            actions.iter().any(|action| action == &ResumeAction::Type(b"\r".to_vec()))
+            actions
+                .iter()
+                .any(|action| action == &ResumeAction::Type(OwnFrame::new(b"\r".to_vec())))
         })
         .await;
         capture.abort();
@@ -575,10 +586,15 @@ mod tests {
         );
         assert_eq!(
             actions[2],
-            &ResumeAction::Type(format!("\x1b[200~{PROMPT}\x1b[201~").into_bytes()),
+            &ResumeAction::Type(OwnFrame::new(
+                format!("\x1b[200~{PROMPT}\x1b[201~").into_bytes()
+            )),
             "the prompt, pasted"
         );
-        assert_eq!(actions[3], &ResumeAction::Type(b"\r".to_vec()));
+        assert_eq!(
+            actions[3],
+            &ResumeAction::Type(OwnFrame::new(b"\r".to_vec()))
+        );
         let submit_gap = taken[3].0 - taken[2].0;
         assert!(
             submit_gap >= Duration::from_millis(150),
@@ -702,7 +718,7 @@ mod tests {
         })
         .await;
         assert!(
-            matches!(pasted.last(), Some((_, ResumeAction::Type(bytes))) if bytes != b"\r"),
+            matches!(pasted.last(), Some((_, ResumeAction::Type(frame))) if *frame != OwnFrame::new(b"\r".to_vec())),
             "the prompt was pasted: {pasted:?}"
         );
         let closed = driver.observe_attention(now_ms() * 1_000_000, now_ms());
@@ -790,7 +806,7 @@ mod tests {
         })
         .await;
         assert!(
-            matches!(pasted.last(), Some((_, ResumeAction::Type(bytes))) if bytes != b"\r"),
+            matches!(pasted.last(), Some((_, ResumeAction::Type(frame))) if *frame != OwnFrame::new(b"\r".to_vec())),
             "the prompt was pasted: {pasted:?}"
         );
         assert_eq!(next_turn(&mut turns).await, "seq");

@@ -1593,6 +1593,9 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Events [`Self::queued_events`] moved out of `rx` and
+    /// [`Self::next_event`] has not returned yet, oldest first.
+    looked_at: std::collections::VecDeque<PtyEvent>,
     /// Credit for the output bytes taken from `rx` (see [`DataBacklog`]).
     backlog: Option<Arc<DataBacklog>>,
     /// Resizes the local PTY (`None` when the PTY is not local: a remote
@@ -1669,6 +1672,7 @@ impl RecordingSession {
             #[cfg(unix)]
             residual_process_group: None,
             rx,
+            looked_at: std::collections::VecDeque::new(),
             pty_control: None,
             writer: writer_arc,
             recording_terminal_state,
@@ -1921,9 +1925,23 @@ impl RecordingSession {
     /// This should be called in a loop until it returns None (child exited).
     /// Receive the next PTY event from the channel (without processing it)
     pub async fn next_event(&mut self) -> Option<PtyEvent> {
-        let event = self.rx.recv().await;
+        let event = match self.looked_at.pop_front() {
+            Some(event) => Some(event),
+            None => self.rx.recv().await,
+        };
         self.release_backlog(&event);
         event
+    }
+
+    /// The events the PTY reader has queued, oldest first, without taking
+    /// them: [`Self::next_event`] still returns each one, in order, and only
+    /// then returns its credit. A caller about to type reads here what the
+    /// agent has drawn already.
+    pub fn queued_events(&mut self) -> impl Iterator<Item = &PtyEvent> {
+        while let Ok(event) = self.rx.try_recv() {
+            self.looked_at.push_back(event);
+        }
+        self.looked_at.iter()
     }
 
     fn release_backlog(&self, event: &Option<PtyEvent>) {
@@ -1955,7 +1973,7 @@ impl RecordingSession {
 
     /// Events the PTY reader has queued that the consumer has not taken yet.
     pub fn pending_events(&self) -> usize {
-        self.rx.len()
+        self.looked_at.len() + self.rx.len()
     }
 
     /// Kill the child process
@@ -2630,6 +2648,59 @@ mod tests {
             !marker.exists(),
             "invalid PTY configuration spawned its child; {failure_context}"
         );
+    }
+
+    /// Looking at the queued events takes none of them: each is seen again by a
+    /// second look, is still counted, and comes out once, in order, before one
+    /// that arrived later.
+    #[tokio::test]
+    async fn looking_at_queued_events_takes_none() {
+        #[derive(Debug)]
+        struct MockChildKiller;
+
+        impl portable_pty::ChildKiller for MockChildKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(MockChildKiller)
+            }
+        }
+
+        fn data<'a>(events: impl Iterator<Item = &'a PtyEvent>) -> Vec<Vec<u8>> {
+            events
+                .map(|event| match event {
+                    PtyEvent::Data(data) => data.clone(),
+                    other => panic!("only data was sent: {other:?}"),
+                })
+                .collect()
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut session = RecordingSession::new(
+            None,
+            std::thread::spawn(|| Ok(())),
+            Box::new(MockChildKiller),
+            rx,
+            None,
+            None,
+        );
+        let send = |bytes: &[u8]| tx.send(PtyEvent::Data(bytes.to_vec())).expect("send");
+        assert_eq!(session.queued_events().count(), 0);
+        send(b"one");
+        send(b"two");
+        assert_eq!(data(session.queued_events()), [b"one", b"two"]);
+        assert_eq!(data(session.queued_events()), [b"one", b"two"], "again");
+        assert_eq!(session.pending_events(), 2);
+        send(b"six");
+        assert_eq!(session.pending_events(), 3);
+        assert_eq!(data(session.queued_events()), [b"one", b"two", b"six"]);
+        for expected in [b"one", b"two", b"six"] {
+            let event = session.next_event().await.expect("an event");
+            assert_eq!(data(std::iter::once(&event)), [expected]);
+        }
+        assert_eq!(session.pending_events(), 0);
     }
 
     #[test]

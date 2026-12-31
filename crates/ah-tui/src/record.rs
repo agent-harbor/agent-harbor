@@ -6133,6 +6133,7 @@ pub use self::stop_signal_handover::StopSignalHandover;
 mod hand_over;
 mod memory_shed;
 mod memory_warning;
+mod own_input;
 use self::memory_shed::request_sheds;
 use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
@@ -7084,25 +7085,6 @@ fn observe_operator_input<'a>(
     tui_injection.operator_input(bytes, std::time::Instant::now())
 }
 
-/// Write one frame off the recorder's injected-input channel to the agent's
-/// PTY, attributing it to whoever sent it.
-///
-/// The whole body of the `tm_inject_rx` select arm, so that the arm is a
-/// single call and a test can drive the real decision rather than restate
-/// it. Hard-coding a source here — which is exactly what B1 was — now fails
-/// `the_recorder_input_channels_attend_for_a_human_and_not_for_agent_harbor`.
-fn write_injected_input(
-    session: &mut RecordingSession,
-    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
-    attended: &std::sync::atomic::AtomicU64,
-    origin: InjectedInputOrigin,
-    bytes: &[u8],
-) {
-    if let Some(bytes) = observe_injected_input(tui_injection, attended, origin, bytes) {
-        write_agent_input(session, bytes);
-    }
-}
-
 /// Write `bytes` to the agent's PTY. The PTY's writer queues them whole and
 /// in order for an agent that is not reading yet
 /// (`specs/ah-agent-record.md` § "Relay guarantees"); a write fails only
@@ -7114,8 +7096,9 @@ fn write_agent_input(session: &mut RecordingSession, bytes: &[u8]) {
     }
 }
 
-/// The half of [`write_injected_input`] that does not need a PTY: decide who
-/// sent the frame and stamp attendance accordingly.
+/// The half of writing an injected frame ([`own_input::OwnInput::type_frame`])
+/// that does not need a PTY: decide who sent the frame and stamp attendance
+/// accordingly.
 ///
 /// This is the decision B1 got wrong, in a function a test can call.
 fn observe_injected_input<'a>(
@@ -7154,15 +7137,22 @@ fn note_human_attention(attended: &std::sync::atomic::AtomicU64) {
 }
 
 /// What the TUI injection gate reads off the agent's terminal: bracketed-paste
-/// mode, and whether a question or approval is on its screen right now.
+/// mode, and whether a question, an approval or a data-consent dialog is on its
+/// screen once the output it has already sent is taken in.
 fn tui_injection_screen_facts(
-    session: &RecordingSession,
+    session: &mut RecordingSession,
     question_pipe: Option<&crate::native_tui_question_pipe::RecorderQuestionPipe>,
     declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
 ) -> crate::notification_inject::ScreenFacts {
     crate::notification_inject::ScreenFacts {
         bracketed_paste: session.term_features().bracketed_paste_2004,
-        question_on_screen: question_pipe.is_some_and(|pipe| pipe.question_on_screen()),
+        question_on_screen: !crate::native_tui_question_pipe::ConsentLook::take(
+            question_pipe,
+            session,
+        )
+        .is_clear()
+            || question_pipe
+                .is_some_and(|pipe| pipe.question_on_screen_after(session.queued_events())),
         composer: composer_on_screen(session, declaration),
     }
 }
@@ -10156,9 +10146,12 @@ def stop(*_):
     os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
     sys.exit(37)
-signal.signal(signal.SIGUSR1, stop)
+# Blocked before READY and then waited for: a signal sent right after READY
+# would otherwise be lost between the interpreter's last look and the pause.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
 print('READY', flush=True)
-while True: signal.pause()
+signal.sigwait({signal.SIGUSR1})
+stop()
 "#;
         let (mut recorder, rx) = PtyRecorder::spawn(
             "python3",
@@ -10249,9 +10242,12 @@ def stop(*_):
     os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
     sys.exit(35)
-signal.signal(signal.SIGTERM, stop)
+# Blocked before READY and then waited for, so a signal sent right after
+# READY is not lost.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 print('READY', flush=True)
-while True: signal.pause()
+signal.sigwait({signal.SIGTERM})
+stop()
 "#;
         let (mut recorder, rx) = PtyRecorder::spawn(
             "python3",

@@ -3496,7 +3496,8 @@ impl SwitchableSession {
         self.navigator = navigator;
     }
 
-    /// Show `notice` (a launch prompt the recorder did not type, or none) on
+    /// Show `notice` (what the recorder did not type, a launch prompt or keys a
+    /// data-consent dialog kept back, or none) on
     /// both views' status rows. Returns whether it changed, so the caller
     /// redraws only then.
     pub fn set_launch_prompt_notice(&mut self, notice: Option<&str>) -> bool {
