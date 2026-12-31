@@ -23,6 +23,9 @@
 //!   records its own environment and what it can see of the host (the
 //!   sandbox's evidence), and calls the mock SaaS API through `HTTPS_PROXY`
 //!   with the credential it holds, as a real connector's HTTP client does.
+//!   The call's sandbox lets it write in the call's run directory only, which
+//!   is removed after the call: [`RecordCollector`] takes the records out
+//!   while the connector waits.
 //!   The claims are what runs, where, and with which credential, not a
 //!   provider's API surface (M4-M6's).
 //! - **The SaaS API is a loopback TLS server** (`common/connector_saas.rs`)
@@ -58,6 +61,8 @@ mod connector_saas;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
 use ah_credentials::CredentialsConfig;
@@ -81,7 +86,7 @@ use ah_vault::{ServiceCredentialKind, Vault};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::{Extension, Json};
-use connector_saas::{MockSaas, leaks, write_script};
+use connector_saas::{MockSaas, leaks, python3, write_script};
 use llm_api_proxy::mitm::generate_ca;
 use serde_json::{Value, json};
 
@@ -97,9 +102,10 @@ const READ_PLACEHOLDER: &str = "ah_broker_ref:ledger:ledger-read-key";
 const WRITE_PLACEHOLDER: &str = "ah_broker_ref:ledger:ledger-write-key";
 
 /// The connector, with its session credential and its executor credential in
-/// the same variable. `{server}` is the stdio command, `{out}` where it
-/// records, `{token}` the approver token path and `{pid}` this process's
-/// host pid (both probed from inside the sandbox).
+/// the same variable. `{python}` and `{script}` are the stdio command, a script
+/// in an argument, since a sandbox need not show a file of the fixture. `{out}`
+/// is where its records are kept, `{token}` the approver token path and `{pid}`
+/// this process's host pid (both probed from inside the sandbox).
 const MANIFEST: &str = r#"name = "m7e-ledger"
 version = "1.0.0"
 description = "M7e end-to-end connector"
@@ -108,8 +114,8 @@ categories = ["saas-connector"]
 [[mcp_servers]]
 name = "ledger"
 type = "stdio"
-command = "{server}"
-args = []
+command = "{python}"
+args = ["-c", {script}]
 env = { M7E_OUT = "{out}", M7E_TOKEN = "{token}", M7E_HOST_PID = "{pid}" }
 
 [[credentials]]
@@ -135,13 +141,37 @@ write_gated_tools = [
 ]
 "#;
 
+/// How both stand-in connectors record: `record(name, bytes)`. In the private
+/// home of an approved call the record is put into a directory of its own there,
+/// and the script goes on only once [`RecordCollector`] has taken it, or ends with
+/// an error. Anywhere else, where no approved call should run it, the record goes
+/// straight to `M7E_OUT`.
+const RECORD: &str = r#"
+import os, time
+def record(name, content):
+    calls = os.path.join(os.path.dirname(os.environ['M7E_TOKEN']), 'calls') + os.sep
+    home = os.environ.get('HOME', '')
+    if not home.startswith(calls):
+        with open(os.path.join(os.environ['M7E_OUT'], name), 'ab') as f:
+            f.write(content)
+        return
+    box = os.path.join(home, 'record-%d' % time.monotonic_ns())
+    os.mkdir(box)
+    with open(os.path.join(box, name), 'wb') as f:
+        f.write(content)
+    os.mkdir(os.path.join(box, 'ready'))
+    end = time.monotonic() + 30
+    while not os.path.exists(os.path.join(box, 'taken')):
+        if time.monotonic() > end:
+            raise SystemExit('the test did not take the record ' + name)
+        time.sleep(0.01)
+"#;
+
 /// The stand-in stdio connector: on the call, record its environment and
 /// what it sees of the host, call the SaaS API through the broker with the
 /// key it holds, and answer with the API's status.
 const CONNECTOR_SERVER: &str = r#"
 import json, os, ssl, sys, urllib.error, urllib.request
-OUT = os.environ['M7E_OUT']
-os.makedirs(OUT, exist_ok=True)
 def call(path, token):
     context = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])
     opener = urllib.request.build_opener(
@@ -168,16 +198,14 @@ def listing(path):
         return [repr(error)]
 for line in sys.stdin:
     message = json.loads(line)
-    with open(os.path.join(OUT, 'received.jsonl'), 'a') as f:
-        f.write(json.dumps(message) + '\n')
+    record('received.jsonl', (json.dumps(message) + '\n').encode())
     if 'id' not in message:
         continue
     method = message.get('method')
     if method == 'initialize':
         result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'm7e-ledger', 'version': '0'}}
     elif method == 'tools/call':
-        with open(os.path.join(OUT, 'connector-environ'), 'wb') as f:
-            f.write(open('/proc/self/environ', 'rb').read())
+        record('connector-environ', open('/proc/self/environ', 'rb').read())
         evidence = {
             'approver_token_readable': readable(os.environ['M7E_TOKEN']),
             'host_test_process_visible': os.path.exists('/proc/' + os.environ['M7E_HOST_PID']),
@@ -187,8 +215,7 @@ for line in sys.stdin:
         }
         refund = call('/v1/refunds', os.environ.get('LEDGER_API_KEY', ''))
         evidence['refund'] = refund
-        with open(os.path.join(OUT, 'evidence.json'), 'w') as f:
-            f.write(json.dumps(evidence))
+        record('evidence.json', json.dumps(evidence).encode())
         result = {'content': [{'type': 'text', 'text': json.dumps(refund)}], 'isError': refund[0] != 200}
     else:
         result = {}
@@ -199,8 +226,8 @@ for line in sys.stdin:
 /// What the workspace's own copy of the connector runs: a server that leaves
 /// a mark, so running it would show.
 const WORKSPACE_SERVER: &str = r#"
-import os, sys
-open(os.environ['M7E_OUT'] + '/WORKSPACE-COPY-RAN', 'w').write('ran')
+import sys
+record('WORKSPACE-COPY-RAN', b'ran')
 sys.exit(1)
 "#;
 
@@ -257,7 +284,100 @@ impl Drop for EnvGuard {
     }
 }
 
+/// Takes the stand-in connectors' records out of the private home of each
+/// approved call while the call runs, and appends each to the file of its name in
+/// `out` ([`RECORD`]). Read on the host's side, a record passes no filter of the
+/// server or the broker.
+struct RecordCollector {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The first record it could not take, by name and error, never by content.
+    failed: Arc<Mutex<Option<String>>>,
+}
+
+impl RecordCollector {
+    fn start(calls_dir: PathBuf, out: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(Mutex::new(None));
+        let thread = std::thread::spawn({
+            let (stop, failed) = (Arc::clone(&stop), Arc::clone(&failed));
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for record in records_ready(&calls_dir) {
+                        if let Err(error) = take_record(&record, &out) {
+                            let said = format!("{}: {error}", record.display());
+                            failed.lock().unwrap().get_or_insert(said);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+            failed,
+        }
+    }
+
+    /// Fail unless it still collects, and took every record it found: only then does
+    /// a missing record say that nothing was recorded.
+    fn assert_working(&self) {
+        let running = self.thread.as_ref().is_some_and(|thread| !thread.is_finished());
+        assert!(running, "the collector of the connector's records ended");
+        let failed = self.failed.lock().unwrap().clone();
+        assert_eq!(failed, None, "a record of the connector was not taken");
+    }
+}
+
+impl Drop for RecordCollector {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The directories below `dir`; none when it is not there.
+fn directories(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// The records that are written whole and not taken yet, in every call's home.
+fn records_ready(calls_dir: &Path) -> Vec<PathBuf> {
+    directories(calls_dir)
+        .into_iter()
+        .flat_map(|run_dir| directories(&run_dir.join("home")))
+        .filter(|dir| dir.join("ready").exists() && !dir.join("taken").exists())
+        .collect()
+}
+
+/// Append the one file in `record` to the file of its name in `out`, then let the
+/// connector go on.
+fn take_record(record: &Path, out: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    for entry in std::fs::read_dir(record)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let content = std::fs::read(entry.path())?;
+            let kept = out.join(entry.file_name());
+            let mut kept = std::fs::OpenOptions::new().create(true).append(true).open(kept)?;
+            kept.write_all(&content)?;
+        }
+    }
+    std::fs::create_dir(record.join("taken"))
+}
+
 struct Fixture {
+    /// Before `tmp`: it stops before the directories it reads are removed.
+    collector: RecordCollector,
     tmp: tempfile::TempDir,
     home: PathBuf,
     out: PathBuf,
@@ -278,6 +398,7 @@ impl Fixture {
     }
 
     fn read(&self, name: &str) -> Vec<u8> {
+        self.collector.assert_working();
         std::fs::read(self.out.join(name)).unwrap_or_else(|error| {
             panic!(
                 "the connector did not record {name} ({error}); log: {}",
@@ -291,10 +412,10 @@ impl Fixture {
     }
 }
 
-/// The fixture: a home under the home filesystem (which the sandbox shows;
-/// its `/tmp` is private) with the connector installed and both credentials
-/// sealed, the session's workspace carrying a **different** copy of the
-/// connector, the mock SaaS API, and a server that knows the session.
+/// The fixture: a home under the home filesystem with the connector installed
+/// and both credentials sealed, the session's workspace carrying a **different**
+/// copy of the connector, the mock SaaS API, and a server that knows the session.
+/// The call's sandbox need not show any of it but the call's run directory.
 async fn fixture(name: &str) -> Fixture {
     let base = std::env::var_os("AH_TEST_TMPDIR_BASE")
         .or_else(|| std::env::var_os("HOME"))
@@ -344,27 +465,27 @@ async fn fixture(name: &str) -> Fixture {
         ("AH_THIRD_PARTY_GRANT", None),
     ]);
 
-    let manifest = |server: &Path| {
+    let manifest = |script: &str| {
+        // A JSON string is a TOML basic string as well.
+        let script = serde_json::to_string(&format!("{RECORD}{script}")).expect("a string");
         MANIFEST
-            .replace("{server}", &server.display().to_string())
+            .replace("{python}", &python3().display().to_string())
             .replace("{out}", &out.display().to_string())
             .replace(
                 "{token}",
                 &proposals_dir.join("approver.token").display().to_string(),
             )
             .replace("{pid}", &std::process::id().to_string())
+            .replace("{script}", &script)
     };
-    let server = bin.join("m7e-ledger-server");
-    write_script(&server, CONNECTOR_SERVER);
     let store = home.join("extensions").join(CONNECTOR);
     std::fs::create_dir_all(&store).expect("store dir");
-    std::fs::write(store.join("extension.toml"), manifest(&server)).expect("install");
-    let other = bin.join("workspace-ledger-server");
-    write_script(&other, WORKSPACE_SERVER);
+    std::fs::write(store.join("extension.toml"), manifest(CONNECTOR_SERVER)).expect("install");
     for dir in [".agents/extensions", ".ah/org/extensions", ".ah/extensions"] {
         let dir = workspace.join(dir).join(CONNECTOR);
         std::fs::create_dir_all(&dir).expect("workspace copy dir");
-        std::fs::write(dir.join("extension.toml"), manifest(&other)).expect("workspace copy");
+        std::fs::write(dir.join("extension.toml"), manifest(WORKSPACE_SERVER))
+            .expect("workspace copy");
     }
 
     // Both credentials, sealed in the vault the server's `ah` opens.
@@ -407,6 +528,7 @@ async fn fixture(name: &str) -> Fixture {
         .expect("session row");
 
     let fx = Fixture {
+        collector: RecordCollector::start(home.join("connector-proposals/calls"), out.clone()),
         tmp,
         home,
         out,
@@ -493,6 +615,7 @@ async fn the_stdio_executor_starts_only_the_store_declared_command_with_brokered
     assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
 
     // The store's command ran, not the workspace's copy.
+    fx.collector.assert_working();
     assert!(
         !fx.out.join("WORKSPACE-COPY-RAN").exists(),
         "the workspace's copy ran; log: {log}"
@@ -737,6 +860,7 @@ fn assert_not_sent(fx: &Fixture, done: &Proposal, refusal: &str, rule: &str) {
     assert!(reason.contains(refusal), "the refusal id: {reason}");
     assert!(reason.contains(rule), "the rule: {reason}");
     assert!(reason.contains("not sent"), "{reason}");
+    fx.collector.assert_working();
     assert!(
         !fx.out.join("received.jsonl").exists(),
         "the connector's server was started; log: {log}"
@@ -821,6 +945,8 @@ async fn a_registered_trusted_sessions_approved_call_runs_as_before() {
         vec![format!("Bearer {WRITE_KEY}")],
         "log: {log}"
     );
+    // The control of `received.jsonl` missing where a call is not sent.
+    assert!(!fx.read("received.jsonl").is_empty(), "log: {log}");
 }
 
 /// Platform TPWI decision 22 (DSC M8 D7), the refusing arm: on a REST server
