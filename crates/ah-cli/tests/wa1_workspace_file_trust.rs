@@ -112,6 +112,13 @@ impl Outcome {
     }
 }
 
+/// The last layer that sets `sandbox.allow-network`, whatever the floor makes of
+/// its value.
+fn requesting_scope(result: &ConfigResult) -> Option<Scope> {
+    let history = result.provenance.changes.get("sandbox.allow-network")?;
+    history.last().map(|(scope, _)| *scope)
+}
+
 fn resolve(
     checkout: &Path,
     enrolled: Option<&EnrolledSource>,
@@ -132,9 +139,9 @@ fn resolve(
         typed_rw_paths: sandbox.map(|s| s.rw_paths.clone()).unwrap_or_default(),
     };
     log.line(format!(
-        "resolve {} enrolled={enrolled:?}\n  outcome={outcome:?}\n  winner={:?}\n  source={:?}\n  layer_errors={:?}",
+        "resolve {} enrolled={enrolled:?}\n  outcome={outcome:?}\n  requested by {:?}\n  source={:?}\n  layer_errors={:?}",
         checkout.display(),
-        result.provenance.winner.get("sandbox.allow-network"),
+        requesting_scope(&result),
         result.workspace.as_ref().map(|w| (&w.source.kind, &w.source.outcome)),
         result.layer_errors,
     ));
@@ -233,7 +240,7 @@ fn test_workspace_file_scope_trust_tier() {
         let (result, outcome) = resolve(path, enrollment, &mut log);
         // Vacuity guard: the workspace file loaded and is the requesting layer.
         assert_eq!(
-            result.provenance.winner.get("sandbox.allow-network").copied(),
+            requesting_scope(&result),
             Some(Scope::WorkspaceFile),
             "[{state}] the workspace file must be the layer requesting the keys"
         );
@@ -396,7 +403,7 @@ fn test_workspace_file_trust_follows_real_enrollment() {
         let result = load_config_in_workspace(None, None, None, &[], Some(workspace))
             .expect("configuration resolves");
         assert_eq!(
-            result.provenance.winner.get("sandbox.allow-network").copied(),
+            requesting_scope(&result),
             Some(Scope::WorkspaceFile),
             "[{label}] the workspace file must be the layer requesting the keys"
         );

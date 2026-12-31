@@ -265,8 +265,11 @@ as the `[extensions]` section's own keys. The section's keys are therefore
 | `trust`        | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`)                                                                                                                               |
 | `agent-config` | the implicit Extension the `[agent-config]` configuration section becomes at launch ([Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)) |
 
-A name must also be one key segment, so it may not contain `.`. The manifest
-validator refuses a reserved or dotted `name` wherever a manifest is
+A name has 1 to 64 ASCII letters, digits, `-` and `_`, begins with a letter or a
+digit, and is no name that Windows keeps for a device. It is one key segment and
+one folder of the store. That folder has the name of its manifest, and neither
+it nor its manifest is a link.
+The manifest validator refuses a reserved or dotted `name` wherever a manifest is
 validated — `ah extensions add|install`, a Marketplace fetch, and the
 discovery of a built-in, which is then reported rather than listed. A
 configuration layer that writes per-Extension keys under a reserved name (a

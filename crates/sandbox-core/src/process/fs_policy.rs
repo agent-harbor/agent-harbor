@@ -984,10 +984,13 @@ impl ProcessManager {
         protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
     ) -> Result<()> {
         // The launcher created every protected path on the host before it
-        // forked (`AgentHarborProtectedConfig::ensure_exist`), before the
-        // workload existed. One that is absent here is absent from this
-        // sandbox's VIEW (a session sandbox replaces the home directory):
-        // what the workload creates at that path cannot reach the host one.
+        // forked (`AgentHarborProtectedConfig::ensure_exist_for_launch`),
+        // before the workload existed, except one under the account's passwd
+        // home it could not write, where the workload cannot create it
+        // either. One that is absent here is absent from this sandbox's VIEW
+        // (a session sandbox replaces the home directory) or is such a
+        // skipped path: what the workload creates at that path cannot reach
+        // the host one.
         let in_view = |path: &Path| std::fs::symlink_metadata(path).is_ok();
         let absent = |path: &Path| {
             debug!(path = %path.display(), "protected path not in the sandbox view; nothing to seal");
@@ -1145,11 +1148,17 @@ impl ProcessManager {
 /// `user-config-location` key. `daemon_dir`, when the launcher names it
 /// ([`super::ProcessManager::with_agent_harbor_daemon_dir`]), replaces the
 /// daemon directory the environment resolves.
+///
+/// `passwd_home`, the account's own home (its password-database entry,
+/// `ah_domain_types::agent_harbor_state::account_home_for_launch`), adds the
+/// account's own configuration under it, whatever the environment says
+/// (Direct-Sandbox-Launch.md § The launcher's environment).
 pub(super) fn host_protected_config(
     daemon_dir: Option<&Path>,
+    passwd_home: Option<&Path>,
 ) -> ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig {
     use ah_domain_types::agent_harbor_state::{
-        STEP_UP_FACTORS_FILE_NAME, StatePlatform, agent_harbor_protected_config,
+        STEP_UP_FACTORS_FILE_NAME, StatePlatform, agent_harbor_protected_config_with_account,
     };
     // The system file `config_core::paths::system_config_path` reads on
     // Linux. Unreadable or without the key: no redirection to protect.
@@ -1158,11 +1167,12 @@ pub(super) fn host_protected_config(
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|table| table.get("user-config-location")?.as_str().map(str::to_owned));
     let worktree_suffix = ah_domain_types::workspace::get_worktree_suffix();
-    let mut protected = agent_harbor_protected_config(
+    let mut protected = agent_harbor_protected_config_with_account(
         StatePlatform::Linux,
         &|key| std::env::var_os(key),
         system_key.as_deref(),
         worktree_suffix.as_deref(),
+        passwd_home,
     );
     if let Some(dir) = daemon_dir {
         protected.daemon_step_up_factors = Some(dir.join(STEP_UP_FACTORS_FILE_NAME));

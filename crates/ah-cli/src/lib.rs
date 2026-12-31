@@ -156,6 +156,8 @@ pub mod review;
 pub mod role_extensions;
 pub mod run_sessions;
 pub mod sandbox;
+#[cfg(unix)]
+pub mod sandbox_job_workspace;
 pub mod sandbox_jobs;
 pub mod sandbox_jobs_cloud_vm;
 pub mod sandbox_selection;

@@ -115,7 +115,7 @@ pub use options::{WithSelector, parse_with_selector};
 pub use org::OrgContext;
 pub use part_requests::{PartRequests, derive_part_requests};
 pub use provenance::{ExtensionProvenance, InstallSource, TrustClass};
-pub use resolver::{EffectiveExtensionSet, ExtensionRef, resolve};
+pub use resolver::{EffectiveExtensionSet, ExtensionRef, is_extension_name, resolve};
 pub use revocation::{Revocation, RevocationList};
 pub use role::{
     ResolvedRoleExtensions, ReviewAgent, RoleExtensions, RoleIneligibleExtension, parse_role_with,

@@ -3,6 +3,7 @@
 
 //! Manager thinking-assistant REST contract for live voice calls.
 
+use crate::workspace_files::WorkspaceFiles;
 use crate::{
     error::{ServerError, ServerResult},
     handlers::tasks::pause_task_lifecycle,
@@ -763,14 +764,12 @@ async fn persist_report_entry(
     let entry = report_entry(assistant, request, now)?;
     if let Some(name) = assistant.context_file_name.as_deref() {
         ContextFile::validate_name(name).map_err(ServerError::BadRequest)?;
-        let path = FsPath::new(&workspace).join(".ah").join(format!("{name}.md"));
-        append_to_file(&path, &entry)?;
+        append_to_file(&workspace, format!(".ah/{name}.md"), &entry).await?;
         uris.push(format!("ah://tasks/{task_id}/context-files/{name}"));
     }
     if let Some(filename) = assistant.memory_filename.as_deref() {
         validate_memory_filename(filename)?;
-        let path = FsPath::new(&workspace).join(".ah").join("memory").join(filename);
-        append_to_file(&path, &entry)?;
+        append_to_file(&workspace, format!(".ah/memory/{filename}"), &entry).await?;
         uris.push(format!("ah://tasks/{task_id}/memory/{filename}"));
     }
     Ok(uris)
@@ -847,33 +846,15 @@ fn report_entry(
         .map_err(|err| ServerError::Internal(format!("failed to encode report entry: {err}")))
 }
 
-fn append_to_file(path: &PathBuf, entry: &str) -> ServerResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to create report directory '{}': {err}",
-                parent.display()
-            ))
-        })?;
-    }
-    use std::io::Write as _;
-    let mut file =
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|err| {
-                ServerError::Internal(format!(
-                    "failed to open report file '{}': {err}",
-                    path.display()
-                ))
-            })?;
-    file.write_all(entry.as_bytes()).map_err(|err| {
-        ServerError::Internal(format!(
-            "failed to append report file '{}': {err}",
-            path.display()
-        ))
+/// Add `entry` to the file `relative` of the workspace on this server's disk
+/// ([`WorkspaceFiles::append`]): no link leads to it.
+async fn append_to_file(workspace: &str, relative: String, entry: &str) -> ServerResult<()> {
+    let (workspace, entry) = (PathBuf::from(workspace), entry.to_string());
+    crate::workspace_files::blocking(move || {
+        WorkspaceFiles::open_or_make(&workspace)?.append(FsPath::new(&relative), entry.as_bytes())
     })
+    .await
+    .map_err(|err| ServerError::Internal(format!("failed to append to a report file: {err}")))
 }
 
 fn assistant_response(assistant: &ManagerThinkingAssistant, now: i64) -> ThinkingAssistantResponse {
@@ -1028,4 +1009,50 @@ fn has_standing_authorization(
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report goes into the workspace's own file, whatever links lie there.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_report_entry_goes_into_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("folder");
+        let workspace = temp.path().join("workspace");
+        let name = workspace.to_str().expect("path").to_string();
+        let append = |relative: &str| {
+            let (name, relative) = (name.clone(), relative.to_string());
+            async move { append_to_file(&name, relative, "entry\n").await }
+        };
+        for _ in 0..2 {
+            append(".ah/memory/notes.md").await.expect("a new workspace, then a file");
+        }
+        let notes = workspace.join(".ah/memory/notes.md");
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("file"),
+            "entry\nentry\n"
+        );
+        let outside = temp.path().join("outside.md");
+        std::fs::write(&outside, "kept").expect("file");
+        symlink(&outside, workspace.join(".ah/linked.md")).expect("link");
+        symlink("memory/notes.md", workspace.join(".ah/inside.md")).expect("link");
+        std::fs::rename(workspace.join(".ah/memory"), workspace.join(".ah/moved")).expect("move");
+        symlink(temp.path(), workspace.join(".ah/memory")).expect("link");
+        for relative in [
+            ".ah/linked.md",
+            ".ah/inside.md",
+            ".ah/memory/outside.md",
+            ".ah/memory/new.md",
+        ] {
+            assert!(append(relative).await.is_err(), "{relative}");
+        }
+        assert_eq!(std::fs::read_to_string(&outside).expect("file"), "kept");
+        assert!(!temp.path().join("new.md").exists());
+        let moved = std::fs::read_to_string(workspace.join(".ah/moved/notes.md")).expect("file");
+        assert_eq!(moved, "entry\nentry\n");
+    }
 }

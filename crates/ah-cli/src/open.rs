@@ -36,7 +36,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigResult};
 
 #[derive(Debug, Clone, Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -64,33 +64,25 @@ pub struct OpenVimArgs {
 }
 
 impl OpenArgs {
-    /// `resolved` is the resolved configuration (after the policy floor) the
-    /// link's decision reads.
-    pub async fn run(self, config: &Config, resolved: &serde_json::Value) -> Result<()> {
+    /// Open the link, or run the subcommand, with the loaded configuration.
+    pub async fn run(self, loaded: &ConfigResult) -> Result<()> {
+        let config = &loaded.config;
         match (self.command, self.url) {
             (Some(OpenCommand::Vim(args)), _) => args.run(config).await,
-            (None, Some(url)) => open_link(config, &url, link_policy(resolved)).await,
+            (None, Some(url)) => open_link(config, &url, link_policy(loaded)).await,
             (None, None) => bail!("name an agent-harbor:// link, or a subcommand"),
         }
     }
 }
 
-/// The link policy in the resolved configuration: `intents.from-links.
-/// session-popup`, after the policy floor (a lower-trust layer can only make
-/// it stricter). A value the floor let through that is not one of the two is
-/// read as `ask`, the stricter.
-pub fn link_policy(resolved: &serde_json::Value) -> ah_intents::LinkPolicy {
+/// The link policy of the loaded configuration: the value the policy floor
+/// leaves for `intents.from-links.session-popup`, which `ah config get` and
+/// `ah config --explain-security` print. A lower-trust layer can only make it
+/// stricter.
+pub fn link_policy(loaded: &ConfigResult) -> ah_intents::LinkPolicy {
     use ah_config_types::intents::SessionPopupFromLinks;
-    let value = resolved
-        .get("intents")
-        .and_then(|intents| intents.get("from-links"))
-        .and_then(|links| links.get("session-popup"))
-        .and_then(serde_json::Value::as_str);
     ah_intents::LinkPolicy {
-        session_popup: match value {
-            None | Some("open") => SessionPopupFromLinks::Open,
-            Some(_) => SessionPopupFromLinks::Ask,
-        },
+        session_popup: SessionPopupFromLinks::after_floor(loaded.clamped_keys.report()),
     }
 }
 

@@ -7041,7 +7041,7 @@ impl TaskExecutor {
         // learns it did not start, and nothing runs (`crate::launch_fence`).
         if let Some(withdrawal) = fence.withdrawn().await {
             return self
-                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .abandon_withdrawn_execution(session_id, &target, &files.root, withdrawal)
                 .await;
         }
 
@@ -7055,7 +7055,7 @@ impl TaskExecutor {
             == LeaseState::Lost
         {
             info!(%session_id, "execution session fenced out before its program started");
-            let _ = std::fs::remove_dir_all(&files.dir);
+            let _ = std::fs::remove_dir_all(&files.root);
             self.transition_session_status(
                 session_id,
                 SessionStatus::Cancelled,
@@ -7088,7 +7088,7 @@ impl TaskExecutor {
         if let Some(withdrawal) = *held {
             drop(held);
             return self
-                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .abandon_withdrawn_execution(session_id, &target, &files.root, withdrawal)
                 .await;
         }
 
@@ -7152,7 +7152,7 @@ impl TaskExecutor {
                     let _ = finish_store.update_session(&finish_session, &session).await;
                 }
             }
-            let _ = std::fs::remove_dir_all(&files.dir);
+            let _ = std::fs::remove_dir_all(&files.root);
             if succeeded {
                 ah_core::agent_executor::AgentProcessOutcome::success(contained.process.exit_code)
             } else {

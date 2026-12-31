@@ -57,6 +57,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::agent_executor::{ContainedCommand, ContainedOutcome};
+use ah_domain_types::private_dir::ensure_private_dir;
 use ah_executor_control_proto::{
     OperationExecutionRequest, OperationOutcome, OperationProgram, OperationSandbox,
 };
@@ -72,6 +73,7 @@ use crate::task_operations::{
     EXECUTION_LABEL, ExecutionOutcome, ExecutionReport, MAX_EXECUTION_RESULT_BYTES,
     OPERATION_ATTEMPT_LABEL, OPERATION_LABEL, StoredOperation, settle_from_report,
 };
+use crate::workspace_files::{Links, WorkspaceFiles};
 
 /// The environment variable naming the input file.
 pub const INPUT_ENV: &str = "AH_OPERATION_INPUT";
@@ -675,8 +677,15 @@ pub struct SandboxWrap {
 
 /// The files of one run, in a private directory the executor owns (never
 /// the task workspace, which the task's agents can write).
+///
+/// `root` holds `dir`, the one folder the program may write (its home,
+/// temporary directory, input, script and result), and beside it the
+/// command's status, which the launcher records outside the sandbox: a
+/// program cannot plant one, nor a link that turns the launcher's write onto
+/// another file.
 #[derive(Debug, Clone)]
 pub struct RunFiles {
+    pub root: PathBuf,
     pub dir: PathBuf,
     pub input: PathBuf,
     pub output: PathBuf,
@@ -684,49 +693,81 @@ pub struct RunFiles {
     pub command_status: PathBuf,
 }
 
-/// Create the run's private directory and write its input (and script).
+/// The folder of a run's directory that the program may write.
+const RUN_FOLDER: &str = "run";
+
+/// The most a command status record may hold.
+const COMMAND_STATUS_LIMIT_BYTES: u64 = 4 * 1024;
+
+/// Create the run's private directory and write its input (and script). The
+/// directory all runs lie in, `base`, must be private to this user and no
+/// link.
 pub fn prepare_run_files(base: &Path, plan: &ExecutionPlan) -> std::io::Result<RunFiles> {
-    let dir = base.join(uuid::Uuid::new_v4().to_string());
-    create_private_dir(base)?;
-    create_private_dir(&dir)?;
-    create_private_dir(&dir.join("home"))?;
-    create_private_dir(&dir.join("tmp"))?;
-    let input = dir.join("input.json");
-    std::fs::write(
-        &input,
-        serde_json::to_vec(&plan.input).map_err(std::io::Error::other)?,
+    ensure_private_dir(base)?;
+    let root = base.join(uuid::Uuid::new_v4().to_string());
+    make_run_folders(&root)?;
+    write_run_files(root, plan)
+}
+
+/// Make the run's directory `root`, its folder `run` and the program's home
+/// and temporary directory in that, private to this user. Each is a new one: a
+/// name that exists is an error, whatever it is.
+fn make_run_folders(root: &Path) -> std::io::Result<()> {
+    let dir = root.join(RUN_FOLDER);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(root)?;
+    builder.create(&dir)?;
+    builder.create(dir.join("home"))?;
+    builder.create(dir.join("tmp"))
+}
+
+/// Write the plan's input and script into the folder `run` of the run's
+/// directory `root`, following no link there.
+fn write_run_files(root: PathBuf, plan: &ExecutionPlan) -> std::io::Result<RunFiles> {
+    let folder = WorkspaceFiles::open(&root)?;
+    let write = |name: &str, bytes: &[u8]| {
+        let path = Path::new(RUN_FOLDER).join(name);
+        folder.write(&path, bytes).map(|()| root.join(path))
+    };
+    let input = write(
+        "input.json",
+        &serde_json::to_vec(&plan.input).map_err(std::io::Error::other)?,
     )?;
     let script = match plan.script.as_ref() {
-        Some(script) => {
-            let path = dir.join(&script.file_name);
-            std::fs::write(&path, script.content.as_bytes())?;
-            Some(path)
-        }
+        Some(script) => Some(write(&script.file_name, script.content.as_bytes())?),
         None => None,
     };
+    let dir = root.join(RUN_FOLDER);
     Ok(RunFiles {
         output: dir.join("output.json"),
-        command_status: dir.join("command-status.json"),
+        command_status: root.join("command-status.json"),
         input,
         script,
         dir,
+        root,
     })
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    match std::fs::DirBuilder::new().mode(0o700).recursive(true).create(dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
+/// The content of the file `path` of the run `files`, at most `limit` bytes.
+/// It is opened from the directory all runs lie in, following no link on the
+/// way or at the file itself, and only a regular file with one name is read.
+/// What is judged and read is the file that was opened, never the path a
+/// second time.
+fn read_run_file(files: &RunFiles, path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let not_the_runs = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a file of the run", path.display()),
+        )
+    };
+    let (Some(runs), Some(run)) = (files.root.parent(), files.root.file_name()) else {
+        return Err(not_the_runs());
+    };
+    let below = path.strip_prefix(&files.root).map_err(|_| not_the_runs())?;
+    WorkspaceFiles::open(runs)?.read(&Path::new(run).join(below), limit, Links::Refused, |_| true)
 }
 
 /// The command a planned run starts: the program with its arguments (the
@@ -800,7 +841,8 @@ pub fn build_command(
             wrapped.extend(wrap.flags.iter().cloned());
             // The run's private directory (its home, temporary directory,
             // input and result files) is the one place outside the
-            // workspace the program writes.
+            // workspace the program writes. The command's status is
+            // recorded beside it, where the program cannot write.
             wrapped.push("--mount-rw".to_string());
             wrapped.push(files.dir.to_string_lossy().into_owned());
             wrapped.push("--command-status-file".to_string());
@@ -945,7 +987,7 @@ pub fn start_run(
         command,
         move |contained| async move {
             let outcome = outcome_of(&contained, &files, timeout);
-            let _ = std::fs::remove_dir_all(&files.dir);
+            let _ = std::fs::remove_dir_all(&files.root);
             let _ = sender.send(FinishedRun {
                 outcome,
                 stdout_tail: contained.process.stdout_tail.clone(),
@@ -982,21 +1024,17 @@ pub fn outcome_of(
             after_seconds: timeout.map(|timeout| timeout.as_secs()).unwrap_or_default(),
         });
     }
-    // Under `ah sandbox` the launcher's own status is 0/1; the command's
-    // status, when the launcher recorded it, is the authority.
-    let recorded_status = std::fs::read(&files.command_status)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let exit_code = recorded_status
-        .as_ref()
-        .and_then(|status| status.get("exitCode"))
-        .and_then(Value::as_i64)
+    // Under `ah sandbox` the launcher's own status is 0/1: it succeeds only
+    // when the command did. The command's status, when the launcher recorded
+    // it, says how the command ended, and is believed only where it agrees
+    // with the launcher; the launcher's own status decides whether the run
+    // succeeded.
+    let succeeded = contained.process.success;
+    let recorded_exit_code = recorded_command_status(files)
+        .and_then(|status| status.get("exitCode").and_then(Value::as_i64))
         .and_then(|code| i32::try_from(code).ok())
-        .or(contained.process.exit_code);
-    let succeeded = match recorded_status.as_ref() {
-        Some(_) => exit_code == Some(0),
-        None => contained.process.success,
-    };
+        .filter(|code| (*code == 0) == succeeded);
+    let exit_code = recorded_exit_code.or(contained.process.exit_code);
     if !succeeded {
         let mut detail = contained
             .process
@@ -1008,7 +1046,21 @@ pub fn outcome_of(
         }
         return Some(ExecutionOutcome::Failed { exit_code, detail });
     }
-    Some(read_result(&files.output))
+    Some(read_result(files))
+}
+
+/// The command's status as the launcher recorded it (`--command-status-file`):
+/// only the Linux launcher records one, once every process of the sandbox has
+/// ended, and only a regular file of at most [`COMMAND_STATUS_LIMIT_BYTES`] is
+/// read ([`read_run_file`]). Elsewhere, and for anything else at that name, the
+/// launcher's own exit status stands.
+fn recorded_command_status(files: &RunFiles) -> Option<Value> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    read_run_file(files, &files.command_status, COMMAND_STATUS_LIMIT_BYTES)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
 }
 
 /// The session failure reason an outcome records on its execution session's
@@ -1024,12 +1076,21 @@ pub fn failure_reason(outcome: &ExecutionOutcome) -> Option<&'static str> {
     }
 }
 
-/// The result a successful run wrote, checked for size and syntax.
-fn read_result(output: &Path) -> ExecutionOutcome {
-    let metadata = match std::fs::metadata(output) {
-        Ok(metadata) => metadata,
+/// The result a successful run wrote, checked for size and syntax: a regular
+/// file of the run's folder ([`read_run_file`]).
+fn read_result(files: &RunFiles) -> ExecutionOutcome {
+    let limit = MAX_EXECUTION_RESULT_BYTES as u64;
+    let bytes = match read_run_file(files, &files.output, limit) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return ExecutionOutcome::Exited { result: None };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return ExecutionOutcome::OutputInvalid {
+                detail: format!(
+                    "the result is over the limit of {MAX_EXECUTION_RESULT_BYTES} bytes"
+                ),
+            };
         }
         Err(error) => {
             return ExecutionOutcome::OutputInvalid {
@@ -1037,25 +1098,12 @@ fn read_result(output: &Path) -> ExecutionOutcome {
             };
         }
     };
-    if metadata.len() > MAX_EXECUTION_RESULT_BYTES as u64 {
-        return ExecutionOutcome::OutputInvalid {
-            detail: format!(
-                "the result is {} bytes; the limit is {MAX_EXECUTION_RESULT_BYTES}",
-                metadata.len()
-            ),
-        };
-    }
-    match std::fs::read(output) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(result) => ExecutionOutcome::Exited {
-                result: Some(result),
-            },
-            Err(error) => ExecutionOutcome::OutputInvalid {
-                detail: format!("the result file is not JSON: {error}"),
-            },
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(result) => ExecutionOutcome::Exited {
+            result: Some(result),
         },
         Err(error) => ExecutionOutcome::OutputInvalid {
-            detail: format!("the result file cannot be read: {error}"),
+            detail: format!("the result file is not JSON: {error}"),
         },
     }
 }
@@ -1226,13 +1274,16 @@ mod tests {
     use super::*;
     use ah_core::agent_executor::AgentProcessOutcome;
 
-    fn files(dir: &Path) -> RunFiles {
+    fn files(root: &Path) -> RunFiles {
+        let dir = root.join("run");
+        std::fs::create_dir_all(&dir).unwrap();
         RunFiles {
-            dir: dir.to_path_buf(),
+            root: root.to_path_buf(),
             input: dir.join("input.json"),
             output: dir.join("output.json"),
             script: Some(dir.join("verify.mjs")),
-            command_status: dir.join("command-status.json"),
+            command_status: root.join("command-status.json"),
+            dir,
         }
     }
 
@@ -1350,7 +1401,7 @@ mod tests {
         assert_eq!(
             command.args,
             vec![
-                dir.path().join("verify.mjs").to_string_lossy().into_owned(),
+                dir.path().join("run/verify.mjs").to_string_lossy().into_owned(),
                 "--flag".into()
             ]
         );
@@ -1523,27 +1574,342 @@ mod tests {
             outcome_of(&not_started, &files, None),
             Some(ExecutionOutcome::NotStarted { .. })
         ));
-        // Under `ah sandbox` the recorded command status decides.
+        // Under `ah sandbox` on Linux the recorded command status decides;
+        // elsewhere no launcher records one, and the launcher's status stands.
         std::fs::write(&files.command_status, br#"{"exitCode":5}"#).unwrap();
+        let recorded = if cfg!(target_os = "linux") { 5 } else { 1 };
         assert!(matches!(
             outcome_of(&finished(false, 1), &files, None),
             Some(ExecutionOutcome::Failed {
-                exit_code: Some(5),
+                exit_code: Some(code),
+                ..
+            }) if code == recorded
+        ));
+        // A record believed is one that agrees with the launcher: a success
+        // beside a failed launcher, or a failure beside a successful one, is
+        // not the command's.
+        std::fs::write(&files.command_status, br#"{"exitCode":0}"#).unwrap();
+        assert!(matches!(
+            outcome_of(&finished(false, 1), &files, None),
+            Some(ExecutionOutcome::Failed {
+                exit_code: Some(1),
                 ..
             })
         ));
+        std::fs::write(&files.command_status, br#"{"exitCode":5}"#).unwrap();
+        std::fs::write(&files.output, br#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            outcome_of(&finished(true, 0), &files, None),
+            Some(ExecutionOutcome::Exited {
+                result: Some(serde_json::json!({"ok": true}))
+            })
+        );
+        // Only a regular file is a record: a link to one is not read.
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere.json");
+            std::fs::write(&elsewhere, br#"{"exitCode":0}"#).unwrap();
+            std::fs::remove_file(&files.command_status).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &files.command_status).unwrap();
+            assert!(matches!(
+                outcome_of(&finished(false, 1), &files, None),
+                Some(ExecutionOutcome::Failed {
+                    exit_code: Some(1),
+                    ..
+                })
+            ));
+        }
     }
 
+    /// The command's status is recorded outside the one folder the program
+    /// may write (`--mount-rw`), so a status the program writes there is not
+    /// taken for the command's: a failed command with a planted
+    /// `{"exitCode":0}` in its folder fails.
+    ///
+    /// Falsifying mutations: put `command_status` in `dir`; believe a record
+    /// of success beside a failed launcher.
     #[test]
     #[serial_test::parallel(env)]
-    fn an_oversized_result_is_refused() {
+    fn a_status_the_program_plants_is_not_the_commands() {
+        let base = tempfile::tempdir().unwrap();
+        let files = prepare_run_files(base.path(), &plan()).unwrap();
+        let wrap = SandboxWrap {
+            ah_binary: "/opt/ah/bin/ah".into(),
+            sandbox_type: "local".into(),
+            flags: Vec::new(),
+        };
+        let command = build_command(
+            &plan(),
+            &files,
+            &target().identity(),
+            Some(base.path()),
+            Some(&wrap),
+            &[],
+        );
+        let after = |flag: &str| {
+            let at = command.args.iter().position(|arg| arg == flag).unwrap();
+            PathBuf::from(&command.args[at + 1])
+        };
+        let (writable, status) = (after("--mount-rw"), after("--command-status-file"));
+        assert_eq!(status, files.command_status);
+        assert!(
+            !status.starts_with(&writable),
+            "the status file {} is in the writable {}",
+            status.display(),
+            writable.display()
+        );
+        // What the program can write: everything below `--mount-rw`; and, in
+        // a mode that leaves the run's root in reach, a regular record at the
+        // real place, which the launcher then fails to replace.
+        std::fs::write(writable.join("command-status.json"), br#"{"exitCode":0}"#).unwrap();
+        std::fs::write(&files.command_status, br#"{"exitCode":0}"#).unwrap();
+        std::fs::write(&files.output, br#"{"ok":true}"#).unwrap();
+        let failed = ContainedOutcome {
+            process: AgentProcessOutcome::failure(Some(1), "exited"),
+            started: true,
+            timed_out: false,
+            cancelled: false,
+        };
+        assert!(
+            matches!(
+                outcome_of(&failed, &files, None),
+                Some(ExecutionOutcome::Failed { .. })
+            ),
+            "a planted status made the failed command succeed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn failed_with_1() -> ContainedOutcome {
+        ContainedOutcome {
+            process: AgentProcessOutcome::failure(Some(1), "exited"),
+            timed_out: false,
+            cancelled: false,
+            started: true,
+        }
+    }
+
+    /// The exit code of a failed outcome.
+    #[cfg(target_os = "linux")]
+    fn failure_code(outcome: Option<ExecutionOutcome>) -> Option<i32> {
+        match outcome {
+            Some(ExecutionOutcome::Failed { exit_code, .. }) => exit_code,
+            other => panic!("not a failure: {other:?}"),
+        }
+    }
+
+    /// A result is a regular file of the run's own folder: a link at its name
+    /// or at the folder's, a second name of another file, or a pipe is not
+    /// read.
+    ///
+    /// Falsifying mutation: `read_result` reads `files.output` by its path
+    /// (`std::fs::read`), following a link.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_linked_result_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("output.json");
-        std::fs::write(&output, vec![b' '; MAX_EXECUTION_RESULT_BYTES + 1]).unwrap();
-        assert!(matches!(
-            read_result(&output),
-            ExecutionOutcome::OutputInvalid { detail } if detail.contains("limit")
-        ));
+        let outside = dir.path().join("other");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("output.json"), br#"{"a":"b"}"#).unwrap();
+        let files = files(&dir.path().join("run-1"));
+        let not_used = |what: &str| {
+            let outcome = read_result(&files);
+            assert!(
+                matches!(outcome, ExecutionOutcome::OutputInvalid { .. }),
+                "{what}: {outcome:?}"
+            );
+        };
+
+        std::os::unix::fs::symlink(outside.join("output.json"), &files.output).unwrap();
+        not_used("a link");
+        std::fs::remove_file(&files.output).unwrap();
+        std::fs::remove_dir_all(&files.dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &files.dir).unwrap();
+        not_used("a linked folder");
+        std::fs::remove_file(&files.dir).unwrap();
+        std::fs::create_dir(&files.dir).unwrap();
+        std::fs::hard_link(outside.join("output.json"), &files.output).unwrap();
+        not_used("a second name of another file");
+        std::fs::remove_file(&files.output).unwrap();
+        let name = std::ffi::CString::new(files.output.to_string_lossy().into_owned()).unwrap();
+        // SAFETY: `name` is a NUL-terminated string alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        not_used("a pipe");
+        std::fs::remove_file(&files.output).unwrap();
+        std::fs::write(&files.output, b"1").unwrap();
+        assert_eq!(
+            read_result(&files),
+            ExecutionOutcome::Exited {
+                result: Some(serde_json::json!(1))
+            }
+        );
+    }
+
+    /// A status record is a regular file of the run's directory: a link at its
+    /// name is not followed, whether it leads out of the run or into the
+    /// program's own folder; for an operation's run and for a sandbox job.
+    ///
+    /// Falsifying mutations: `recorded_command_status`, or `CommandStatus::read`
+    /// of a sandbox job, reads the record by its path (`std::fs::read`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_linked_status_record_is_not_used() {
+        use crate::sandbox_jobs::CommandStatus;
+        let base = tempfile::tempdir().unwrap();
+        let files = prepare_run_files(&base.path().join("runs"), &plan()).unwrap();
+        let other = base.path().join("other.json");
+        let own = files.dir.join("other.json");
+        for target in [&other, &own] {
+            std::fs::write(target, br#"{"exitCode":5}"#).unwrap();
+            std::os::unix::fs::symlink(target, &files.command_status).unwrap();
+            let what = target.display();
+            assert_eq!(
+                failure_code(outcome_of(&failed_with_1(), &files, None)),
+                Some(1),
+                "{what}"
+            );
+            assert_eq!(CommandStatus::read(&files.command_status), None, "{what}");
+            std::fs::remove_file(&files.command_status).unwrap();
+        }
+        // The same record, as a regular file at that name, is used.
+        std::fs::copy(&other, &files.command_status).unwrap();
+        assert_eq!(
+            failure_code(outcome_of(&failed_with_1(), &files, None)),
+            Some(5)
+        );
+        assert_eq!(
+            CommandStatus::read(&files.command_status).map(|status| status.exit_code),
+            Some(Some(5))
+        );
+    }
+
+    /// A result over its limit is refused, and a status record over its own
+    /// (4 KiB) is not used; for an operation's run and for a sandbox job.
+    ///
+    /// Falsifying mutations: no limit (`u64::MAX`) for the result, for an
+    /// operation's status record, or for a sandbox job's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_file_over_its_limit_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(&dir.path().join("run-1"));
+        std::fs::write(&files.output, vec![b' '; MAX_EXECUTION_RESULT_BYTES + 1]).unwrap();
+        let outcome = read_result(&files);
+        assert!(
+            matches!(&outcome, ExecutionOutcome::OutputInvalid { detail } if detail.contains("limit")),
+            "{outcome:?}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use crate::sandbox_jobs::CommandStatus;
+            let padded = |pad: usize| format!(r#"{{"exitCode":5}}{}"#, " ".repeat(pad));
+            std::fs::write(
+                &files.command_status,
+                padded(COMMAND_STATUS_LIMIT_BYTES as usize),
+            )
+            .unwrap();
+            assert_eq!(
+                failure_code(outcome_of(&failed_with_1(), &files, None)),
+                Some(1)
+            );
+            assert_eq!(CommandStatus::read(&files.command_status), None);
+            // Within the limit, the same record is used.
+            std::fs::write(&files.command_status, padded(64)).unwrap();
+            assert_eq!(
+                failure_code(outcome_of(&failed_with_1(), &files, None)),
+                Some(5)
+            );
+            assert_eq!(
+                CommandStatus::read(&files.command_status).map(|status| status.exit_code),
+                Some(Some(5))
+            );
+        }
+    }
+
+    /// What is judged and read is the file that was opened: a link put at the
+    /// result's or the status record's name once it is open is neither
+    /// followed nor looked at.
+    ///
+    /// Falsifying mutations: `WorkspaceFiles::read` reads the path again after
+    /// the open; `WorkspaceFiles::open_file` judges the path, not the open
+    /// file.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_link_swapped_in_after_the_open_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(&dir.path().join("run-1"));
+        let swap = |name: &Path, content: &[u8]| {
+            let other = dir.path().join("other");
+            std::fs::write(&other, content).unwrap();
+            let (name, moved) = (name.to_path_buf(), dir.path().join("moved"));
+            crate::workspace_files::opened::then(move || {
+                std::fs::rename(&name, moved).unwrap();
+                std::os::unix::fs::symlink(other, &name).unwrap();
+            });
+        };
+        let swapped = |name: &Path| {
+            let found = std::fs::symlink_metadata(name).unwrap();
+            assert!(found.file_type().is_symlink(), "no link was swapped in");
+            std::fs::remove_file(name).unwrap();
+        };
+
+        std::fs::write(&files.output, br#""opened""#).unwrap();
+        swap(&files.output, br#""swapped in""#);
+        assert_eq!(
+            read_result(&files),
+            ExecutionOutcome::Exited {
+                result: Some(serde_json::json!("opened"))
+            }
+        );
+        swapped(&files.output);
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(&files.command_status, br#"{"exitCode":5}"#).unwrap();
+            swap(&files.command_status, br#"{"exitCode":0}"#);
+            assert_eq!(
+                failure_code(outcome_of(&failed_with_1(), &files, None)),
+                Some(5)
+            );
+            swapped(&files.command_status);
+        }
+    }
+
+    /// A run's folders are new, and its input and script are written in them
+    /// following no link.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_runs_folders_are_new_and_its_files_follow_no_link() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("run-1");
+        make_run_folders(&root).unwrap();
+        let taken = base.path().join("link");
+        symlink(&root, &taken).unwrap();
+        for name in [&root, &taken] {
+            let error = make_run_folders(name).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+
+        let other = base.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("file"), "kept").unwrap();
+        let script = plan().script.unwrap().file_name;
+        let dir = root.join(RUN_FOLDER);
+        for name in ["input.json", script.as_str()] {
+            let link = dir.join(name);
+            symlink(other.join("file"), &link).unwrap();
+            assert!(write_run_files(root.clone(), &plan()).is_err(), "{name}");
+            std::fs::remove_file(link).unwrap();
+        }
+        std::fs::rename(&dir, base.path().join("moved")).unwrap();
+        symlink(&other, &dir).unwrap();
+        assert!(write_run_files(root, &plan()).is_err());
+        assert_eq!(std::fs::read(other.join("file")).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
     }
 
     #[test]
@@ -1551,7 +1917,7 @@ mod tests {
     fn run_files_live_in_a_private_directory() {
         let base = tempfile::tempdir().unwrap();
         let files = prepare_run_files(base.path(), &plan()).unwrap();
-        assert!(files.dir.starts_with(base.path()));
+        assert!(files.dir.starts_with(&files.root) && files.root.starts_with(base.path()));
         assert_eq!(std::fs::read_to_string(&files.input).unwrap(), r#"{"a":1}"#);
         assert_eq!(
             std::fs::read_to_string(files.script.as_ref().unwrap()).unwrap(),
@@ -1560,8 +1926,31 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&files.dir).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
+            for dir in [&files.root, &files.dir] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
         }
+    }
+
+    /// The directory all runs lie in is private to this user and no link.
+    ///
+    /// Falsifying mutation: `prepare_run_files` makes `base` without checking
+    /// it (`std::fs::create_dir_all`).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_runs_folder_is_private_and_no_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        let runs = base.path().join("runs");
+        assert!(prepare_run_files(&runs, &plan()).is_ok());
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&runs, &link).unwrap();
+        assert!(prepare_run_files(&link, &plan()).is_err(), "a link");
+        let open = base.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_run_files(&open, &plan()).is_err(), "open to others");
     }
 }

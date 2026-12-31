@@ -435,6 +435,10 @@ fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest> {
 }
 
 impl ExtensionStore for LayeredExtensionStore<'_> {
+    fn unused_links(&self) -> Vec<String> {
+        self.installed.unused_links()
+    }
+
     fn extension_names(&self) -> Vec<String> {
         let mut names: std::collections::BTreeSet<String> =
             self.installed.extension_names().into_iter().collect();
@@ -513,6 +517,10 @@ impl InstalledWithBuiltins {
 }
 
 impl ExtensionStore for InstalledWithBuiltins {
+    fn unused_links(&self) -> Vec<String> {
+        self.installed.unused_links()
+    }
+
     fn extension_names(&self) -> Vec<String> {
         LayeredExtensionStore::new(&self.installed, &self.builtins).extension_names()
     }

@@ -95,18 +95,69 @@ impl SubstrateBackend for ProcessSubstrateBackend {
     async fn spawn(&self, spec: SpawnSpec) -> Result<SpawnedJob> {
         let argv = (self.argv_builder)(&spec)?;
         let (program, args) = argv.split_first().ok_or_else(|| anyhow!("empty launcher argv"))?;
+        write_workload_env(&spec.workload_env_path, &spec.workload_env)?;
+        let spawned = self.spawn_launcher(&spec, program, args).await;
+        if spawned.is_err() {
+            let _ = std::fs::remove_file(&spec.workload_env_path);
+        }
+        spawned
+    }
+
+    async fn cleanup_from_token(
+        &self,
+        payload: &serde_json::Value,
+        grace: Duration,
+    ) -> Result<SandboxCleanupOutcome> {
+        let payload: ProcessCleanupPayload =
+            serde_json::from_value(payload.clone()).context("malformed cleanup payload")?;
+        let payload_for_blocking = payload.clone();
+        tokio::task::spawn_blocking(move || teardown_from_payload(&payload_for_blocking, grace))
+            .await
+            .context("cleanup task panicked")?
+    }
+}
+
+/// Write the workload environment a launcher reads
+/// ([`SpawnSpec::workload_env_path`]): a JSON object of names to values, in a
+/// file created new with mode 0600, so a stale or planted file is refused
+/// rather than reused, and a link at its path is never followed.
+pub(super) fn write_workload_env(
+    path: &std::path::Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating the workload environment file {}", path.display()))?;
+    file.write_all(&serde_json::to_vec(env)?)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing the workload environment file {}", path.display()))
+}
+
+impl ProcessSubstrateBackend {
+    async fn spawn_launcher(
+        &self,
+        spec: &SpawnSpec,
+        program: &OsString,
+        args: &[OsString],
+    ) -> Result<SpawnedJob> {
         let mut cmd = std::process::Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .envs(&spec.env)
-            .current_dir(&spec.working_directory)
-            .stdin(if spec.stdin.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(open_log(&spec.stdout_path)?)
-            .stderr(open_log(&spec.stderr_path)?);
+        cmd.args(args).env_clear().envs(&spec.env);
+        start_in_working_directory(&mut cmd, spec);
+        cmd.stdin(if spec.stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(open_log(&spec.stdout_path)?)
+        .stderr(open_log(&spec.stderr_path)?);
         configure_containment(&mut cmd);
 
         let mut child = self.spawner.spawn(cmd).await?;
@@ -128,14 +179,18 @@ impl SubstrateBackend for ProcessSubstrateBackend {
         }
 
         let command_status_path = spec.command_status_path.clone();
+        let workload_env_path = spec.workload_env_path.clone();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
         let (reaped_tx, reaped_rx) = tokio::sync::watch::channel(false);
         std::thread::Builder::new()
             .name(format!("sbj-wait-{pid}"))
             .spawn(move || {
-                let exit = match child.wait() {
+                let waited = child.wait();
+                // The launcher removes it once read; one that died first did not.
+                let _ = std::fs::remove_file(&workload_env_path);
+                let exit = match waited {
                     Ok(status) => JobExit {
-                        command: CommandStatus::read(&command_status_path),
+                        command: CommandStatus::read_beside(&command_status_path, status),
                         ..JobExit::from_status(status)
                     },
                     Err(e) => JobExit {
@@ -164,19 +219,6 @@ impl SubstrateBackend for ProcessSubstrateBackend {
             exit: exit_rx,
         })
     }
-
-    async fn cleanup_from_token(
-        &self,
-        payload: &serde_json::Value,
-        grace: Duration,
-    ) -> Result<SandboxCleanupOutcome> {
-        let payload: ProcessCleanupPayload =
-            serde_json::from_value(payload.clone()).context("malformed cleanup payload")?;
-        let payload_for_blocking = payload.clone();
-        tokio::task::spawn_blocking(move || teardown_from_payload(&payload_for_blocking, grace))
-            .await
-            .context("cleanup task panicked")?
-    }
 }
 
 fn open_log(path: &std::path::Path) -> Result<std::fs::File> {
@@ -185,6 +227,32 @@ fn open_log(path: &std::path::Path) -> Result<std::fs::File> {
         .append(true)
         .open(path)
         .with_context(|| format!("opening job log {}", path.display()))
+}
+
+/// Start the launcher in the job's working directory: in the directory the
+/// server's gate opened ([`SpawnSpec::opened_working_directory`]) by
+/// `fchdir` on that descriptor between fork and exec, so the launcher starts
+/// in the directory that was checked whatever its path names by then; else (a
+/// directory the server made) by its path.
+fn start_in_working_directory(cmd: &mut std::process::Command, spec: &SpawnSpec) {
+    #[cfg(unix)]
+    if let Some(opened) = &spec.opened_working_directory {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let held = Arc::clone(&opened.fd);
+        // SAFETY: fchdir is async-signal-safe; `held` keeps the descriptor
+        // open until the command is dropped.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(held.as_raw_fd()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        return;
+    }
+    cmd.current_dir(&spec.working_directory);
 }
 
 #[cfg(unix)]

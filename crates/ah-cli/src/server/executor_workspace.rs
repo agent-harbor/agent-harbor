@@ -164,7 +164,7 @@ fn comparable_components(path: &Path) -> Vec<String> {
 }
 
 /// Whether `path` is `ancestor` or below it.
-fn path_is_within(path: &Path, ancestor: &Path) -> bool {
+pub(crate) fn path_is_within(path: &Path, ancestor: &Path) -> bool {
     let path = comparable_components(path);
     let ancestor = comparable_components(ancestor);
     !ancestor.is_empty() && path.len() >= ancestor.len() && path[..ancestor.len()] == ancestor[..]
@@ -2305,6 +2305,7 @@ fn inspection_error(err: ServerError) -> PullRpcError {
     match &err {
         ServerError::NotFound(detail) => PullRpcError::not_found(detail.clone()),
         ServerError::BadRequest(detail) => PullRpcError::bad_request(detail.clone()),
+        ServerError::PayloadTooLarge(detail) => PullRpcError::too_large(detail.clone()),
         _ => PullRpcError::internal(format!(
             "the workspace inspection failed: {}",
             server_error_detail(&err)
@@ -2434,6 +2435,71 @@ mod tests {
             entries.iter().all(|entry| !entry.path.contains("secret")),
             "a listing never descends through a junction: {entries:?}"
         );
+    }
+
+    /// Appending a milestone entry and reading the progress use the milestone
+    /// files of the workspace, and neither one that a link outside leads to.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn milestone_operations_stay_in_the_workspace() {
+        const PLAN: &str = "* Plan\n** M1: First\n";
+        let outer = tempfile::tempdir().expect("outer");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(workspace.join("own.milestones.org"), PLAN).expect("own plan");
+        let outside = outer.path().join("outside.milestones.org");
+        std::fs::write(&outside, "* Outside\n** M2: Other\n").expect("outside plan");
+        std::os::unix::fs::symlink(&outside, workspace.join("a.milestones.org")).expect("link");
+        let state = test_state(outer.path());
+        let root = workspace.to_string_lossy().into_owned();
+        for milestone_id in ["M1", "M2"] {
+            let answer = serve(
+                &state,
+                "s",
+                &root,
+                WorkspaceOp::AppendMilestoneEntry {
+                    milestone_id: milestone_id.to_string(),
+                    entry: format!("\n*** entry for {milestone_id}\n"),
+                },
+            )
+            .await
+            .expect("append");
+            let WorkspaceResult::Json { body_json } = answer else {
+                panic!("an append answers JSON");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body_json).expect("JSON"),
+                serde_json::json!({"file": "own.milestones.org"})
+            );
+        }
+        let own = std::fs::read_to_string(workspace.join("own.milestones.org")).expect("own");
+        assert!(
+            own.contains("entry for M1") && own.contains("entry for M2"),
+            "{own}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside"),
+            "* Outside\n** M2: Other\n"
+        );
+        let answer = serve(
+            &state,
+            "s",
+            &root,
+            WorkspaceOp::Inspect {
+                inspection: WorkspaceInspection::TaskMilestones {
+                    task_id: "t".to_string(),
+                    prompt: "p".to_string(),
+                },
+            },
+        )
+        .await
+        .expect("progress");
+        let WorkspaceResult::Json { body_json } = answer else {
+            panic!("an inspection answers JSON");
+        };
+        assert!(body_json.contains("own.milestones.org"), "{body_json}");
+        assert!(!body_json.contains("a.milestones.org"), "{body_json}");
     }
 
     /// A snapshot is taken in the executor's own store and belongs to the

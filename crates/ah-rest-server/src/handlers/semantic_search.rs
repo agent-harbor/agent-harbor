@@ -17,7 +17,9 @@ use crate::middleware::tenant::{AuthenticatedTenantPrincipal, request_can_access
 use crate::state::AppState;
 use ah_local_db::{RepoStore, SessionStore as DbSessionStore, TeamContext};
 use ah_rest_api_contract::FilterQuery;
-use ah_semantic_index::{DocType, KeywordOnly, QueryOptions, RankedResult, VectorCoverage};
+use ah_semantic_index::{
+    DocType, KeywordOnly, QueryOptions, RankedResult, VectorCoverage, workspace_index,
+};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -66,11 +68,6 @@ pub struct SemanticSearchStatusResponse {
 // =============================================================================
 // Helpers
 // =============================================================================
-
-/// Resolve the semantic-index database path for a workspace.
-fn db_path(workspace_path: &str) -> PathBuf {
-    PathBuf::from(workspace_path).join(".ah").join("semantic-index.db")
-}
 
 /// Parse a string slice into a [`DocType`], returning `None` for unrecognised
 /// values so that unknown filters are silently ignored.
@@ -241,12 +238,16 @@ pub async fn search(
     )
     .await?;
 
-    let path = db_path(&request.workspace_path);
+    let workspace = PathBuf::from(&request.workspace_path);
+    let index = workspace_index(&workspace);
 
-    debug!(db = %path.display(), query = %request.query, "semantic search");
+    debug!(db = %index.path().display(), query = %request.query, "semantic search");
 
     // If the index doesn't exist, return empty results.
-    if !path.exists() {
+    let exists = index
+        .exists()
+        .map_err(|e| ServerError::Internal(format!("Semantic search failed: {e}")))?;
+    if !exists {
         return Ok(Json(SemanticSearchResponse {
             results: Vec::new(),
             query: request.query,
@@ -270,7 +271,7 @@ pub async fn search(
     // The index lives in a workspace an agent can write: in the daemon the
     // read runs in the foreign-database helper (`query_index`, SDS3).
     let answer = ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
-        db_path: path.clone(),
+        workspace,
         query: Some(request.query.clone()),
         options,
         embedding: state.config.semantic_index_embedding.clone(),
@@ -311,12 +312,15 @@ pub async fn status(
     )
     .await?;
 
-    let path = db_path(&query.workspace_path);
-    let exists = path.exists();
+    let workspace = PathBuf::from(&query.workspace_path);
+    let index = workspace_index(&workspace);
+    let path = index.path();
+    // An index that is refused is none that can be searched.
+    let exists = index.exists().unwrap_or(false);
 
     let document_count = if exists {
         ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
-            db_path: path.clone(),
+            workspace,
             query: None,
             options: QueryOptions::default(),
             embedding: None,

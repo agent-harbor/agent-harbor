@@ -108,10 +108,15 @@ impl Home {
         repo
     }
 
-    /// Run the built `ah open <url>` from `cwd`.
-    fn ah_open(&self, url: &str, cwd: &Path) -> Output {
+    /// Run the built `ah open <url>` from `cwd`, with `repo` as the
+    /// configuration's repository (`--repo`).
+    fn ah_open(&self, url: &str, cwd: &Path, repo: Option<&Path>) -> Output {
         let home = self.path();
-        Command::new(env!("CARGO_BIN_EXE_ah"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+        if let Some(repo) = repo {
+            command.arg("--repo").arg(repo);
+        }
+        command
             .args(["open", url])
             .current_dir(cwd)
             .env_clear()
@@ -131,13 +136,17 @@ impl Home {
     }
 }
 
-/// Runs `ah open` off the runtime the daemon is served on.
-async fn open(home: &Arc<Home>, url: &str, cwd: Option<PathBuf>) -> (Output, Value) {
+/// Runs `ah open` off the runtime the daemon is served on: in the home, or in
+/// `repo` with its configuration.
+async fn open(home: &Arc<Home>, url: &str, repo: Option<PathBuf>) -> (Output, Value) {
     let home = Arc::clone(home);
     let url = url.to_string();
     let output = tokio::task::spawn_blocking(move || {
-        let cwd = cwd.unwrap_or_else(|| home.path().to_path_buf());
-        home.ah_open(&url, &cwd)
+        home.ah_open(
+            &url,
+            repo.as_deref().unwrap_or(home.path()),
+            repo.as_deref(),
+        )
     })
     .await
     .expect("ah open ran");
@@ -271,6 +280,13 @@ async fn m9i_a_popup_link_asks_first_when_the_users_file_says_ask() {
         ask_first,
         "a repository's `open` does not turn the confirmation off"
     );
+
+    // A repository's `ask` turns it on.
+    home.user_config("[intents.from-links]\nsession-popup = \"open\"\n");
+    let repo = home.repo("[intents.from-links]\nsession-popup = \"ask\"\n");
+    let (output, answer) = open(&home, &link, Some(repo)).await;
+    assert!(output.status.success(), "{answer}");
+    assert_eq!(next(&mut intents).await, ask_first);
 
     // The control: with the user's file saying nothing, it opens at once.
     home.user_config("");

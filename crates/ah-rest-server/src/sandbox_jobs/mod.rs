@@ -39,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::workspace_files::{Links, WorkspaceFiles};
 use ah_rest_api_contract::sandbox_jobs::{
     CAPABILITY_MANIFEST_SCHEMA, CapabilityLimits, CapabilityManifest, CreateSandboxJobRequest,
     ResolvedStartingPoint, SANDBOX_JOB_ID_PREFIX, SandboxCleanupOutcome, SandboxHostInfo,
@@ -86,6 +87,36 @@ impl JobStartingPoints {
     }
 }
 
+/// A request's `workingDirectory` as the server's gate checked and opened it
+/// (Direct-Sandbox-Launch.md, `workingDirectory`).
+#[derive(Debug, Clone)]
+pub struct OpenedWorkingDirectory {
+    /// The directory, opened component by component without following a
+    /// link when it was checked. The launcher starts in it, not at its path,
+    /// and itself refuses to start when that path no longer names it.
+    #[cfg(unix)]
+    pub fd: Arc<std::os::fd::OwnedFd>,
+    /// Its resolved path, as recorded for the job.
+    pub path: PathBuf,
+}
+
+/// What a [`WorkingDirectoryGate`] runs: the path a request names in, the
+/// directory opened or the reason of the refusal out.
+pub type WorkingDirectoryCheck =
+    dyn Fn(&std::path::Path) -> Result<OpenedWorkingDirectory, String> + Send + Sync;
+
+/// The check a `local-sandbox` job's `workingDirectory` must pass: given the
+/// path a request names, the directory opened, or why it is refused (the
+/// detail of a `400 invalid-request` naming `workingDirectory`).
+#[derive(Clone)]
+pub struct WorkingDirectoryGate(pub Arc<WorkingDirectoryCheck>);
+
+impl std::fmt::Debug for WorkingDirectoryGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkingDirectoryGate(..)")
+    }
+}
+
 /// Everything a backend needs to start one job.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -93,8 +124,22 @@ pub struct SpawnSpec {
     pub name: String,
     pub command: Vec<String>,
     pub stdin: Option<String>,
-    /// Final environment (server base ⊕ request env ⊕ job owner tags).
+    /// The launcher's environment: the server's allow-listed base, the job
+    /// identification variables and the pinned daemon-identity variables,
+    /// with no request variable: the launcher is a host process of the
+    /// daemon's account and runs with the daemon's settings, while the
+    /// request's variables are the workload's ([`Self::workload_env`];
+    /// Direct-Sandbox-Launch.md § The launcher's environment).
     pub env: BTreeMap<String, String>,
+    /// What the workload's environment gets over the launcher's: the request's
+    /// variables and the job identification variables, without the pinned
+    /// names, whose daemon values win for the workload too. A host-process
+    /// backend hands it to its launcher in the private file at
+    /// [`Self::workload_env_path`].
+    pub workload_env: BTreeMap<String, String>,
+    /// Where a host-process backend writes [`Self::workload_env`] for its
+    /// launcher (in the job's directory; mode 0600, created new).
+    pub workload_env_path: PathBuf,
     /// The caller's environment plus the job identification variables, WITHOUT
     /// the server's allow-listed base. Substrates that run the job on another
     /// machine (`cloud-vm`) export this, never the host's `PATH`/`HOME`.
@@ -110,6 +155,12 @@ pub struct SpawnSpec {
     /// Substrate instance type (`vm`/`cloud-vm`); `None` = the default.
     pub flavor: Option<String>,
     pub working_directory: PathBuf,
+    /// The `workingDirectory` the request named, as the server's gate opened
+    /// it ([`SandboxJobConfig::working_directory_gate`]). A host-process
+    /// backend starts the launcher in this open directory, not by
+    /// [`Self::working_directory`]'s path. `None` for a directory the server
+    /// made (no `workingDirectory`, or a starting point's branch).
+    pub opened_working_directory: Option<OpenedWorkingDirectory>,
     pub options: SandboxJobOptions,
     pub labels: BTreeMap<String, String>,
     pub stdout_path: PathBuf,
@@ -131,11 +182,38 @@ pub struct CommandStatus {
 }
 
 impl CommandStatus {
+    /// The most a status record may hold.
+    const LIMIT_BYTES: u64 = 4 * 1024;
+
     /// Read a launcher's status record. A missing or malformed record means
-    /// the command's status is unknown (it never ran, or the launcher died).
+    /// the command's status is unknown (it never ran, or the launcher died);
+    /// so does anything at that name but a regular file of at most
+    /// [`Self::LIMIT_BYTES`], which the launcher never leaves there, and any
+    /// record on a platform whose launcher writes none. The file is opened
+    /// without following a link, and what is judged and read is the file
+    /// that was opened.
     pub fn read(path: &std::path::Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
+        // Only the Linux launcher records one.
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let name = std::path::Path::new(path.file_name()?);
+        let bytes = WorkspaceFiles::open(path.parent()?)
+            .and_then(|folder| folder.read(name, Self::LIMIT_BYTES, Links::Refused, |_| true))
+            .ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// The record at `path`, when it agrees with the launcher's own exit
+    /// status: the launcher succeeds only when its command did, so a record of
+    /// a success beside a failed launcher, or of a failure beside a successful
+    /// one, is not the command's.
+    pub fn read_beside(path: &std::path::Path, launcher: std::process::ExitStatus) -> Option<Self> {
+        Self::read(path).filter(|status| status.succeeded() == launcher.success())
+    }
+
+    fn succeeded(&self) -> bool {
+        self.exit_code == Some(0) && self.signal.is_none()
     }
 }
 
@@ -235,6 +313,10 @@ pub struct SandboxJobConfig {
     /// from defaults and reach the user's real daemon database and the
     /// machine-wide snapshot daemon.
     pub pinned_env: BTreeMap<String, Option<String>>,
+    /// The check a `local-sandbox` job's `workingDirectory` must pass. `None`
+    /// refuses every `workingDirectory`: a server without a workspace root
+    /// policy starts no job in a directory a caller names.
+    pub working_directory_gate: Option<WorkingDirectoryGate>,
 }
 
 impl SandboxJobConfig {
@@ -253,6 +335,7 @@ impl SandboxJobConfig {
             extra_labels: Vec::new(),
             base_env: base_env_from_process(),
             pinned_env: BTreeMap::new(),
+            working_directory_gate: None,
         }
     }
 }
@@ -293,6 +376,39 @@ pub fn apply_pinned_env(
             }
         }
     }
+}
+
+/// File name, in a job's directory, of the workload environment a host-process
+/// launcher reads ([`SpawnSpec::workload_env_path`]).
+pub const WORKLOAD_ENV_FILE_NAME: &str = "workload-env.json";
+
+/// The launcher's environment and the workload's, from the server's base, the
+/// request's variables (with the job identification variables) and the pinned
+/// daemon-identity variables.
+///
+/// The launcher's is `base` with the job identification variables and the
+/// pinned values: no request variable reaches the host-side process that
+/// builds the sandbox. The workload's is `request` without the pinned names,
+/// laid over the launcher's by the launcher itself, so the workload sees
+/// what it would see if the request had been the launcher's.
+pub fn launch_environments(
+    base: &BTreeMap<String, String>,
+    request: &BTreeMap<String, String>,
+    pinned: &BTreeMap<String, Option<String>>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut launcher = base.clone();
+    for key in [JOB_ID_ENV, JOB_NAME_ENV] {
+        if let Some(value) = request.get(key) {
+            launcher.insert(key.to_string(), value.clone());
+        }
+    }
+    apply_pinned_env(&mut launcher, pinned);
+    let workload = request
+        .iter()
+        .filter(|(key, _)| !pinned.contains_key(key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    (launcher, workload)
 }
 
 /// Collect [`BASE_ENV_ALLOWLIST`] from this process.
@@ -841,16 +957,9 @@ impl SandboxJobManager {
                 detail: "not applicable to the local-sandbox substrate".into(),
             });
         }
-        if let Some(dir) = &req.working_directory {
-            if !std::path::Path::new(dir).is_dir() {
-                return Err(SandboxJobError::InvalidRequest {
-                    field: "workingDirectory".into(),
-                    detail: "is not an existing directory".into(),
-                });
-            }
-        }
         // A replayed Idempotency-Key returns the original job even when its
-        // starting point has since become unavailable.
+        // starting point or its working directory has since become
+        // unavailable.
         if let Some(job) = idempotency_key.as_ref().and_then(|key| {
             let inner = self.inner.lock().expect("sandbox job lock poisoned");
             let (existing, _) = inner.idempotency.get(&(tenant.to_string(), key.clone()))?;
@@ -861,6 +970,39 @@ impl SandboxJobManager {
                 replayed: true,
             });
         }
+        // No job runs where this server keeps its jobs, whatever its
+        // substrate.
+        if let Some(dir) = &req.working_directory {
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(SandboxJobError::InvalidRequest {
+                    field: "workingDirectory".into(),
+                    detail: "is not an existing directory".into(),
+                });
+            }
+            if self.ledger.holds(std::path::Path::new(dir)) {
+                return Err(SandboxJobError::InvalidRequest {
+                    field: "workingDirectory".into(),
+                    detail: "is where this server keeps its sandbox jobs".into(),
+                });
+            }
+        }
+        // A local-sandbox job starts on this host, in the directory a caller
+        // names: only one the gate admits, opened once here.
+        let opened_working_directory = match (&req.working_directory, req.substrate) {
+            (Some(dir), SandboxSubstrate::LocalSandbox) => {
+                let refused = |detail: String| SandboxJobError::InvalidRequest {
+                    field: "workingDirectory".into(),
+                    detail,
+                };
+                let Some(gate) = &self.config.working_directory_gate else {
+                    return Err(refused(
+                        "this server admits no workingDirectory (it has no workspace roots)".into(),
+                    ));
+                };
+                Some((gate.0)(std::path::Path::new(dir)).map_err(refused)?)
+            }
+            _ => None,
+        };
         // AH5: resolve before anything is recorded. A launch never builds a
         // starting point, and an unresolvable one leaves no trace (like 501).
         let starting_point = match &req.starting_point {
@@ -873,6 +1015,13 @@ impl SandboxJobManager {
         let job_dir = self.ledger.job_dir(&job_id);
         // A starting-point job's workspace is its branch, known once created.
         let (owns_wd, mut working_directory) = match (&req.working_directory, &starting_point) {
+            (Some(_), _) if opened_working_directory.is_some() => (
+                false,
+                opened_working_directory
+                    .as_ref()
+                    .map(|opened| opened.path.clone())
+                    .unwrap_or_default(),
+            ),
             (Some(dir), _) => (false, PathBuf::from(dir)),
             (None, Some(_)) => (false, PathBuf::new()),
             (None, None) => (true, job_dir.join("work")),
@@ -1016,15 +1165,16 @@ impl SandboxJobManager {
             let mut request_env = req.env.clone();
             request_env.insert(JOB_ID_ENV.into(), job_id.clone());
             request_env.insert(JOB_NAME_ENV.into(), req.name.clone());
-            let mut env = self.config.base_env.clone();
-            env.extend(request_env.clone());
-            apply_pinned_env(&mut env, &self.config.pinned_env);
+            let (env, workload_env) =
+                launch_environments(&self.config.base_env, &request_env, &self.config.pinned_env);
             Ok(SpawnSpec {
                 job_id: job_id.clone(),
                 name: req.name.clone(),
                 command: req.command.clone(),
                 stdin: req.stdin.clone(),
                 env,
+                workload_env,
+                workload_env_path: job_dir.join(WORKLOAD_ENV_FILE_NAME),
                 request_env,
                 tenant: tenant.to_string(),
                 server_id: self.server_id(),
@@ -1032,6 +1182,7 @@ impl SandboxJobManager {
                 image: req.image.clone(),
                 flavor: req.flavor.clone(),
                 working_directory: working_directory.clone(),
+                opened_working_directory: opened_working_directory.clone(),
                 options: req.sandbox.clone(),
                 labels: req.labels.clone(),
                 stdout_path: job_dir.join("stdout.log"),

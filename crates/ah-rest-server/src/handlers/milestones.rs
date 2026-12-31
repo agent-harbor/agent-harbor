@@ -15,6 +15,7 @@
 use crate::error::{ServerError, ServerResult};
 use crate::milestone_parser::parse_milestone_file;
 use crate::state::AppState;
+use crate::workspace_files::{Links, MILESTONE_FILE_LIMIT, MILESTONE_FILE_SUFFIX, WorkspaceFiles};
 use ah_local_db::{TaskStore, TenantContext};
 use ah_rest_api_contract::MilestoneProgressResponse;
 use axum::{
@@ -22,7 +23,7 @@ use axum::{
     extract::{Path, State},
 };
 use std::path::{Path as FilePath, PathBuf};
-use tracing::debug;
+use tracing::{debug, warn};
 
 // =============================================================================
 // Milestone Progress Endpoint
@@ -75,6 +76,9 @@ pub async fn get_task_milestones(
     ))
 }
 
+/// The longest that reading the milestone files of a workspace may take.
+const PROGRESS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The milestone progress of the workspace at `workspace_path`: steps 2–5 of
 /// [`get_task_milestones`], against a workspace on this machine.
 ///
@@ -87,36 +91,69 @@ pub async fn workspace_milestone_progress(
     workspace_path: &str,
     prompt: &str,
 ) -> ServerResult<MilestoneProgressResponse> {
-    let task_id = task_id.to_string();
+    // The walk and the reads are blocking file access.
+    let (task_id, workspace_path, prompt) = (
+        task_id.to_string(),
+        workspace_path.to_string(),
+        prompt.to_string(),
+    );
+    let work = tokio::task::spawn_blocking(move || {
+        read_milestone_progress(task_id, &workspace_path, &prompt)
+    });
+    // A file system that does not answer keeps its thread, not the caller.
+    tokio::time::timeout(PROGRESS_LIMIT, work)
+        .await
+        .map_err(|_| {
+            ServerError::ServiceUnavailable(format!(
+                "the workspace's milestone files were not read within {} seconds",
+                PROGRESS_LIMIT.as_secs()
+            ))
+        })?
+        .map_err(|e| ServerError::Internal(format!("milestone progress task failed: {e}")))?
+}
+
+/// The blocking body of [`workspace_milestone_progress`]. A milestone file
+/// that cannot be read, or that is over the size limit, is left out with a
+/// line in the log.
+fn read_milestone_progress(
+    task_id: String,
+    workspace_path: &str,
+    prompt: &str,
+) -> ServerResult<MilestoneProgressResponse> {
     // 2. Find all .milestones.org files in the workspace
     let workspace_dir = FilePath::new(&workspace_path);
-    if !workspace_dir.is_dir() {
-        return Err(ServerError::BadRequest(format!(
-            "Workspace path '{}' does not exist or is not a directory",
-            workspace_path
-        )));
-    }
-
-    let discovered_milestone_files = discover_milestone_files(workspace_dir)?;
+    let workspace = WorkspaceFiles::open(workspace_dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            ServerError::BadRequest(format!(
+                "Workspace path '{}' does not exist or is not a directory",
+                workspace_path
+            ))
+        }
+        _ => ServerError::Internal(format!("Failed to open workspace '{workspace_path}': {e}")),
+    })?;
+    let discovered_milestone_files = discover_milestone_files(&workspace, workspace_dir)?;
     let milestone_files =
         filter_milestone_files_for_prompt(workspace_dir, &discovered_milestone_files, prompt);
 
     // 3. Parse each file
     let mut files = Vec::with_capacity(milestone_files.len());
     for file_path in &milestone_files {
-        let content = tokio::fs::read_to_string(file_path).await.map_err(|e| {
-            ServerError::Internal(format!(
-                "Failed to read milestone file '{}': {e}",
-                file_path.display()
-            ))
-        })?;
-
-        // Compute relative path from workspace root
-        let relative_path = file_path
-            .strip_prefix(workspace_dir)
-            .unwrap_or(file_path)
-            .to_string_lossy()
-            .to_string();
+        // Relative to the workspace root
+        let relative = file_path.strip_prefix(workspace_dir).unwrap_or(file_path);
+        let content = workspace
+            .read(relative, MILESTONE_FILE_LIMIT, Links::Inside, |name| {
+                name.ends_with(MILESTONE_FILE_SUFFIX)
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|content| String::from_utf8(content).map_err(|error| error.to_string()));
+        let content = match content {
+            Ok(content) => content,
+            Err(error) => {
+                warn!(task_id = %task_id, path = %relative.display(), %error, "left out a milestone file");
+                continue;
+            }
+        };
+        let relative_path = relative.to_string_lossy().to_string();
 
         let parsed = parse_milestone_file(&relative_path, &content);
         files.push(parsed);
@@ -141,52 +178,26 @@ pub async fn workspace_milestone_progress(
 }
 
 /// Recursively discover `.milestones.org` files in a workspace directory.
-fn discover_milestone_files(workspace_dir: &FilePath) -> Result<Vec<PathBuf>, ServerError> {
-    let mut result = Vec::new();
-    discover_milestone_files_recursive(workspace_dir, &mut result, 0)?;
-    result.sort();
-    Ok(result)
-}
-
-fn discover_milestone_files_recursive(
-    dir: &FilePath,
-    result: &mut Vec<PathBuf>,
-    depth: usize,
-) -> Result<(), ServerError> {
-    // Limit recursion depth to avoid runaway traversal
-    if depth > 10 {
-        return Ok(());
-    }
-
-    let entries = std::fs::read_dir(dir).map_err(|e| {
-        ServerError::Internal(format!("Failed to read directory '{}': {e}", dir.display()))
-    })?;
-
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| ServerError::Internal(format!("Failed to read directory entry: {e}")))?;
-        let path = entry.path();
-
-        // Skip hidden, dependency, and build-output directories. The WebUI
-        // promotes this endpoint as task progress; walking generated package
-        // trees such as node_modules makes unrelated dependency milestones look
-        // like progress for the current task and can make the page slow.
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if should_skip_milestone_walk_dir(name) {
-                continue;
-            }
-        }
-
-        if path.is_dir() {
-            discover_milestone_files_recursive(&path, result, depth + 1)?;
-        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".milestones.org") {
-                result.push(path);
-            }
-        }
-    }
-
-    Ok(())
+///
+/// Hidden, dependency, and build-output directories are skipped. The WebUI
+/// promotes this endpoint as task progress; walking generated package trees
+/// such as node_modules makes unrelated dependency milestones look like
+/// progress for the current task and can make the page slow.
+fn discover_milestone_files(
+    workspace: &WorkspaceFiles,
+    workspace_dir: &FilePath,
+) -> Result<Vec<PathBuf>, ServerError> {
+    let found = workspace
+        .find(Links::Inside, should_skip_milestone_walk_dir, |name| {
+            name.ends_with(MILESTONE_FILE_SUFFIX)
+        })
+        .map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to look for milestone files in '{}': {e}",
+                workspace_dir.display()
+            ))
+        })?;
+    Ok(found.files.into_iter().map(|file| workspace_dir.join(file)).collect())
 }
 
 fn filter_milestone_files_for_prompt(
@@ -304,11 +315,17 @@ fn should_skip_milestone_walk_dir(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        discover_milestone_files, filter_milestone_files_for_prompt,
-        milestone_path_hints_from_prompt,
+        WorkspaceFiles, filter_milestone_files_for_prompt, milestone_path_hints_from_prompt,
     };
     use std::fs;
     use std::path::Path;
+
+    fn discover_milestone_files(
+        workspace: &Path,
+    ) -> Result<Vec<std::path::PathBuf>, super::ServerError> {
+        let files = WorkspaceFiles::open(workspace).expect("open the workspace");
+        super::discover_milestone_files(&files, workspace)
+    }
 
     fn write_milestone_file(path: &Path) {
         if let Some(parent) = path.parent() {
@@ -348,6 +365,51 @@ mod tests {
             .collect();
 
         assert_eq!(relative, vec!["specs/Feature.milestones.org"]);
+    }
+
+    /// What does not lead to a readable regular file in the workspace is left
+    /// out, and the rest is still answered.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn milestone_progress_leaves_out_what_is_not_in_the_workspace() {
+        let tmp = tempfile::tempdir().expect("create temp folder");
+        let workspace = tmp.path().join("workspace");
+        write_milestone_file(&workspace.join("own.milestones.org"));
+        write_milestone_file(&workspace.join(".kept/hidden.milestones.org"));
+        write_milestone_file(&tmp.path().join("outside/file.milestones.org"));
+        let link = std::os::unix::fs::symlink::<std::path::PathBuf, std::path::PathBuf>;
+        let outside = tmp.path().join("outside");
+        link(
+            outside.join("file.milestones.org"),
+            workspace.join("link.milestones.org"),
+        )
+        .unwrap();
+        link(outside, workspace.join("folder")).unwrap();
+        link(
+            workspace.join(".kept/hidden.milestones.org"),
+            workspace.join("inside.milestones.org"),
+        )
+        .unwrap();
+        // The name of a link does not make another file a milestone file.
+        fs::write(workspace.join("notes.txt"), "** M9: Not a plan\n").unwrap();
+        link(
+            workspace.join("notes.txt"),
+            workspace.join("notes.milestones.org"),
+        )
+        .unwrap();
+        let pipe = workspace.join("pipe.milestones.org");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        fs::write(workspace.join("bytes.milestones.org"), [0xff, 0xfe]).unwrap();
+        let large = fs::File::create(workspace.join("large.milestones.org")).unwrap();
+        large.set_len(super::MILESTONE_FILE_LIMIT + 1).unwrap();
+
+        let progress =
+            super::workspace_milestone_progress("t", &workspace.to_string_lossy(), "no file named")
+                .await
+                .expect("progress");
+        let paths: Vec<&str> = progress.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["inside.milestones.org", "own.milestones.org"]);
     }
 
     #[test]

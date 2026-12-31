@@ -232,7 +232,9 @@ const result = await sdk.waitOperation(operation);
   starts — directly or through operations it creates, which inherit its
   nested-workflow path — is bounded by the run that invoked it; what that
   token can do is in [Workflow runs](#workflow-runs)), under the sandbox the task's agents run
-  under: through `ah sandbox`, with the run's private directory writable and
+  under: through `ah sandbox`, with the run's private directory writable (the
+  command's status is recorded beside that directory, by the launcher, once
+  every process in the sandbox's cgroup has ended) and
   the user session's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` given to
   the launcher (it takes its delegated cgroup scope from the user's service
   manager), and refused when that is impossible. A task with no sandbox request runs its
@@ -242,7 +244,9 @@ const result = await sdk.waitOperation(operation);
   by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._); passes input as
   `AH_OPERATION_INPUT` and takes the result only from the JSON file
   `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
-  success on its own: the result is checked at the boundary (missing:
+  success on its own: the result is a regular file of the run's private
+  directory that no link leads to, opened without following one and read as
+  the file opened, and it is checked at the boundary (missing:
   `output_missing`, invalid: `output_schema_violation`). While the program
   runs the executor renews a lease on the operation's row
   (`operation_execution_lease`); a run whose lease lapses before it reports was

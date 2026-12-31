@@ -11,7 +11,16 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use ah_config_types::agent_config::validate::validate_folder_name;
+
 use crate::schema::{Extension, ExtensionError};
+
+/// Whether `name` is spelled as an Extension's name is: as the name of a folder,
+/// which it has in the store ([`validate_folder_name`]), and without `.`, for it
+/// is one segment of a configuration key.
+pub fn is_extension_name(name: &str) -> bool {
+    validate_folder_name(name).is_ok() && !name.contains('.')
+}
 
 /// A typed `name[@version]` Extension reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,26 +46,14 @@ impl FromStr for ExtensionRef {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
-        if trimmed.is_empty() {
+        let (name, version) = match trimmed.split_once('@') {
+            Some((name, version)) => (name.trim(), Some(version.trim())),
+            None => (trimmed, None),
+        };
+        if !is_extension_name(name) || version.is_some_and(str::is_empty) {
             return Err(ExtensionError::InvalidReference(s.to_string()));
         }
-        match trimmed.split_once('@') {
-            Some((name, version)) => {
-                let name = name.trim();
-                let version = version.trim();
-                if name.is_empty() || version.is_empty() {
-                    return Err(ExtensionError::InvalidReference(s.to_string()));
-                }
-                Ok(ExtensionRef {
-                    name: name.to_string(),
-                    version: Some(version.to_string()),
-                })
-            }
-            None => Ok(ExtensionRef {
-                name: trimmed.to_string(),
-                version: None,
-            }),
-        }
+        Ok(ExtensionRef::new(name, version.map(str::to_string)))
     }
 }
 

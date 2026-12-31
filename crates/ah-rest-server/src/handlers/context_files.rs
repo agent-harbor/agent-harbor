@@ -39,6 +39,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
+use crate::workspace_files::{Links, WorkspaceFiles};
 use ah_local_db::{TaskStore, TenantContext};
 use ah_rest_api_contract::{
     AppendContextFileRequest, ContextFile, ContextFileSource, ListContextFilesResponse,
@@ -63,12 +64,13 @@ use std::path::{Path as FilePath, PathBuf};
 /// `name` collisions; auto-discovered entries from `<workspace>/.ah/`
 /// fill in everything else. Auto-discovered entries are always
 /// `editable: true`, `append_only: false`, with `purpose` left empty —
-/// the daemon has no semantic knowledge of unregistered files.
+/// the daemon has no semantic knowledge of unregistered files. The list comes
+/// with the path of the task's workspace, which every file in it lies below.
 async fn build_listing(
     state: &AppState,
     task_id: &str,
     tenant_ctx: &TenantContext,
-) -> ServerResult<Vec<ContextFile>> {
+) -> ServerResult<(Option<String>, Vec<ContextFile>)> {
     // Verify the task exists. We use the database TaskStore so the
     // semantics line up with the rest of the task endpoints.
     let task_store = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
@@ -88,7 +90,7 @@ async fn build_listing(
     // The merge stats every entry and walks `<workspace>/.ah/` — all blocking
     // fs I/O. Run it on a blocking thread so the async worker is not stalled.
     let task_id_for_listing = task_id.to_string();
-    let files = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         // Start with registered entries by name. Treat stale or legacy
         // registry entries that point outside `<workspace>/.ah/` as absent so
         // all read/write handlers inherit the same path policy from lookup.
@@ -130,12 +132,10 @@ async fn build_listing(
             }
         }
 
-        by_name.into_values().collect::<Vec<_>>()
+        (workspace_path, by_name.into_values().collect::<Vec<_>>())
     })
     .await
-    .map_err(|e| ServerError::Internal(format!("context-file listing task failed: {e}")))?;
-
-    Ok(files)
+    .map_err(|e| ServerError::Internal(format!("context-file listing task failed: {e}")))
 }
 
 /// Validate a task-registered context-file path.
@@ -413,13 +413,81 @@ async fn lookup_entry(
     task_id: &str,
     tenant_ctx: &TenantContext,
     name: &str,
-) -> ServerResult<ContextFile> {
+) -> ServerResult<(ContextFile, ContextPlace)> {
     ContextFile::validate_name(name).map_err(ServerError::BadRequest)?;
-    let listing = build_listing(state, task_id, tenant_ctx).await?;
-    listing
-        .into_iter()
-        .find(|f| f.name == name)
-        .ok_or_else(|| ServerError::NotFound(format!("context file '{}' not found for task", name)))
+    let (workspace, listing) = build_listing(state, task_id, tenant_ctx).await?;
+    let entry = listing.into_iter().find(|f| f.name == name);
+    let (Some(entry), Some(workspace)) = (entry, workspace) else {
+        return Err(ServerError::NotFound(format!(
+            "context file '{}' not found for task",
+            name
+        )));
+    };
+    let path = entry.path.clone();
+    let place = tokio::task::spawn_blocking(move || ContextPlace::of(&workspace, &path))
+        .await
+        .map_err(|e| ServerError::Internal(format!("context-file lookup task failed: {e}")))?
+        .map_err(ServerError::Internal)?;
+    Ok((entry, place))
+}
+
+/// The most bytes of a context file that are read.
+pub(super) const CONTEXT_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Where a context file is: it is reached from the workspace without following
+/// a link and used only as a regular file ([`WorkspaceFiles`]), since sessions
+/// write in the workspace too.
+struct ContextPlace {
+    workspace: PathBuf,
+    /// Relative to the workspace.
+    relative: PathBuf,
+}
+
+impl ContextPlace {
+    /// The place of `path`, which [`validate_registered_context_file_path`]
+    /// accepted for `workspace`. The two can name the workspace differently,
+    /// through a link above it.
+    fn of(workspace: &str, path: &str) -> Result<Self, String> {
+        let (workspace, path) = (PathBuf::from(workspace), FilePath::new(path));
+        let relative = match path.strip_prefix(&workspace) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => {
+                // Only the workspace's own name is resolved: a link below it
+                // stays in the relative path, which is not followed.
+                let outside =
+                    || format!("context file '{}' is outside its workspace", path.display());
+                let real = dunce::canonicalize(&workspace).map_err(|_| outside())?;
+                let above: Vec<_> = path.ancestors().collect();
+                let named = above
+                    .into_iter()
+                    .rev()
+                    .find(|folder| dunce::canonicalize(folder).is_ok_and(|folder| folder == real))
+                    .ok_or_else(outside)?;
+                path.strip_prefix(named).map_err(|_| outside())?.to_path_buf()
+            }
+        };
+        Ok(Self {
+            workspace,
+            relative,
+        })
+    }
+
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        WorkspaceFiles::open(&self.workspace)?.read(
+            &self.relative,
+            CONTEXT_FILE_LIMIT,
+            Links::Refused,
+            |_| true,
+        )
+    }
+
+    fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        WorkspaceFiles::open_or_make(&self.workspace)?.write(&self.relative, bytes)
+    }
+
+    fn append(&self, bytes: &[u8]) -> std::io::Result<()> {
+        WorkspaceFiles::open_or_make(&self.workspace)?.append(&self.relative, bytes)
+    }
 }
 
 // =============================================================================
@@ -441,7 +509,7 @@ pub async fn list_context_files(
             files: files.into_iter().map(|(file, _)| file).collect(),
         }));
     }
-    let files = build_listing(&state, &task_id, &tenant_ctx).await?;
+    let (_, files) = build_listing(&state, &task_id, &tenant_ctx).await?;
     Ok(Json(ListContextFilesResponse { files }))
 }
 
@@ -458,22 +526,22 @@ pub async fn get_context_file(
     if crate::hosted_workspace::served_by_executors(&state) {
         return hosted::get(&state, &task_id, &tenant_ctx, &name).await;
     }
-    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+    let (entry, place) = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     // Read the file and re-stat for Last-Modified on a blocking thread so the
     // async worker is not stalled while serving the content.
     let read_path = entry.path.clone();
     let read_name = name.clone();
     let (bytes, last_modified) = tokio::task::spawn_blocking(move || {
-        let bytes = read_file_no_follow(&read_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ServerError::NotFound(format!(
-                    "context file '{}' not yet created on disk",
-                    read_name
-                ))
-            } else {
-                ServerError::Internal(format!("Failed to read context file: {e}"))
+        let bytes = place.read().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ServerError::NotFound(format!(
+                "context file '{}' not yet created on disk",
+                read_name
+            )),
+            std::io::ErrorKind::FileTooLarge => {
+                ServerError::PayloadTooLarge(format!("Failed to read context file: {e}"))
             }
+            _ => ServerError::Internal(format!("Failed to read context file: {e}")),
         })?;
         let last_modified = std::fs::symlink_metadata(&read_path)
             .ok()
@@ -522,7 +590,7 @@ pub async fn put_context_file(
     if crate::hosted_workspace::served_by_executors(&state) {
         return hosted::put(&state, &task_id, &tenant_ctx, &name, &headers, body).await;
     }
-    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+    let (entry, place) = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     if !entry.editable {
         return Err(ServerError::Forbidden(format!(
@@ -575,7 +643,7 @@ pub async fn put_context_file(
             }
         }
 
-        write_atomic(&write_path, &body_bytes).map_err(|e| {
+        place.write(&body_bytes).map_err(|e| {
             ServerError::Internal(format!(
                 "Failed to write context file '{}': {}",
                 write_name, e
@@ -634,7 +702,7 @@ pub async fn append_context_file(
     if crate::hosted_workspace::served_by_executors(&state) {
         return hosted::append(&state, &task_id, &tenant_ctx, &name, &req).await;
     }
-    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+    let (entry, place) = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     if !entry.editable && !entry.append_only {
         return Err(ServerError::Forbidden(format!(
@@ -651,34 +719,8 @@ pub async fn append_context_file(
     let text = req.text.clone();
     let appended_bytes = req.text.len();
     let (size, etag) = tokio::task::spawn_blocking(move || {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ServerError::Internal(format!(
-                        "Failed to create parent directory for '{}': {}",
-                        append_name, e
-                    ))
-                })?;
-            }
-        }
-
-        use std::io::Write as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = options.open(&path).map_err(|e| {
-            ServerError::Internal(format!(
-                "Failed to open '{}' for append: {}",
-                path.display(),
-                e
-            ))
-        })?;
-        f.write_all(text.as_bytes()).map_err(|e| {
-            ServerError::Internal(format!("Failed to append to '{}': {}", path.display(), e))
+        place.append(text.as_bytes()).map_err(|e| {
+            ServerError::Internal(format!("Failed to append to '{append_name}': {e}"))
         })?;
 
         let meta = std::fs::symlink_metadata(&path).ok().filter(|meta| meta.file_type().is_file());
@@ -696,52 +738,6 @@ pub async fn append_context_file(
         "appendedBytes": appended_bytes,
     });
     Ok((StatusCode::OK, Json(body)).into_response())
-}
-
-fn read_file_no_follow(path: &str) -> std::io::Result<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::other("context file path is a symlink"));
-        }
-        std::fs::read(path)
-    }
-}
-
-/// Write `bytes` to `path`, replacing any existing file, via a temp +
-/// rename so concurrent readers never observe a half-written file. The
-/// parent directory is created if needed.
-fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let target = std::path::Path::new(path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp = target.with_extension("tmp.ah-context-write");
-    {
-        let mut f =
-            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, target)
 }
 
 // =============================================================================
@@ -1258,5 +1254,65 @@ mod tests {
         let entries = auto_discover(tmp.path().to_str().unwrap());
         let names = entries.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, vec!["backlog"]);
+    }
+
+    /// A context file is reached without following a link; an entry is added to
+    /// the file itself, which others can add to as well.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_context_file_is_used_in_the_workspace_only() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let ah = workspace.join(".ah");
+        std::fs::create_dir_all(ah.join("plans")).unwrap();
+        let outside = tmp.path().join("outside.md");
+        std::fs::write(&outside, "kept").unwrap();
+        let place = |path: &FilePath| {
+            ContextPlace::of(workspace.to_str().unwrap(), path.to_str().unwrap()).unwrap()
+        };
+        let notes = place(&ah.join("plans/notes.md"));
+        assert_eq!(notes.relative, FilePath::new(".ah/plans/notes.md"));
+        notes.append(b"one").unwrap();
+        let first = std::fs::metadata(ah.join("plans/notes.md")).unwrap().ino();
+        notes.append(b" two").unwrap();
+        assert_eq!(notes.read().unwrap(), b"one two");
+        let same = std::fs::metadata(ah.join("plans/notes.md")).unwrap().ino();
+        assert_eq!(first, same, "an entry replaced the file");
+        symlink(&outside, ah.join("plans/notes.tmp.ah-context-write")).unwrap();
+        notes.write(b"new").unwrap();
+        assert_eq!(notes.read().unwrap(), b"new");
+
+        // The workspace under another name.
+        let other = tmp.path().join("other-name");
+        symlink(&workspace, &other).unwrap();
+        let named = ContextPlace::of(
+            other.to_str().unwrap(),
+            ah.join("plans/notes.md").to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(named.read().unwrap(), b"new");
+        assert!(ContextPlace::of(workspace.to_str().unwrap(), outside.to_str().unwrap()).is_err());
+
+        symlink(&outside, ah.join("linked.md")).unwrap();
+        std::fs::rename(ah.join("plans"), ah.join("moved")).unwrap();
+        symlink(tmp.path(), ah.join("plans")).unwrap();
+        // Not even a link that stays in the workspace.
+        symlink("moved/notes.md", ah.join("inside.md")).unwrap();
+        for path in ["linked.md", "inside.md", "plans/outside.md", "plans/new.md"] {
+            let file = ah.join(path);
+            let other_name =
+                ContextPlace::of(other.to_str().unwrap(), file.to_str().unwrap()).unwrap();
+            for place in [place(&file), other_name] {
+                assert_eq!(place.relative, FilePath::new(".ah").join(path));
+                assert!(place.read().is_err(), "{path}");
+                assert!(place.write(b"new").is_err(), "{path}");
+                assert!(place.append(b"new").is_err(), "{path}");
+            }
+        }
+        assert_eq!(std::fs::read(ah.join("moved/notes.md")).unwrap(), b"new");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+        assert!(!tmp.path().join("new.md").exists());
     }
 }

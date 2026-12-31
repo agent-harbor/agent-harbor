@@ -173,7 +173,19 @@ The launcher records the status in a file the server names with the hidden
 `ah sandbox --command-status-file PATH` flag (`{"exitCode":N}` or
 `{"signal":S}`, written atomically after the command ends). The direct CLI
 path writes the same record when given the flag, so CLI-path ≡ REST-path holds
-for the command's status too.
+for the command's status too. The launcher, which runs outside the sandbox,
+writes the record only once every process in the sandbox's cgroup has ended (its
+cgroup is emptied; without that it writes none), below a descriptor of the
+file's directory, to a temporary file of a new name of its own, which it
+renames over whatever is at the final name; it follows no link. A reader takes
+the record only from a regular file of at most 4 KiB, which it opens without
+following a link and judges as the file it opened, and believes it only where it agrees
+with the launcher's own exit status, which is 0 only when the command
+succeeded: the record says how a command ended, never that a failed one
+succeeded. So the command cannot turn the record onto another file, and where
+it can reach the record's folder, the most it can do is keep the launcher from
+writing one, or misstate the code of a failure. Only the Linux launcher writes a record, and a server reads none
+on another platform.
 
 A job whose request environment declares an Agent Harbor session
 (`AH_SANDBOX_SESSION_ID`, the environment form of `ah sandbox --session-id`) gets
@@ -181,9 +193,53 @@ that session's notification drain endpoint, hosted by the launcher outside the
 sandbox ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
 § "The drain endpoint"). The request environment is the caller's, so the
 endpoint's organization and database are never taken from it. The server writes
-the job's authenticated tenant and its own database into the launcher's argv,
-with the hidden `--notification-drain-org` and `--notification-drain-database`
-flags, and the endpoint resolves the declared session within that tenant only.
+the declared session as the launcher's `--session-id=<id>` (one argument), and the job's
+authenticated tenant and its own database with the hidden
+`--notification-drain-org` and `--notification-drain-database` flags. The
+endpoint resolves the declared session within that tenant only.
+
+### The launcher's environment
+
+The request's `env` belongs to the workload, never to the launcher. The
+`local-sandbox` launcher is an `ah` process on the host, running as the
+daemon's account, and it runs with the daemon's settings: its configuration
+layers and the sensitive-data set its sandbox hides (the daemon's state, the
+credential key stores, the browser and mail stores) are located from its own
+environment, so that environment is the daemon's.
+
+- The launcher's environment is the allow-listed base (§ Request body, `env`),
+  the job identification variables and the daemon-identity variables. No
+  request variable is in it.
+- The server writes the request's variables to a file of its own in the job's
+  directory: mode `0600`, created new. The daemon-identity names are left out,
+  because their daemon values win for the workload as well. The server names
+  the file with the hidden `ah sandbox --workload-env-file PATH`, and removes it
+  when the launcher exits.
+- The launcher reads the file and removes it at once. It refuses to start
+  when the file cannot be read or holds an invalid name or a NUL. It lays the
+  variables over the workload's environment where that
+  environment is first collected from its own, so the workload sees what it
+  would see if they had been the launcher's: the same `PATH` with the `ah`
+  directory put first, the same values set after them.
+- A launch from the CLI without the daemon is unchanged: that environment is
+  the person's own.
+- The sensitive-data set a sandbox hides is also located from the account's
+  own home, its entry in the password database
+  (`ah_domain_types::agent_harbor_state::account_home`; one lookup for every
+  place that needs it), never only from an environment. The entries under it
+  are hidden as well, with `HOME` set to it and `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR` and
+  `AH_USER_CONFIG_LOCATION` ignored, whether `HOME` names that home or not
+  (`ah_domain_types::agent_harbor_state::env_with_home`). The same
+  holds for the `~/.ssh`-style list ([Local-Sandboxing-on-Linux
+  §5.4.1](../Sandboxing/Local-Sandboxing-on-Linux.md)), for the state roots
+  the Linux sandbox hides whole
+  (`linux_state_roots_to_hide_with_account`) and for the configuration it
+  seals read-only (`agent_harbor_protected_config_with_account`). Nothing a
+  request or the daemon's environment says makes any of these smaller than
+  the account's own home gives. No environment, a job's or anyone else's,
+  can move the account's own key stores, browser profiles, state or
+  configuration out of them.
 
 ### TTL and idle timeout (R3)
 
@@ -497,11 +553,71 @@ Signing rules:
   `DBUS_SESSION_BUS_ADDRESS`; Windows: `SystemRoot`, `USERPROFILE`, `TEMP`,
   `TMP`) overlaid with `env`, plus the job identification variables
   `AH_SANDBOX_JOB_ID` (the owner tag) and `AH_SANDBOX_JOB_NAME`.
-  Values are treated as secrets: never logged, never echoed back.
+  Values are treated as secrets: never logged, never echoed back. They reach
+  the job's command only, never the launcher that builds its sandbox
+  (§ The launcher's environment).
 - `workingDirectory` (optional) — a host path that becomes the sandbox
   workspace (copy-on-write where a snapshot provider exists, exactly as with
-  `ah sandbox`). When omitted, the server creates a fresh, empty,
-  per-job directory and deletes it on teardown.
+  `ah sandbox`). The directory where the server keeps its jobs, or one in it, is
+  refused (`400`), whatever the substrate. When omitted, the server creates a
+  fresh, empty, per-job directory and deletes it on teardown. On the
+  `local-sandbox` substrate a named directory is accepted only when the first
+  five of these hold; otherwise the answer is `400 invalid-request` naming
+  `workingDirectory`, and nothing is recorded:
+  - resolved through its links, it is at or below one of the server's
+    workspace roots: the `[sandbox-jobs] workspace-roots` key, read from the
+    host's own configuration layers only ([Configuration.md](../Configuration.md)),
+    else the daemon account's home as its passwd entry gives it (never `HOME`);
+  - it, and every directory from that root down to it, is a real directory
+    (no component a symbolic link), owned by the daemon's account and not
+    writable by its group or by others;
+  - it is not, is not inside, and does not contain one of the daemon's own
+    directories (its database, the job ledger, the managed state root, the
+    configuration directories) or a path of the set a sandbox hides (§ The
+    launcher's environment), the credential folders a sandbox hides under
+    the home included (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`,
+    `~/.kube`, `~/.docker`; one list for both,
+    `ah_domain_types::agent_harbor_state::HOME_CREDENTIAL_FOLDERS`), under the
+    daemon's `HOME` and under its account's own home, whatever the root. The home
+    itself contains that set, so it is refused;
+  - the workspace the launcher makes writable for a job started in it, which
+    `ah sandbox` takes as the nearest enclosing directory with a workspace
+    marker (`.ah-workspace` and the others of
+    `ah_core::repository_isolation::workspace_root`), else the Git worktree
+    that holds it, else the directory itself, passes the first and third
+    checks as well (the second covers it, since it lies between the root and
+    the directory). A directory in a Git repository whose worktree is the
+    home, or below a marker above every root, is therefore refused. The
+    workspace is determined when the request is checked; a marker or
+    repository created above the directory after that is not seen;
+  - when the root is the default one (the key unset, so the passwd home),
+    neither the directory nor that workspace has a part of its path below
+    the home that begins with a dot, or is `~/bin` or inside it: what a job
+    leaves in `~/.config/systemd/user`, `~/.config/autostart` or
+    `~/.local/bin` runs outside every sandbox. Nor may it lie in, or hold,
+    the real directory or file behind such a part when that is a link
+    (`~/bin` linking to `~/dotfiles/bin` refuses `~/dotfiles/bin` and
+    `~/dotfiles`, and a directory whose workspace is `~/dotfiles`;
+    `~/.bashrc` linking to `~/dotfiles/bash/.bashrc` refuses
+    `~/dotfiles/bash`; likewise `~/.local/bin`, `~/.config/systemd/user`,
+    `~/.config/autostart`), unless that directory is the home or holds it.
+    Not covered: a link deeper in the home (`~/.config/x` linking
+    elsewhere), and a link whose target does not exist yet when the request
+    is checked. A root the key names admits them all: whoever needs such a
+    directory names it, or a directory above it, in `workspace-roots`;
+    naming the home itself admits every such directory and is not advised;
+  - The server opens the directory once, component by component without
+    following a link, when it checks it, and the job's launcher starts in
+    **that** open directory (`fchdir` before `exec`), whatever its path names
+    by then. The launcher then works with the directory's path: it resolves
+    its working directory to a path and starts only when that path, opened
+    from `/` without following a link, is the directory it is in (the same
+    device and inode); otherwise the job fails before its command starts. A
+    change to the path after that check is not detected. A server that has
+    no workspace root policy refuses every `workingDirectory`. A job made
+    from a starting point, and a job with no `workingDirectory`, run in a
+    directory the server made and are not checked by the gate. A replayed
+    `Idempotency-Key` returns its job before any of these checks.
 - `labels` — string map, ≤ 64 entries; keys `[a-z0-9._/-]{1,63}`, values ≤ 256
   chars. Used for filtering and as owner tags (R1).
 - `sandbox` — the non-interactive subset of the `ah sandbox` options.
@@ -957,7 +1073,9 @@ machine-readable `code` extension member. `type` is
 | 503    | `capacity-exhausted`         | `maxConcurrentJobs` reached for the substrate; retry later                                                                                                                                     |
 
 A `501 substrate-unavailable` is returned **before** any ledger entry is
-written: nothing was recorded, nothing can leak.
+written: nothing was recorded, nothing can leak. A `workingDirectory` the
+server refuses is a `400 invalid-request` naming the field, also before
+anything is recorded.
 
 ## CLI ≡ REST equivalence
 

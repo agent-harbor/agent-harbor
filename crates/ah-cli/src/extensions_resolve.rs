@@ -168,7 +168,7 @@ pub fn configured_effective_names(
     let per_scope = layered_default_contributions(provenance);
     let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
         store
-            .extension_dir(&ah_extensions::store::ref_name(reference))
+            .extension_dir(&ah_extensions::store::ref_name(reference)?)
             .and_then(|dir| ah_extensions::load_extension(&dir).ok())
             .map(|extra| extra.is_privileged())
     });

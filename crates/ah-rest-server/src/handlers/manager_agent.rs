@@ -11,25 +11,13 @@
 //!
 //! This replaces the TypeScript startup phase with a Rust-native prompt builder.
 
+use super::sdk::{
+    MEMORY_FILE_LIMIT_BYTES, MEMORY_RELATIVE_DIRECTORY, MEMORY_WORKSPACE_LIMIT_BYTES,
+};
+use crate::workspace_files::{Links, WorkspaceFiles};
 use ah_semantic_index::{QueryOptions, RankedResult};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tracing::{debug, warn};
-
-// =============================================================================
-// Types
-// =============================================================================
-
-/// The startup decision produced by the manager agent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StartupDecision {
-    pub strategy: String, // "ONE_OFF", "PLANNING", "RESEARCH", "CUSTOM", "SPEC_WRITING"
-    pub reasoning: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub planning_hints: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub research_questions: Option<Vec<String>>,
-}
 
 // =============================================================================
 // Prompt Builder
@@ -106,7 +94,7 @@ The following documents were found via semantic search and may be relevant to th
 1. Analyze the task against the strategy selection criteria above.
 2. Consider the repository context, relevant specifications, and agent memory.
 3. Select the most appropriate strategy.
-4. Write your decision to /tmp/startup_decision.json.
+4. Give your decision as the JSON object described above.
 5. Provide clear reasoning for your choice.
 
 Begin your analysis now.
@@ -122,38 +110,52 @@ Begin your analysis now.
 
 /// Load agent memory files from `{workspace}/.ah/memory/*.md`.
 ///
-/// Returns a vec of (filename, content) pairs. Silently skips files that
-/// cannot be read. Returns an empty vec if the directory does not exist.
+/// Returns a vec of (filename, content) pairs, sorted by name: the regular
+/// files that no link leads to. One that is not UTF-8, cannot be read or is
+/// over the limit of a memory file is left out with a line in the log, and so
+/// is what would exceed the limit of the memory folder. Returns an empty vec if
+/// the directory does not exist. It reads files: call it on the blocking pool.
 pub fn load_memory_files(workspace_path: &Path) -> Vec<(String, String)> {
-    let memory_dir = workspace_path.join(".ah").join("memory");
-
-    let entries = match std::fs::read_dir(&memory_dir) {
-        Ok(entries) => entries,
-        Err(_) => {
-            debug!(dir = %memory_dir.display(), "no .ah/memory directory found");
+    let folder = Path::new(MEMORY_RELATIVE_DIRECTORY);
+    let listed = WorkspaceFiles::open(workspace_path)
+        .and_then(|workspace| Ok((workspace.list(folder)?, workspace)));
+    let (mut names, workspace) = match listed {
+        Ok(listed) => listed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            debug!(workspace = %workspace_path.display(), "no .ah/memory directory found");
+            return Vec::new();
+        }
+        Err(error) => {
+            warn!(workspace = %workspace_path.display(), %error, "failed to read .ah/memory");
             return Vec::new();
         }
     };
+    names.sort();
 
     let mut files: Vec<(String, String)> = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            let filename = entry.file_name().to_string_lossy().into_owned();
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    debug!(file = %filename, "loaded memory file");
-                    files.push((filename, content));
-                }
-                Err(e) => {
-                    warn!(file = %path.display(), error = %e, "failed to read memory file");
-                }
+    let mut total = 0;
+    for (name, _) in names {
+        let path = folder.join(&name);
+        if path.extension().is_none_or(|extension| extension != "md") {
+            continue;
+        }
+        let content = workspace
+            .read(&path, MEMORY_FILE_LIMIT_BYTES, Links::Refused, |_| true)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other));
+        match content {
+            Ok(content) if total + content.len() as u64 > MEMORY_WORKSPACE_LIMIT_BYTES => {
+                warn!(file = %path.display(), "memory files over the folder's limit are left out");
+                break;
             }
+            Ok(content) => {
+                debug!(file = %path.display(), "loaded memory file");
+                total += content.len() as u64;
+                files.push((name.to_string_lossy().into_owned(), content));
+            }
+            Err(error) => warn!(file = %path.display(), %error, "failed to read memory file"),
         }
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
@@ -172,11 +174,17 @@ pub async fn query_semantic_index(
     limit: usize,
     embedding: Option<ah_semantic_index::EmbeddingSettings>,
 ) -> Vec<RankedResult> {
-    let db_path = Path::new(workspace_path).join(".ah").join("semantic-index.db");
-
-    if !db_path.exists() {
-        debug!(db = %db_path.display(), "no semantic index found");
-        return Vec::new();
+    let workspace = Path::new(workspace_path);
+    match ah_semantic_index::workspace_index(workspace).exists() {
+        Ok(true) => {}
+        Ok(false) => {
+            debug!(%workspace_path, "no semantic index found");
+            return Vec::new();
+        }
+        Err(error) => {
+            warn!(%error, "semantic search failed");
+            return Vec::new();
+        }
     }
 
     let options = QueryOptions {
@@ -187,7 +195,7 @@ pub async fn query_semantic_index(
     // The index lives in a workspace an agent can write: in the daemon the
     // read runs in the foreign-database helper (`query_index`, SDS3).
     match ah_semantic_index::query_index(ah_semantic_index::IndexQueryRequest {
-        db_path,
+        workspace: workspace.to_path_buf(),
         query: Some(task_prompt.to_owned()),
         options,
         embedding,
@@ -210,37 +218,6 @@ pub async fn query_semantic_index(
         Err(e) => {
             warn!(error = %e, "semantic search failed");
             Vec::new()
-        }
-    }
-}
-
-// =============================================================================
-// Startup Decision Reader
-// =============================================================================
-
-/// Read and parse the startup decision JSON written by the manager agent.
-///
-/// Reads `/tmp/startup_decision.json` and returns the parsed decision,
-/// or `None` if the file does not exist or cannot be parsed.
-pub fn read_startup_decision(_workspace_path: &Path) -> Option<StartupDecision> {
-    let decision_path = Path::new("/tmp/startup_decision.json");
-
-    let content = match std::fs::read_to_string(decision_path) {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(error = %e, "startup decision file not found");
-            return None;
-        }
-    };
-
-    match serde_json::from_str::<StartupDecision>(&content) {
-        Ok(decision) => {
-            debug!(strategy = %decision.strategy, "read startup decision");
-            Some(decision)
-        }
-        Err(e) => {
-            warn!(error = %e, "failed to parse startup decision JSON");
-            None
         }
     }
 }
@@ -338,7 +315,7 @@ and are intentionally unavailable through the SDK.
 
 # Output Format
 
-You MUST create a JSON file at /tmp/startup_decision.json with your analysis.
+You MUST end your answer with a JSON object that holds your analysis.
 
 ```json
 {
@@ -359,5 +336,76 @@ Field requirements by strategy:
 - **CUSTOM**: Include `strategy`, `reasoning`, and describe the iteration pattern.
 - **SPEC_WRITING**: Include `strategy`, `reasoning`, and scope assessment.
 
-Critical: Always write JSON to /tmp/startup_decision.json. The `reasoning` field must explain your analysis.
+Critical: Always give the JSON object. The `reasoning` field must explain your analysis.
 ";
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only regular memory files of the workspace come into the prompt.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn memory_files_for_the_prompt_come_from_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("folder");
+        let names = |workspace: &Path| {
+            let files = load_memory_files(workspace);
+            files.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        let workspace = temp.path().join("workspace");
+        assert!(names(&workspace).is_empty(), "no workspace");
+        let memory = workspace.join(".ah/memory");
+        std::fs::create_dir_all(memory.join("folder.md")).expect("folder");
+        std::fs::write(memory.join("b.md"), "note b").expect("file");
+        std::fs::write(memory.join("a.md"), "note a").expect("file");
+        std::fs::write(memory.join("a.txt"), "no memory file").expect("file");
+        std::fs::write(memory.join("bytes.md"), [0xff]).expect("file");
+        let limit = MEMORY_FILE_LIMIT_BYTES as usize;
+        std::fs::write(memory.join("full.md"), vec![b'x'; limit]).expect("file");
+        std::fs::write(memory.join("larger.md"), vec![b'x'; limit + 1]).expect("file");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(outside.join("memory")).expect("folder");
+        std::fs::write(outside.join("memory/kept.md"), "outside").expect("file");
+        symlink(outside.join("memory/kept.md"), memory.join("linked.md")).expect("link");
+        symlink("a.md", memory.join("inside.md")).expect("link");
+        let made = std::process::Command::new("mkfifo").arg(memory.join("pipe.md")).status();
+        assert!(made.expect("mkfifo").success());
+        assert_eq!(names(&workspace), ["a.md", "b.md", "full.md"]);
+        assert_eq!(load_memory_files(&workspace)[0].1, "note a");
+
+        for (index, link) in [".ah", ".ah/memory"].into_iter().enumerate() {
+            let workspace = temp.path().join(format!("linked-{index}"));
+            let place = workspace.join(link);
+            std::fs::create_dir_all(place.parent().expect("folder")).expect("folder");
+            let target = if index == 0 {
+                outside.clone()
+            } else {
+                outside.join("memory")
+            };
+            symlink(target, &place).expect("link");
+            assert!(place.join("kept.md").exists() || place.join("memory/kept.md").exists());
+            assert!(names(&workspace).is_empty(), "{link} is a link");
+        }
+    }
+
+    /// Together the memory files stay within the folder's limit.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn memory_files_for_the_prompt_have_a_limit_together() {
+        let workspace = tempfile::tempdir().expect("folder");
+        let memory = workspace.path().join(".ah/memory");
+        std::fs::create_dir_all(&memory).expect("folder");
+        let full = MEMORY_WORKSPACE_LIMIT_BYTES / MEMORY_FILE_LIMIT_BYTES;
+        for number in 0..=full {
+            let file = std::fs::File::create(memory.join(format!("{number:03}.md")));
+            file.and_then(|file| file.set_len(MEMORY_FILE_LIMIT_BYTES)).expect("file");
+        }
+        assert_eq!(load_memory_files(workspace.path()).len() as u64, full);
+    }
+}

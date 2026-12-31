@@ -17,15 +17,9 @@ use super::ProcessManager;
 use crate::Result;
 use crate::error::Error;
 
-/// The credential folders, relative to a home folder.
-pub const HOME_CREDENTIAL_FOLDERS: &[&str] = &[
-    ".ssh",           // SSH keys
-    ".gnupg",         // GPG keys
-    ".aws",           // AWS credentials
-    ".config/gcloud", // Google Cloud credentials
-    ".kube",          // Kubernetes credentials
-    ".docker",        // Docker credentials
-];
+/// The credential folders, relative to a home folder: the one list, which a
+/// sandbox job's working directory is checked against as well.
+pub use ah_domain_types::agent_harbor_state::HOME_CREDENTIAL_FOLDERS;
 
 /// The home folders whose credential folders a sandbox hides: this process's
 /// `HOME`, and the account's own home when that is another directory

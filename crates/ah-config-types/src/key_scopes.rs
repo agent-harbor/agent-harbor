@@ -345,6 +345,10 @@ pub const KEY_SCOPES: &[KeyScopeEntry] = &[
     // handshake bound.
     KeyScopeEntry::host("enrollment"),
     KeyScopeEntry::host("network.quic-handshake-timeout"),
+    // The directories a sandbox job's working directory may be in
+    // (`specs/REST-Service/Direct-Sandbox-Launch.md` § `workingDirectory`):
+    // a choice of the host's owner, so only the host's own layers set it.
+    KeyScopeEntry::host("sandbox-jobs"),
     // The cloud adapters the daemon builds (Cloud-VM-Adapters.md).
     KeyScopeEntry::host("cloud.public-address"),
     KeyScopeEntry::host("cloud.aws"),

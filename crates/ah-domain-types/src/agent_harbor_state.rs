@@ -244,6 +244,15 @@ pub struct SkippedStateRoot {
 ///   daemon endpoint can appear in it during the session, and refusing the
 ///   launch would protect nothing.
 ///
+/// A root under `passwd_home`, the account's own passwd home, follows the
+/// stricter rule of [`AgentHarborProtectedConfig::ensure_exist_for_launch`]
+/// instead: creation is always tried, and a failure is skipped only when a
+/// workload of the account could not create the root either (`EROFS`, or
+/// `EACCES`/`EPERM` under a folder of another account that the account
+/// cannot move aside). A folder of the account's own that lacks its write
+/// bit, a file or link of its own on the way, and every other failure
+/// refuse the launch there.
+///
 /// # Errors
 ///
 /// Any other failure (a file where a directory should be, an I/O error): the
@@ -252,10 +261,24 @@ pub struct SkippedStateRoot {
 pub fn ensure_state_roots_exist(
     roots: &[PathBuf],
     creator_uid: u32,
+    passwd_home: Option<&Path>,
 ) -> std::io::Result<Vec<SkippedStateRoot>> {
+    let passwd_home = bounding_passwd_home(passwd_home);
     let mut skipped = Vec::new();
     for root in roots.iter().filter(|root| root.is_absolute()) {
         if std::fs::symlink_metadata(root).is_ok() {
+            continue;
+        }
+        if passwd_home.is_some_and(|home| root.starts_with(home)) {
+            if let Err(e) = create_private_dir_all(root) {
+                let Some(reason) = unwritable_to_the_account(root, &e, creator_uid) else {
+                    return Err(not_skipped(root, e));
+                };
+                skipped.push(SkippedStateRoot {
+                    root: root.clone(),
+                    reason,
+                });
+            }
             continue;
         }
         if let Some((ancestor, owner)) =
@@ -302,6 +325,198 @@ fn nearest_existing_ancestor_owner(path: &Path) -> Option<(PathBuf, u32)> {
         let _ = path;
         None
     }
+}
+
+/// Why the account of `creator_uid` cannot create `path` either, given
+/// that the launcher, running as that account, tried and failed with
+/// `error`; `None` when a workload of the account might create it, and the
+/// launch must then be refused. Only two failures qualify:
+///
+/// - `EROFS`, a read-only file system;
+/// - `EACCES`/`EPERM` where the nearest existing entry on the way is a real
+///   directory (not a link, not a file) that belongs to another account;
+///
+/// and in both cases only when neither that directory nor any folder or
+/// link above it can be moved aside by the account
+/// ([`nearest_existing_foreign_directory`]).
+///
+/// Everything else might be the workload's to change: a folder of the
+/// account's own lacking only its write bit (it may `chmod` it), a file or
+/// link of its own on the way (it may remove it), a passing failure (disk
+/// full, quota, I/O, open files).
+fn unwritable_to_the_account(
+    path: &Path,
+    error: &std::io::Error,
+    creator_uid: u32,
+) -> Option<String> {
+    let permission = match error.kind() {
+        std::io::ErrorKind::ReadOnlyFilesystem => false,
+        std::io::ErrorKind::PermissionDenied => true,
+        _ => return None,
+    };
+    let (entry, owner) = nearest_existing_foreign_directory(path, creator_uid, permission)?;
+    Some(if permission {
+        format!(
+            "its nearest existing folder {} belongs to UID {owner}, not to the launcher's UID \
+             {creator_uid}: {error}",
+            entry.display()
+        )
+    } else {
+        format!(
+            "its nearest existing folder {} is on a read-only file system: {error}",
+            entry.display()
+        )
+    })
+}
+
+/// The nearest existing entry on the way to `path`, looked at without
+/// following a link, and its owner, when it is a real directory, of an
+/// account other than `creator_uid` if `foreign`, and nothing on the way to
+/// it can be moved aside by the account ([`movable_on_the_way`]), neither
+/// on the path as written nor on the real path behind its links. `None`
+/// otherwise, and always off Unix.
+fn nearest_existing_foreign_directory(
+    path: &Path,
+    creator_uid: u32,
+    foreign: bool,
+) -> Option<(PathBuf, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (entry, meta) = path
+            .ancestors()
+            .find_map(|entry| Some((entry, std::fs::symlink_metadata(entry).ok()?)))?;
+        if !meta.file_type().is_dir() || (foreign && meta.uid() == creator_uid) {
+            return None;
+        }
+        let along = paths_along_links(entry)?;
+        if along.iter().any(|walked| movable_on_the_way(walked, creator_uid)) {
+            return None;
+        }
+        Some((entry.to_path_buf(), meta.uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, creator_uid, foreign);
+        None
+    }
+}
+
+/// The paths a lookup of the absolute `entry` walks, link by link: `entry`
+/// as written, then the same path with its topmost link replaced by that
+/// link's target, and so on until no link is left (the real path). Every
+/// link of a row (`/home/u` -> `/srv/x` -> `/data/real`) lies on one of
+/// them, so each place a link could be replaced is checked. `None`, and the
+/// path is not skipped, when `entry` is not a plain absolute path, after 40
+/// links (a loop), when a link cannot be read, or when a target's `..` would
+/// go up past a part of that target (whose links are not known yet).
+#[cfg(unix)]
+fn paths_along_links(entry: &Path) -> Option<Vec<PathBuf>> {
+    use std::path::Component;
+    let plain = |path: &Path| {
+        path.is_absolute()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    };
+    if !plain(entry) {
+        return None;
+    }
+    let mut walked = vec![entry.to_path_buf()];
+    for _ in 0..40 {
+        let current = walked.last()?;
+        let ancestors: Vec<&Path> = current.ancestors().collect();
+        let Some(link) = ancestors.into_iter().rev().find(|ancestor| {
+            std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink())
+        }) else {
+            return Some(walked);
+        };
+        let rest = current.strip_prefix(link).ok()?.to_path_buf();
+        let target = std::fs::read_link(link).ok()?;
+        // Everything above `link` is free of links (it is the topmost one),
+        // so a `..` may go up through it; a part the target itself names
+        // may be a link, so a `..` after it is not resolved here.
+        let mut next = link.parent()?.to_path_buf();
+        let mut known = next.components().count();
+        for part in target.components() {
+            match part {
+                Component::RootDir => {
+                    next = PathBuf::from("/");
+                    known = 1;
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if next.components().count() > known {
+                        return None;
+                    }
+                    next.pop();
+                    known = next.components().count();
+                }
+                Component::Normal(name) => next.push(name),
+                Component::Prefix(_) => return None,
+            }
+        }
+        walked.push(next.join(rest));
+    }
+    None
+}
+
+/// Whether the account of `creator_uid` (this process) could rename or
+/// remove `entry` or anything above it, and so put a folder of its own in
+/// its place: renaming an entry needs write permission on its parent, which
+/// the account has now or, owning the parent, may give itself with `chmod`;
+/// in a sticky parent it must also own the entry or the parent. `true` when
+/// an entry cannot be looked at.
+#[cfg(unix)]
+fn movable_on_the_way(entry: &Path, creator_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    entry.ancestors().any(|moved| {
+        let Some(parent) = moved.parent() else {
+            return false;
+        };
+        let (Ok(moved_meta), Ok(parent_meta)) =
+            (std::fs::symlink_metadata(moved), std::fs::metadata(parent))
+        else {
+            return true;
+        };
+        let own_parent = parent_meta.uid() == creator_uid;
+        let sticky = parent_meta.mode() & 0o1000 != 0;
+        (may_write_as_effective(parent) || own_parent)
+            && (!sticky || own_parent || moved_meta.uid() == creator_uid)
+    })
+}
+
+/// `error`, for the `path` under the passwd home the launcher could not
+/// create and does not skip, naming the path and what would let a launch
+/// skip it.
+fn not_skipped(path: &Path, error: std::io::Error) -> std::io::Error {
+    let named = path.display();
+    std::io::Error::new(
+        error.kind(),
+        format!(
+            "{named}: {error} (under the account's passwd home only a folder of another account, or a \
+             read-only file system, that the account cannot move aside is skipped; check the \
+             owner and mode of the folders on the way)"
+        ),
+    )
+}
+
+/// `passwd_home` when it can bound anything: `/` holds every path, so a
+/// passwd home of `/` (some system and dynamic accounts) skips nothing.
+fn bounding_passwd_home(passwd_home: Option<&Path>) -> Option<&Path> {
+    passwd_home.filter(|home| home.parent().is_some())
+}
+
+/// Whether this process may write `dir`, by its effective IDs
+/// (`faccessat(AT_EACCESS)`); `true` when that cannot be told.
+#[cfg(unix)]
+fn may_write_as_effective(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `dir` is a valid NUL-terminated string for the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, dir.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
 }
 
 /// Whether `error` says the caller may not write the location at all
@@ -949,8 +1164,18 @@ const XDG_BASE_VARIABLES: [&str; 4] = [
     "XDG_CACHE_HOME",
 ];
 
-/// `env` with `HOME` set to `home` and the XDG base variables unset
-/// ([`XDG_BASE_VARIABLES`]); every other variable as in `env`.
+/// The other variables that move Agent Harbor's paths away from a home, which
+/// a view with another home leaves unset as well: the runtime directory and
+/// the place of the user configuration file.
+const RELOCATING_VARIABLES: [&str; 2] = ["XDG_RUNTIME_DIR", "AH_USER_CONFIG_LOCATION"];
+
+/// `env` with `HOME` set to `home` and the variables that move paths away
+/// from it unset ([`XDG_BASE_VARIABLES`], [`RELOCATING_VARIABLES`]); every
+/// other variable (`AH_HOME`, the daemon database) as in `env`.
+///
+/// The one view through which every set under the account's own home is
+/// resolved: its sensitive paths, its state roots and its protected
+/// configuration.
 pub fn env_with_home<'a>(
     env: EnvLookup<'a>,
     home: &'a Path,
@@ -958,7 +1183,7 @@ pub fn env_with_home<'a>(
     move |key: &str| {
         if key == "HOME" {
             Some(home.as_os_str().to_os_string())
-        } else if XDG_BASE_VARIABLES.contains(&key) {
+        } else if XDG_BASE_VARIABLES.contains(&key) || RELOCATING_VARIABLES.contains(&key) {
             None
         } else {
             env(key)
@@ -990,25 +1215,32 @@ pub fn homes_to_hide_in(env: EnvLookup<'_>, account_home: Option<&Path>) -> Vec<
     homes
 }
 
+/// The account's own home as the sets under it are resolved: `account_home`
+/// when it is absolute, whether `HOME` names it or another directory. The
+/// account's home, not `HOME` or the XDG variables of `env`, decides what is
+/// hidden there: with `HOME` the account's home and an XDG variable that
+/// points elsewhere, its defaults under the home are covered all the same.
+fn account_view_home(account_home: Option<&Path>) -> Option<&Path> {
+    account_home.filter(|home| home.is_absolute())
+}
+
 /// [`agent_harbor_sensitive_paths_on_host`] for `env`, and again for the
-/// account's own home when it is not `HOME` (`account_home`, normally
-/// [`account_home`]): there through [`env_with_home`], so the XDG defaults
+/// account's own home (`account_home`, normally [`account_home`]), whether
+/// `HOME` names it or not: there through [`env_with_home`], so the defaults
 /// under that home are covered as well, whatever the XDG variables of `env`
 /// name.
 ///
-/// Without the second pass, a process started with a `HOME` of its own
-/// would hide only the copies under that `HOME`, and leave the account's
-/// real home, with its logins and keys, in view of every session it starts.
+/// Without the second pass, a process started with a `HOME` or XDG
+/// directories of its own would hide only the copies there, and leave the
+/// account's real home, with its logins and keys, in view of every session it
+/// starts.
 pub fn agent_harbor_sensitive_paths_for_homes(
     platform: StatePlatform,
     env: EnvLookup<'_>,
     account_home: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut out = agent_harbor_sensitive_paths_on_host(platform, env);
-    for home in homes_to_hide_in(env, account_home)
-        .iter()
-        .skip(usize::from(absolute_var(env, "HOME").is_some()))
-    {
+    if let Some(home) = account_view_home(account_home) {
         let view = env_with_home(env, home);
         for path in agent_harbor_sensitive_paths_on_host(platform, &view) {
             push_unique(&mut out, path);
@@ -1017,30 +1249,52 @@ pub fn agent_harbor_sensitive_paths_for_homes(
     out
 }
 
-/// The state roots of [`linux_state_roots_to_hide`] that the account's own
-/// home adds when it is not `HOME` ([`homes_to_hide_in`]): its
-/// `~/.local/state/agent-harbor`, `~/.local/share/agent-harbor`,
-/// `~/.local/share/agentharbor` and `~/.agent-harbor`, each only when it
-/// exists. A sandbox hides
-/// them whole like the others, but the launcher never creates them: they lie
-/// in a home the process does not run in.
-pub fn account_home_state_roots_to_hide(
-    env: EnvLookup<'_>,
-    account_home: Option<&Path>,
-) -> Vec<PathBuf> {
+/// The state roots of [`linux_state_roots_to_hide`] under the account's own
+/// home (`account_home`, normally [`account_home`], through
+/// [`env_with_home`]): its `~/.local/state/agent-harbor`,
+/// `~/.local/share/agent-harbor`, `~/.local/share/agentharbor` and
+/// `~/.agent-harbor`, whether they exist or not.
+fn account_home_state_roots(env: EnvLookup<'_>, account_home: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for home in homes_to_hide_in(env, account_home)
-        .iter()
-        .skip(usize::from(absolute_var(env, "HOME").is_some()))
-    {
+    if let Some(home) = account_view_home(account_home) {
         let view = env_with_home(env, home);
         for root in linux_state_roots_to_hide(&view, None) {
-            if root.starts_with(home) && std::fs::symlink_metadata(&root).is_ok() {
+            if root.starts_with(home) {
                 push_unique(&mut out, root);
             }
         }
     }
     out
+}
+
+/// The roots of [`account_home_state_roots`] that exist. A sandbox hides
+/// them whole like the others; the launcher creates the missing ones with
+/// [`linux_state_roots_to_hide_with_account`].
+pub fn account_home_state_roots_to_hide(
+    env: EnvLookup<'_>,
+    account_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    account_home_state_roots(env, account_home)
+        .into_iter()
+        .filter(|root| std::fs::symlink_metadata(root).is_ok())
+        .collect()
+}
+
+/// [`linux_state_roots_to_hide`] for `env`, plus the state roots under the
+/// account's own home ([`account_home_state_roots`]), whether they exist or
+/// not: the launcher creates the missing ones by the rule for the account's
+/// home ([`ensure_state_roots_exist`]), so that no daemon of the account can
+/// make one appear, unhidden, during a session.
+pub fn linux_state_roots_to_hide_with_account(
+    env: EnvLookup<'_>,
+    daemon_dir: Option<&Path>,
+    account_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = linux_state_roots_to_hide(env, daemon_dir);
+    for root in account_home_state_roots(env, account_home) {
+        push_unique(&mut roots, root);
+    }
+    roots
 }
 
 /// What a sandbox does with one path of a set it hides, once symbolic links
@@ -1220,6 +1474,61 @@ fn refused_link(path: &Path, target: &Path, needed: &Path) -> HideEntry {
     ))
 }
 
+/// The credential folders under a home, relative to it: SSH and GnuPG keys
+/// and the AWS, Google Cloud, Kubernetes and Docker credentials. One list for
+/// every place that uses it: a sandbox hides each that exists (sandbox-core
+/// `process::credential_folders`, which gives it under the same name), and
+/// no sandbox job may run in, inside, or above one (ah-cli
+/// `sandbox_job_workspace::protected_directories`).
+pub const HOME_CREDENTIAL_FOLDERS: &[&str] = &[
+    ".ssh",           // SSH keys
+    ".gnupg",         // GPG keys
+    ".aws",           // AWS credentials
+    ".config/gcloud", // Google Cloud credentials
+    ".kube",          // Kubernetes credentials
+    ".docker",        // Docker credentials
+];
+
+/// [`HOME_CREDENTIAL_FOLDERS`] under `home`.
+pub fn home_credential_folders(home: &Path) -> Vec<PathBuf> {
+    HOME_CREDENTIAL_FOLDERS.iter().map(|folder| home.join(folder)).collect()
+}
+
+/// [`agent_harbor_protected_config`] for `env`, plus the configuration
+/// directories and files under the account's own home (`account_home`,
+/// normally [`account_home`], through [`env_with_home`]), whether `HOME`
+/// names it or not: no environment makes the read-only set smaller than the
+/// account's home gives. The step-up factor file stays the one of the daemon
+/// `env` names.
+pub fn agent_harbor_protected_config_with_account(
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    system_user_config_location: Option<&str>,
+    worktree_suffix: Option<&str>,
+    account_home: Option<&Path>,
+) -> AgentHarborProtectedConfig {
+    let mut out =
+        agent_harbor_protected_config(platform, env, system_user_config_location, worktree_suffix);
+    if let Some(home) = account_view_home(account_home) {
+        let view = env_with_home(env, home);
+        let extra = agent_harbor_protected_config(
+            platform,
+            &view,
+            system_user_config_location,
+            worktree_suffix,
+        );
+        for dir in extra.config_dirs {
+            push_unique(&mut out.config_dirs, dir);
+        }
+        for file in extra.config_files {
+            if !out.config_dirs.iter().any(|dir| file.starts_with(dir)) {
+                push_unique(&mut out.config_files, file);
+            }
+        }
+    }
+    out
+}
+
 /// The file name of the step-up factor store (SDS6), kept beside the daemon
 /// database.
 pub const STEP_UP_FACTORS_FILE_NAME: &str = "step-up-factors.json";
@@ -1245,7 +1554,7 @@ pub const EMPTY_STEP_UP_FACTORS: &str = "{\"version\":1}";
 /// (they are in the workspace) because they only narrow.
 ///
 /// A path that does not exist is listed too: the launcher creates it first
-/// ([`AgentHarborProtectedConfig::ensure_exist`]), because a mount can only
+/// ([`AgentHarborProtectedConfig::ensure_exist_for_launch`]), because a mount can only
 /// protect an existing path and a missing one is exactly what a workload
 /// would create. Every path in the set belongs to the user's own Agent Harbor
 /// configuration or to the daemon the launch talks to, so creating one never
@@ -1304,6 +1613,81 @@ impl AgentHarborProtectedConfig {
         }
         Ok(())
     }
+
+    /// [`Self::ensure_exist`] for a sandbox launch of the account whose
+    /// passwd home is `passwd_home`, except that a missing path under that
+    /// home which the launcher (`creator_uid`, its effective UID) fails to
+    /// create for one of these reasons is skipped and returned, for the
+    /// caller's warning:
+    ///
+    /// - `EACCES`/`EPERM` where the nearest existing folder belongs to
+    ///   another user: a missing home in a place only another user may write
+    ///   (a service account's `/nonexistent`), a home of another owner (such
+    ///   as `/var/empty`);
+    /// - `EROFS`: a home on a read-only file system;
+    ///
+    /// and only when no folder or link on the way can be moved aside by the
+    /// account (`unwritable_to_the_account`). A workload of the same
+    /// account cannot create the path there either (the same UID and groups,
+    /// and capabilities only over its own UID's files), so refusing the
+    /// launch would protect nothing. Creation is tried first: a home in a
+    /// directory of another owner that the launcher may write (one under
+    /// `/tmp`) is created as before. Everything a workload could change
+    /// refuses the launch: a folder of the account's own that lacks only its
+    /// write bit (it may `chmod` it), a file or link of its own on the way, a
+    /// passing failure (disk full, quota, I/O). What exists is left as it is
+    /// and protected as before. A path outside the passwd home, every path
+    /// when that home is `/`, and any other failure still fail, as with
+    /// [`Self::ensure_exist`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ensure_exist`], except for the skipped paths.
+    pub fn ensure_exist_for_launch(
+        &self,
+        passwd_home: Option<&Path>,
+        creator_uid: u32,
+    ) -> std::io::Result<Vec<SkippedConfigPath>> {
+        let passwd_home = bounding_passwd_home(passwd_home);
+        let mut skipped = Vec::new();
+        let mut settle = |path: &Path, created: std::io::Result<()>| match created {
+            Err(e) if passwd_home.is_some_and(|home| path.starts_with(home)) => {
+                let Some(reason) = unwritable_to_the_account(path, &e, creator_uid) else {
+                    return Err(not_skipped(path, e));
+                };
+                skipped.push(SkippedConfigPath {
+                    path: path.to_path_buf(),
+                    reason,
+                });
+                Ok(())
+            }
+            other => other,
+        };
+        for dir in &self.config_dirs {
+            settle(dir, create_private_dir_all(dir))?;
+        }
+        for file in &self.config_files {
+            settle(file, create_file_if_missing(file, b""))?;
+        }
+        if let Some(file) = &self.daemon_step_up_factors {
+            settle(
+                file,
+                create_file_if_missing(file, EMPTY_STEP_UP_FACTORS.as_bytes()),
+            )?;
+        }
+        Ok(skipped)
+    }
+}
+
+/// A protected configuration path
+/// [`AgentHarborProtectedConfig::ensure_exist_for_launch`] did not create,
+/// and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedConfigPath {
+    /// The path left missing.
+    pub path: PathBuf,
+    /// Why it was not created, for the caller's warning.
+    pub reason: String,
 }
 
 /// Create the connector proposal directory of the daemon whose state
@@ -2021,6 +2405,7 @@ mod tests {
                 "rel".into(),
             ],
             uid,
+            None,
         )
         .expect("ensure");
         assert!(skipped.is_empty(), "{skipped:?}");
@@ -2054,8 +2439,9 @@ mod tests {
         // Another owner: skipped, nothing created; the owner creates it.
         let foreign = dir.path().join("home").join(".local").join("state").join("agent-harbor");
         std::fs::create_dir(dir.path().join("home")).expect("home");
-        let skipped = ensure_state_roots_exist(std::slice::from_ref(&foreign), uid.wrapping_add(1))
-            .expect("another owner is not an error");
+        let skipped =
+            ensure_state_roots_exist(std::slice::from_ref(&foreign), uid.wrapping_add(1), None)
+                .expect("another owner is not an error");
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert_eq!(skipped[0].root, foreign);
         assert!(skipped[0].reason.contains("belongs to UID"), "{skipped:?}");
@@ -2064,7 +2450,7 @@ mod tests {
             "nothing created"
         );
         assert!(
-            ensure_state_roots_exist(std::slice::from_ref(&foreign), uid)
+            ensure_state_roots_exist(std::slice::from_ref(&foreign), uid, None)
                 .expect("owner")
                 .is_empty()
         );
@@ -2078,7 +2464,7 @@ mod tests {
         // A run with CAP_DAC_OVERRIDE (as root) writes anyway, and there is
         // then no unwritable location to test: that part is left out.
         if std::fs::create_dir(locked.join("probe")).is_err() {
-            let skipped = ensure_state_roots_exist(std::slice::from_ref(&inside), uid)
+            let skipped = ensure_state_roots_exist(std::slice::from_ref(&inside), uid, None)
                 .expect("an unwritable location is not an error");
             assert_eq!(skipped.len(), 1, "{skipped:?}");
             assert!(skipped[0].reason.contains("not writable"), "{skipped:?}");
@@ -2086,7 +2472,7 @@ mod tests {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
                 .expect("chmod");
             assert!(
-                ensure_state_roots_exist(std::slice::from_ref(&inside), uid)
+                ensure_state_roots_exist(std::slice::from_ref(&inside), uid, None)
                     .expect("writable")
                     .is_empty()
             );
@@ -2096,7 +2482,7 @@ mod tests {
         // Any other failure fails closed: a file where a directory must be.
         let file = dir.path().join("file");
         std::fs::write(&file, b"").expect("file");
-        assert!(ensure_state_roots_exist(&[file.join("agent-harbor")], uid).is_err());
+        assert!(ensure_state_roots_exist(&[file.join("agent-harbor")], uid, None).is_err());
     }
 
     /// A daemon directory is found at a carried path or directly below it,
@@ -2131,6 +2517,144 @@ mod tests {
     fn no_home_and_no_overrides_yields_nothing() {
         assert!(paths(StatePlatform::Linux, &[]).is_empty());
         assert!(paths(StatePlatform::Windows, &[]).is_empty());
+    }
+
+    /// The account's own set lies under its own home whatever `HOME`, the
+    /// XDG directories and `AH_USER_CONFIG_LOCATION` say, and keeps the
+    /// variables that name the daemon (`AH_HOME`). Fails if a relocating
+    /// variable moves the account's credential keys away from its home, or
+    /// if a `HOME` that is the account's own, with its XDG directories
+    /// elsewhere, leaves the defaults under it unhidden.
+    ///
+    /// @tag unit
+    #[test]
+    fn the_account_set_lies_under_the_passwd_home_whatever_the_environment_says() {
+        let env = env_of(&[
+            ("HOME", "/elsewhere"),
+            ("XDG_CONFIG_HOME", "/elsewhere/config"),
+            ("XDG_STATE_HOME", "/elsewhere/state"),
+            ("XDG_DATA_HOME", "/elsewhere/data"),
+            ("AH_USER_CONFIG_LOCATION", "/elsewhere/ah.toml"),
+            ("AH_HOME", "/daemon/ah-home"),
+        ]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let set = agent_harbor_sensitive_paths_on_host(
+            StatePlatform::Linux,
+            &env_with_home(&lookup, Path::new("/account")),
+        );
+        for expected in [
+            "/account/.config/agent-harbor/credentials/keys",
+            "/account/.config/agent-harbor/credentials/vault",
+            "/account/.config/agent-harbor/keys",
+            "/account/.local/state/agent-harbor/daemon.sqlite",
+            "/account/.local/share/agent-harbor/daemon.sqlite",
+            "/daemon/ah-home/credentials/keys",
+        ] {
+            assert!(
+                set.contains(&PathBuf::from(expected)),
+                "{expected} missing: {set:?}"
+            );
+        }
+        assert!(
+            !set.iter().any(|p| p.starts_with("/elsewhere")),
+            "the relocating variables must not move the account's set: {set:?}"
+        );
+
+        let host = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::Linux,
+            &lookup,
+            Some(Path::new("/account")),
+        );
+        for expected in [
+            "/account/.config/agent-harbor/credentials/keys",
+            "/elsewhere/config/agent-harbor/credentials/keys",
+        ] {
+            assert!(
+                host.contains(&PathBuf::from(expected)),
+                "the host set holds both the environment's and the account's: {expected} missing"
+            );
+        }
+
+        let roots = linux_state_roots_to_hide_with_account(
+            &|key| env.get(key).cloned(),
+            None,
+            Some(Path::new("/account")),
+        );
+        for expected in [
+            "/account/.local/state/agent-harbor",
+            "/account/.local/share/agent-harbor",
+            "/elsewhere/state/agent-harbor",
+            "/elsewhere/data/agent-harbor",
+            "/daemon/ah-home",
+        ] {
+            assert!(
+                roots.contains(&PathBuf::from(expected)),
+                "the roots hidden whole hold the account's and the environment's: {expected} \
+                 missing from {roots:?}"
+            );
+        }
+
+        let protected = agent_harbor_protected_config_with_account(
+            StatePlatform::Linux,
+            &|key| env.get(key).cloned(),
+            None,
+            None,
+            Some(Path::new("/account")),
+        );
+        for expected in [
+            "/account/.config/agent-harbor",
+            "/elsewhere/config/agent-harbor",
+        ] {
+            assert!(
+                protected.config_dirs.contains(&PathBuf::from(expected)),
+                "the read-only set holds the account's and the environment's: {expected} \
+                 missing from {protected:?}"
+            );
+        }
+        assert!(
+            protected.config_files.contains(&PathBuf::from("/elsewhere/ah.toml")),
+            "the environment's own user file stays protected: {protected:?}"
+        );
+
+        // `HOME` is the account's own, its XDG directories lie elsewhere:
+        // the defaults under the home are hidden and created all the same.
+        let own = env_of(&[
+            ("HOME", "/account"),
+            ("XDG_CONFIG_HOME", "/elsewhere/config"),
+            ("XDG_STATE_HOME", "/elsewhere/state"),
+            ("XDG_DATA_HOME", "/elsewhere/data"),
+        ]);
+        let own_lookup = |key: &str| own.get(key).cloned();
+        let own_set = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::Linux,
+            &own_lookup,
+            Some(Path::new("/account")),
+        );
+        let own_roots =
+            linux_state_roots_to_hide_with_account(&own_lookup, None, Some(Path::new("/account")));
+        let own_protected = agent_harbor_protected_config_with_account(
+            StatePlatform::Linux,
+            &own_lookup,
+            None,
+            None,
+            Some(Path::new("/account")),
+        );
+        assert!(
+            own_set.contains(&PathBuf::from(
+                "/account/.config/agent-harbor/credentials/keys"
+            )),
+            "with HOME the account's own, its keys are missing: {own_set:?}"
+        );
+        assert!(
+            own_roots.contains(&PathBuf::from("/account/.local/state/agent-harbor")),
+            "with HOME the account's own, its state root is missing: {own_roots:?}"
+        );
+        assert!(
+            own_protected
+                .config_dirs
+                .contains(&PathBuf::from("/account/.config/agent-harbor")),
+            "with HOME the account's own, its configuration is missing: {own_protected:?}"
+        );
     }
 
     #[test]
@@ -2396,6 +2920,618 @@ mod tests {
         }
     }
 
+    /// The account's own configuration under a passwd home at `home`: a
+    /// directory and a file, as a launch protects them.
+    fn account_config(home: &Path) -> AgentHarborProtectedConfig {
+        AgentHarborProtectedConfig {
+            config_dirs: vec![home.join(".config").join(APP_DIR_NAME)],
+            config_files: vec![home.join(".ah").join("config.toml")],
+            daemon_step_up_factors: None,
+        }
+    }
+
+    /// The effective UID of the tests.
+    #[cfg(unix)]
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Whether the tests may write `dir` (`access(2)`).
+    #[cfg(unix)]
+    fn may_write(dir: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a valid NUL-terminated string for the call.
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    }
+
+    /// The owner's UID of `dir`.
+    #[cfg(unix)]
+    fn owner(dir: &Path) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(dir).ok().map(|meta| meta.uid())
+    }
+
+    /// Whether `dir` lies on a read-only file system.
+    #[cfg(unix)]
+    fn on_a_read_only_file_system(dir: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return true;
+        };
+        // SAFETY: a zeroed statvfs is a valid out-parameter.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is NUL-terminated; `stat` is valid for writes.
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+            return true;
+        }
+        stat.f_flag & libc::ST_RDONLY != 0
+    }
+
+    /// `/`, when another user owns it, the tests may not write it, and it is
+    /// not on a read-only file system (where creating fails with `EROFS`
+    /// first): a place where only another user can create a home, as a
+    /// service account's `/nonexistent` lies. Nothing is ever created in it.
+    #[cfg(unix)]
+    fn place_of_another_owner() -> Option<PathBuf> {
+        let root = PathBuf::from("/");
+        (owner(&root).is_some_and(|uid| uid != euid())
+            && !may_write(&root)
+            && !on_a_read_only_file_system(&root))
+        .then_some(root)
+    }
+
+    /// `dir` at mode 0500 (nothing can be created in it), back to 0700 when
+    /// dropped so it can be removed.
+    #[cfg(unix)]
+    struct Unwritable<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl<'a> Unwritable<'a> {
+        fn new(dir: &'a Path) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+            Self(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unwritable<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    /// The state root under a passwd home at `home`.
+    fn account_state_root(home: &Path) -> PathBuf {
+        home.join(".local").join("state").join(APP_DIR_NAME)
+    }
+
+    /// A passwd home of another account, missing in a place only that
+    /// account may write (a service account's `/nonexistent`; here a fresh
+    /// name in `/`): the launch is not refused, the configuration paths and
+    /// the state root under it are skipped with the reason the launcher
+    /// warns with, and nothing is created.
+    ///
+    /// Falsifying mutations: no configuration path is skipped (fault L1); no
+    /// state root under the home is skipped (fault S1).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_home_of_another_account_is_skipped_with_a_warning() {
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let home = place.join(format!("ah-test-missing-home-{}", std::process::id()));
+        if home.exists() {
+            ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+        }
+        let set = account_config(&home);
+        let skipped = set
+            .ensure_exist_for_launch(Some(&home), euid())
+            .expect("a missing home the launcher cannot make must not refuse the launch");
+        let paths: Vec<&Path> = skipped.iter().map(|s| s.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![set.config_dirs[0].as_path(), set.config_files[0].as_path()],
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.iter().all(|s| s.reason.contains("belongs to UID")),
+            "the warning names the other account: {skipped:?}"
+        );
+        let root = account_state_root(&home);
+        let skipped_roots =
+            ensure_state_roots_exist(std::slice::from_ref(&root), euid(), Some(&home))
+                .expect("a state root the launcher cannot make must not refuse the launch");
+        assert_eq!(skipped_roots.len(), 1, "{skipped_roots:?}");
+        assert!(
+            skipped_roots[0].reason.contains("belongs to UID"),
+            "{skipped_roots:?}"
+        );
+        assert!(!home.exists(), "the missing home must not be created");
+    }
+
+    /// An existing passwd home of another owner (`/var/empty`; here a
+    /// folder of root's directly below `/`, such as `/usr`): what is missing
+    /// there is skipped, and what exists is left as it is, not skipped, so it
+    /// is protected as before.
+    ///
+    /// Falsifying mutation: the owner is checked before creating, as the
+    /// environment's state roots are, so an existing path is skipped too
+    /// (fault L8).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_passwd_home_of_another_owner_keeps_what_exists() {
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let Some(home) = ["usr", "etc", "var"].iter().map(|name| place.join(name)).find(|dir| {
+            std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+                && owner(dir).is_some_and(|uid| uid != euid())
+                && !may_write(dir)
+        }) else {
+            ci_skip_tracker::skip_void!("no folder of another owner directly below `/`");
+        };
+        let Some(existing) = std::fs::read_dir(&home).ok().and_then(|entries| {
+            entries.filter_map(Result::ok).map(|entry| entry.path()).find(|dir| {
+                std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+            })
+        }) else {
+            ci_skip_tracker::skip_void!("the folder of another owner holds no folder");
+        };
+        let missing = home.join(format!(".ah-test-{}", std::process::id())).join(APP_DIR_NAME);
+        if missing.parent().is_some_and(Path::exists) {
+            ci_skip_tracker::skip_void!("the fixture name exists");
+        }
+        let set = AgentHarborProtectedConfig {
+            config_dirs: vec![existing.clone(), missing.clone()],
+            ..AgentHarborProtectedConfig::default()
+        };
+        let skipped = set
+            .ensure_exist_for_launch(Some(&home), euid())
+            .expect("a home of another owner must not refuse the launch");
+        let paths: Vec<&Path> = skipped.iter().map(|s| s.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![missing.as_path()],
+            "only the missing path is skipped, never an existing one: {skipped:?}"
+        );
+        assert!(existing.is_dir(), "what exists is left as it is");
+    }
+
+    /// A missing passwd home in a directory of another owner that the
+    /// launcher may write (one under `/tmp`) is created, not skipped: the
+    /// workload could create it there. So are its state root and its
+    /// configuration paths.
+    ///
+    /// Falsifying mutations: the owner is checked before creating the
+    /// configuration paths (fault L5); state roots under the home take the
+    /// environment's rule again, which checks the owner first (fault S2).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_home_where_the_launcher_may_write_is_created() {
+        let Some(place) = [PathBuf::from("/tmp"), std::env::temp_dir()]
+            .into_iter()
+            .find(|dir| owner(dir).is_some_and(|uid| uid != euid()) && may_write(dir))
+        else {
+            ci_skip_tracker::skip_void!("no temporary directory of another owner is writable");
+        };
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("ah-test-home-")
+            .tempdir_in(&place)
+            .expect("tempdir");
+        // Two fixture homes, both missing, their place another owner's: one
+        // for the configuration paths, one for the state root, so that
+        // neither finds a home the other made.
+        let name = scratch.path().file_name().expect("name").to_string_lossy();
+        let home = place.join(format!("{name}-config"));
+        let state_home = place.join(format!("{name}-state"));
+        let _remove = (Remove(home.clone()), Remove(state_home.clone()));
+        let set = account_config(&home);
+        let skipped = set.ensure_exist_for_launch(Some(&home), euid()).expect("ensure");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(set.config_dirs[0].is_dir(), "the directory must be created");
+        assert!(set.config_files[0].is_file(), "the file must be created");
+        let root = account_state_root(&state_home);
+        let skipped_roots =
+            ensure_state_roots_exist(std::slice::from_ref(&root), euid(), Some(&state_home))
+                .expect("ensure roots");
+        assert!(
+            skipped_roots.is_empty(),
+            "a state root the workload could create must be created: {skipped_roots:?}"
+        );
+        assert!(root.is_dir(), "the state root must be created");
+    }
+
+    /// A passwd home the account owns but may not write now (mode 0500)
+    /// refuses the launch, for its configuration paths and for its state
+    /// root alike: its owner, and so the workload, may make it writable with
+    /// `chmod` and create the path itself.
+    ///
+    /// A temporary folder can always be moved aside, which refuses as well;
+    /// so the account's own folder that nobody can move is shown with `/`,
+    /// the account simulated as its owner, as
+    /// `ensure_state_roots_exist_skips_roots_it_may_not_create` simulates
+    /// owners.
+    ///
+    /// Falsifying mutations: every `EACCES` is skipped, whoever owns the
+    /// folder (fault L4); state roots under the home take the environment's
+    /// rule again, which skips every `EACCES` (fault S2).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn an_own_home_with_0500_is_refused() {
+        if euid() == 0 {
+            ci_skip_tracker::skip_void!("root may create anywhere, so no mode refuses it");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("me");
+        std::fs::create_dir(&home).expect("mkdir");
+        let set = account_config(&home);
+        let _unwritable = Unwritable::new(&home);
+        let error = set
+            .ensure_exist_for_launch(Some(&home), euid())
+            .expect_err("a home of the launcher's own must refuse the launch");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        let error = ensure_state_roots_exist(&[account_state_root(&home)], euid(), Some(&home))
+            .expect_err("a state root in a home of the launcher's own must refuse the launch");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let Some(owner_of_place) = owner(&place) else {
+            ci_skip_tracker::skip_void!("`/` has no owner to read");
+        };
+        let own_home = place.join(format!("ah-test-own-home-{}", std::process::id()));
+        if own_home.exists() {
+            ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+        }
+        let error = account_config(&own_home)
+            .ensure_exist_for_launch(Some(&own_home), owner_of_place)
+            .expect_err("a folder of the account's own that nobody can move aside must refuse");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+    }
+
+    /// A file of the account's own where a folder must be, or a link of its
+    /// own on the way, refuses the launch, for the configuration paths and
+    /// for the state root alike: the workload could remove either and
+    /// create the path. The link here leads to `/`, where creating fails
+    /// with `EACCES` under a folder of another account, which must not count
+    /// through the link.
+    ///
+    /// Falsifying mutations: every failure under the home is skipped, for
+    /// the configuration paths (fault L2) and the state roots (fault S3);
+    /// links are followed and nothing is checked for being movable (fault
+    /// K1). (A link alone, with the move-aside check kept, still refuses:
+    /// every link a test can make lies in a folder the account may write.)
+    /// The refusal names the path (fault L10: it does not).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_file_or_link_of_its_own_in_the_way_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("me");
+        std::fs::create_dir(&home).expect("mkdir");
+        std::fs::write(home.join(".config"), b"").expect("a file where a folder must be");
+        std::fs::write(home.join(".local"), b"").expect("a file where a folder must be");
+        let refused = account_config(&home)
+            .ensure_exist_for_launch(Some(&home), euid())
+            .expect_err("a file where a directory must be must refuse the launch");
+        assert!(
+            refused.to_string().contains(&home.join(".config").display().to_string()),
+            "the refusal names the path: {refused}"
+        );
+        let refused = ensure_state_roots_exist(&[account_state_root(&home)], euid(), Some(&home))
+            .expect_err("a file on the way to a state root must refuse the launch");
+        assert!(
+            refused.to_string().contains(&home.join(".local").display().to_string()),
+            "the refusal names the root: {refused}"
+        );
+
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let linked = dir.path().join("linked");
+        std::fs::create_dir(&linked).expect("mkdir");
+        std::os::unix::fs::symlink(&place, linked.join(".config")).expect("link");
+        std::os::unix::fs::symlink(&place, linked.join(".local")).expect("link");
+        let config = AgentHarborProtectedConfig {
+            config_dirs: vec![
+                linked.join(".config").join(format!("ah-test-{}", std::process::id())),
+            ],
+            ..AgentHarborProtectedConfig::default()
+        };
+        if config.config_dirs[0].exists() {
+            ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+        }
+        let error = config
+            .ensure_exist_for_launch(Some(&linked), euid())
+            .expect_err("a link of the account's own on the way must refuse the launch");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        let root = linked.join(".local").join(format!("ah-test-{}", std::process::id()));
+        ensure_state_roots_exist(&[root], euid(), Some(&linked))
+            .expect_err("a link of the account's own on the way to a state root must refuse");
+    }
+
+    /// A folder of another account that the account could move aside (its
+    /// parent is writable to the account) refuses the launch: the workload
+    /// could rename it and create the path in a folder of its own. The other
+    /// account is simulated by passing a UID this process does not have, as
+    /// `ensure_state_roots_exist_skips_roots_it_may_not_create` does. (A
+    /// temporary folder always has a parent the account may write, so the
+    /// skip itself is shown by the tests that use `/`.)
+    ///
+    /// Falsifying mutation: the parent is not looked at (fault K2).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_another_account_the_account_may_move_aside_is_refused() {
+        if euid() == 0 {
+            ci_skip_tracker::skip_void!("root may create anywhere, so no mode refuses it");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("homes");
+        let home = parent.join("svc");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let other = euid().wrapping_add(1);
+        let set = account_config(&home);
+        let _home_unwritable = Unwritable::new(&home);
+        let error = set
+            .ensure_exist_for_launch(Some(&home), other)
+            .expect_err("a folder the account may move aside must refuse the launch");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+    }
+
+    /// Links in a row are followed one by one: with `a` -> `b` -> `c`, the
+    /// walk of `a/x` passes `b/x`, where the middle link `b` could be
+    /// replaced, as well as `a/x` and the real `c/x`; a relative target with
+    /// `..` (a GNU Stow layout) is placed by the folder above the link; a
+    /// loop, and a `..` after a part of the target itself, refuse.
+    ///
+    /// Falsifying mutation: only the path as written and the real path are
+    /// walked, as before (fault K3). Whether the launch then skips depends on
+    /// who may write the middle link's folder, which a test without root
+    /// cannot arrange: covered by reading.
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_row_are_walked_one_by_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(tmp.path()).expect("canonical");
+        std::fs::create_dir_all(base.join("c").join("x")).expect("dir");
+        std::os::unix::fs::symlink(base.join("c"), base.join("b")).expect("link");
+        std::os::unix::fs::symlink("b", base.join("a")).expect("link");
+        let walked = paths_along_links(&base.join("a").join("x")).expect("a plain row of links");
+        assert_eq!(
+            walked,
+            vec![
+                base.join("a").join("x"),
+                base.join("b").join("x"),
+                base.join("c").join("x"),
+            ],
+            "every link of the row is walked"
+        );
+
+        std::fs::create_dir_all(base.join("stow").join("pkg")).expect("dir");
+        std::fs::create_dir(base.join("home")).expect("dir");
+        std::os::unix::fs::symlink("../stow/pkg", base.join("home").join("pkg")).expect("link");
+        assert_eq!(
+            paths_along_links(&base.join("home").join("pkg")),
+            Some(vec![
+                base.join("home").join("pkg"),
+                base.join("stow").join("pkg")
+            ]),
+            "a leading `..` goes up through the folder above the link"
+        );
+
+        std::os::unix::fs::symlink("b/../c", base.join("up")).expect("link");
+        assert_eq!(
+            paths_along_links(&base.join("up")),
+            None,
+            "a `..` after a part of the target refuses"
+        );
+        std::os::unix::fs::symlink("loop", base.join("loop")).expect("link");
+        assert_eq!(
+            paths_along_links(&base.join("loop").join("x")),
+            None,
+            "a loop refuses"
+        );
+    }
+
+    /// A read-only file system under a folder nobody can move aside is a
+    /// reason to skip, whoever owns the folder; the same failure under a
+    /// folder the account may move aside is not.
+    ///
+    /// Falsifying mutation: `EROFS` is never a reason (fault R1).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_system_is_a_reason_to_skip() {
+        let erofs = std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem);
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            unwritable_to_the_account(&dir.path().join("x"), &erofs, euid()),
+            None,
+            "a folder the account may move aside is no reason"
+        );
+        // `/` has no parent, so nothing can move it aside; nothing is created.
+        let missing = Path::new("/").join(format!("ah-test-ro-{}", std::process::id()));
+        let reason = unwritable_to_the_account(&missing.join("x"), &erofs, euid());
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("read-only")),
+            "a read-only file system under `/` must be a reason: {reason:?}"
+        );
+    }
+
+    /// Control: under a passwd home the launcher may write, every path is
+    /// created, as [`AgentHarborProtectedConfig::ensure_exist`] creates it,
+    /// and so is the state root; nothing is skipped.
+    ///
+    /// Falsifying mutations: the configuration folders are not created
+    /// (fault L7); a state root under the home is not created (fault S5).
+    ///
+    /// @tag unit
+    #[test]
+    fn a_writable_passwd_home_gets_its_paths_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("me");
+        std::fs::create_dir(&home).expect("mkdir");
+        let factors = home
+            .join(".local")
+            .join("share")
+            .join(APP_DIR_NAME)
+            .join(STEP_UP_FACTORS_FILE_NAME);
+        let set = AgentHarborProtectedConfig {
+            daemon_step_up_factors: Some(factors.clone()),
+            ..account_config(&home)
+        };
+        #[cfg(unix)]
+        let uid = euid();
+        #[cfg(not(unix))]
+        let uid = 0;
+        let skipped = set.ensure_exist_for_launch(Some(&home), uid).expect("ensure");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(
+            set.config_dirs[0].is_dir(),
+            "the configuration directory must be created"
+        );
+        assert!(
+            set.config_files[0].is_file(),
+            "the configuration file must be created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&factors).ok().as_deref(),
+            Some(EMPTY_STEP_UP_FACTORS),
+            "the step-up factor file must be created as the empty store"
+        );
+        let root = account_state_root(&home);
+        let skipped_roots =
+            ensure_state_roots_exist(std::slice::from_ref(&root), uid, Some(&home)).expect("roots");
+        assert!(skipped_roots.is_empty(), "{skipped_roots:?}");
+        assert!(root.is_dir(), "the state root must be created");
+    }
+
+    /// A passwd home of `/` (some system and dynamic accounts) bounds
+    /// nothing, so nothing is skipped for it: a place of another owner still
+    /// refuses the launch.
+    ///
+    /// Falsifying mutation: a passwd home of `/` bounds every path (fault H1).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn a_passwd_home_of_slash_skips_nothing() {
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let missing =
+            place.join(format!("ah-test-slash-{}", std::process::id())).join(APP_DIR_NAME);
+        if missing.parent().is_some_and(Path::exists) {
+            ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+        }
+        let error = AgentHarborProtectedConfig {
+            config_dirs: vec![missing.clone()],
+            ..AgentHarborProtectedConfig::default()
+        }
+        .ensure_exist_for_launch(Some(&place), euid())
+        .expect_err("a passwd home of `/` must not skip a path");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+    }
+
+    /// Only paths under the passwd home take the rule: a place of another
+    /// owner outside the home still refuses a configuration path, as with
+    /// [`AgentHarborProtectedConfig::ensure_exist`], and a state root outside
+    /// the home (the environment's) keeps its own rule, which skips a folder
+    /// of the account's own that is not writable.
+    ///
+    /// Falsifying mutations: a configuration path of another owner's place
+    /// is skipped wherever it is (fault L3); every state root takes the
+    /// passwd home's rule (fault S6).
+    ///
+    /// @tag unit
+    #[cfg(unix)]
+    #[test]
+    fn paths_outside_the_passwd_home_keep_their_rule() {
+        if euid() == 0 {
+            ci_skip_tracker::skip_void!("root may create anywhere, so no mode refuses it");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("me");
+        std::fs::create_dir(&home).expect("mkdir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("mkdir");
+        let _unwritable = Unwritable::new(&elsewhere);
+        let skipped =
+            ensure_state_roots_exist(&[elsewhere.join(APP_DIR_NAME)], euid(), Some(&home))
+                .expect("the environment's state root keeps its rule and is skipped");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        let Some(place) = place_of_another_owner() else {
+            ci_skip_tracker::skip_void!("`/` is the tests' own or writable to them");
+        };
+        let outside =
+            place.join(format!("ah-test-outside-{}", std::process::id())).join(APP_DIR_NAME);
+        if outside.parent().is_some_and(Path::exists) {
+            ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+        }
+        let error = AgentHarborProtectedConfig {
+            config_dirs: vec![outside],
+            ..AgentHarborProtectedConfig::default()
+        }
+        .ensure_exist_for_launch(Some(&home), euid())
+        .expect_err("a place of another owner outside the passwd home must refuse the launch");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+    }
+
     /// A launch writes nothing into another daemon's directory: with a
     /// development build's per-worktree daemon directories present beside the
     /// launch's own, `ensure_exist` creates only the launch's daemon's factor
@@ -2488,13 +3624,23 @@ mod tests {
             ("XDG_CONFIG_HOME", "/srv/svc/config"),
             ("XDG_DATA_HOME", "/srv/svc/data"),
             ("XDG_CACHE_HOME", "/srv/svc/cache"),
+            ("XDG_RUNTIME_DIR", "/run/user/990"),
+            ("AH_USER_CONFIG_LOCATION", "/srv/svc/ah.toml"),
             ("AH_HOME", "/srv/ah"),
         ]);
         let lookup = |key: &str| env.get(key).cloned();
         let view = env_with_home(&lookup, Path::new("/home/acct"));
         assert_eq!(view("HOME"), Some(OsString::from("/home/acct")));
-        for key in XDG_BASE_VARIABLES {
-            assert_eq!(view(key), None, "{key}");
+        // Named here, not taken from the lists the view goes by.
+        for key in [
+            "XDG_STATE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "AH_USER_CONFIG_LOCATION",
+        ] {
+            assert_eq!(view(key), None, "{key} must be unset in the view");
         }
         assert_eq!(view("AH_HOME"), Some(OsString::from("/srv/ah")));
     }
@@ -2564,15 +3710,29 @@ mod tests {
                 "missing {expected}: {set:?}"
             );
         }
-        // The same home twice adds nothing.
+        // The same home, with its XDG directories in their default places,
+        // adds nothing.
+        let plain = env_of(&[("HOME", "/srv/svc")]);
+        let plain_lookup = |key: &str| plain.get(key).cloned();
         let same = agent_harbor_sensitive_paths_for_homes(
             StatePlatform::Linux,
-            &lookup,
+            &plain_lookup,
             Some(Path::new("/srv/svc")),
         );
         assert_eq!(
             same,
-            agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup)
+            agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &plain_lookup)
+        );
+        // With them elsewhere, the defaults under the account's own home are
+        // covered as well: the home decides, not the XDG variables.
+        let moved = agent_harbor_sensitive_paths_for_homes(
+            StatePlatform::Linux,
+            &lookup,
+            Some(Path::new("/srv/svc")),
+        );
+        assert!(
+            moved.contains(&PathBuf::from("/srv/svc/.config/agent-harbor/keys")),
+            "{moved:?}"
         );
         let mac = agent_harbor_sensitive_paths_for_homes(
             StatePlatform::MacOs,

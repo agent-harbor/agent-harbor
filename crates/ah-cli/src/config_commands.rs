@@ -1004,9 +1004,12 @@ fn render_key_explain(
     let mut refused_pins = prov.refused_pins_for(key).peekable();
     // A key no layer set can still be worth explaining: a pin at its default
     // holds it unset, and the values that pin dropped (or a pin that was
-    // refused) are exactly what the reader is looking for.
+    // refused) are exactly what the reader is looking for. So is a key whose
+    // layers' values the policy floor did not take.
     let mut scope_refusals = prov.scope_refusals_for(key).peekable();
+    let is_set = prov.changes.contains_key(key);
     if winner.is_none()
+        && !is_set
         && pin.is_none()
         && refused_pins.peek().is_none()
         && scope_refusals.peek().is_none()
@@ -1029,6 +1032,12 @@ fn render_key_explain(
             if let Some(origin) = origin(scope) {
                 let _ = writeln!(out, "Winning layer: {origin}");
             }
+        }
+        None if is_set => {
+            let _ = writeln!(
+                out,
+                "Winning scope: (none — the policy floor decides the key)"
+            );
         }
         None => {
             let _ = writeln!(out, "Winning scope: (none — the key is unset)");
@@ -1458,6 +1467,20 @@ fn render_explain_security(
                 let _ = writeln!(out, "  requesting scope: (default)");
             }
         }
+        // Whether the layer that asked may set the key; the one whose value is in
+        // use is the introducing scope below.
+        let asked_by = prov.changes.get(*key).and_then(|history| history.last());
+        if let Some(scope) = asked_by.map(|(scope, _)| *scope).or(winner) {
+            let permitted = !is_untrusted_layer(prov, scope);
+            if permitted {
+                let _ = writeln!(out, "  scope permitted to set it: yes");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  scope permitted to set it: UNTRUSTED (repo, repo-user and an unenrolled workspace-file revision may only narrow; a relaxation is clamped)"
+                );
+            }
+        }
         match row.and_then(|row| row.effective.as_deref()) {
             Some(effective) => {
                 let _ = writeln!(out, "  constrained effective value: {}", visible(effective));
@@ -1514,15 +1537,6 @@ fn render_explain_security(
         match winner {
             Some(scope) => {
                 let _ = writeln!(out, "  introducing scope: {}", format_scope(scope));
-                let permitted = !is_untrusted_layer(prov, scope);
-                if permitted {
-                    let _ = writeln!(out, "  scope permitted to set it: yes");
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "  scope permitted to set it: UNTRUSTED (repo, repo-user and an unenrolled workspace-file revision may only narrow; a relaxation is clamped)"
-                    );
-                }
                 if scope.is_database() {
                     let _ = writeln!(out, "  database layer: {}", format_scope(scope));
                     if let Some(frag) = prov.fragment.get(*key) {
@@ -2303,6 +2317,10 @@ mod tests {
         );
         assert!(
             dotted_header.contains("introducing scope: user"),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("scope permitted to set it: UNTRUSTED"),
             "{dotted_header}"
         );
 

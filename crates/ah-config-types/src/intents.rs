@@ -52,6 +52,20 @@ impl SessionPopupFromLinks {
             Self::Ask => "ask",
         }
     }
+
+    /// The value of `intents.from-links.session-popup` in a report of the
+    /// policy floor: the default when no layer sets the key, and
+    /// [`Self::Ask`], the stricter, for anything that is not `open`.
+    pub fn after_floor(floor: &PolicyFloorReport) -> Self {
+        let Some(row) = floor.row(SecurityCriticalKey::IntentsFromLinksSessionPopup) else {
+            return Self::Open;
+        };
+        match &row.effective {
+            None if row.refusal().is_none() => Self::Open,
+            Some(SecurityValue::Text(text)) if text == "open" => Self::Open,
+            _ => Self::Ask,
+        }
+    }
 }
 
 /// `[intents.from-links]`: how links from the operating system's URL handler
@@ -140,15 +154,8 @@ pub fn resolve_intents(layers: &[IntentsLayer], enforced: &BTreeSet<String>) -> 
         history.truncate(1);
     }
     let floor = apply_policy_floor(&[KeyRequest { key, history }], SessionPolicy::UNRESTRICTED);
-    let session_popup = match floor.row(key).and_then(|row| row.effective.clone()) {
-        None => SessionPopupFromLinks::Open,
-        Some(SecurityValue::Text(text)) if text == "open" => SessionPopupFromLinks::Open,
-        // `ask`, or any value the floor did not leave as `open`: the stricter
-        // reading.
-        Some(_) => SessionPopupFromLinks::Ask,
-    };
     ResolvedIntents {
-        session_popup,
+        session_popup: SessionPopupFromLinks::after_floor(&floor),
         floor,
     }
 }
@@ -156,7 +163,7 @@ pub fn resolve_intents(layers: &[IntentsLayer], enforced: &BTreeSet<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_floor::ConfigScopeTier;
+    use crate::policy_floor::{ConfigScopeTier, Constraint};
 
     fn layer(scope: &str, tier: ConfigScopeTier, value: &str) -> IntentsLayer {
         let document =
@@ -204,6 +211,63 @@ mod tests {
         assert_eq!(
             resolve_intents(&layers, &BTreeSet::new()).session_popup,
             SessionPopupFromLinks::Ask
+        );
+    }
+
+    /// A row that is not plainly `open` is `ask`; a report without the row, or
+    /// with one that no layer set, is the default.
+    #[test]
+    fn a_report_gives_open_only_where_the_floor_leaves_it() {
+        use crate::policy_floor::{FloorRefusal, FloorRefusalKind, KeyOutcome};
+        let key = SecurityCriticalKey::IntentsFromLinksSessionPopup;
+        let refusal = FloorRefusal {
+            kind: FloorRefusalKind::ThirdPartySandboxModeForbidden,
+            key,
+            requested: String::new(),
+            scope: None,
+            required: None,
+        };
+        for (effective, constraint, expected) in [
+            (None, Constraint::Honoured, SessionPopupFromLinks::Open),
+            (
+                Some(SecurityValue::text("open")),
+                Constraint::Honoured,
+                SessionPopupFromLinks::Open,
+            ),
+            (
+                Some(SecurityValue::text("ask")),
+                Constraint::Honoured,
+                SessionPopupFromLinks::Ask,
+            ),
+            (
+                Some(SecurityValue::Bool(true)),
+                Constraint::Honoured,
+                SessionPopupFromLinks::Ask,
+            ),
+            (
+                None,
+                Constraint::Refused(refusal),
+                SessionPopupFromLinks::Ask,
+            ),
+        ] {
+            let report = PolicyFloorReport {
+                rows: vec![KeyOutcome {
+                    key,
+                    requested: None,
+                    requesting_scope: None,
+                    effective,
+                    constraint,
+                }],
+            };
+            assert_eq!(
+                SessionPopupFromLinks::after_floor(&report),
+                expected,
+                "{report:?}"
+            );
+        }
+        assert_eq!(
+            SessionPopupFromLinks::after_floor(&PolicyFloorReport::default()),
+            SessionPopupFromLinks::Open
         );
     }
 

@@ -47,6 +47,8 @@
 //!   the envelope stored on the task row ([`launch_plan`]); a session record
 //!   carries only the name of its slot.
 
+use crate::git_invocation::QUESTION_LIMIT;
+use ah_proc_contain::bounded_output::output_within;
 use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -349,10 +351,14 @@ fn worktree_roots(
     git_invocation: &crate::git_invocation::GitInvocation,
     dir: &Path,
 ) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
-    let output = git_invocation
-        .std_command(dir, &["worktree", "list", "--porcelain", "-z"])
-        .reliable_output()
-        .ok()?;
+    let question = git_invocation.std_command(dir, &["worktree", "list", "--porcelain", "-z"]);
+    let output = match output_within(question, QUESTION_LIMIT) {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(repo = %dir.display(), %error, "cannot list a repository's worktrees");
+            return None;
+        }
+    };
     if !output.status.success() {
         return None;
     }

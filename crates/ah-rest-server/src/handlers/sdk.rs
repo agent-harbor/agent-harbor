@@ -8,6 +8,7 @@ use crate::error::{ServerError, ServerResult};
 use crate::models::InternalSession;
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
+use crate::workspace_files::{Links, MILESTONE_FILE_LIMIT, MILESTONE_FILE_SUFFIX, WorkspaceFiles};
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::executor_features::RequiredFeature;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -25,14 +26,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex as AsyncMutex;
 
 const SDK_VERSION: &str = "1.0";
-const MEMORY_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
-const MEMORY_WORKSPACE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
+pub(super) const MEMORY_FILE_LIMIT_BYTES: u64 = 1024 * 1024;
+pub(super) const MEMORY_WORKSPACE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 static LOOP_STATE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     OnceLock::new();
 
@@ -2284,7 +2284,7 @@ pub async fn read_loop_state(
     ensure_sdk_task(&sdk, &task_id)?;
     let file = loop_state_path(&state, &tenant_ctx, &task_id).await?;
     let (state_json, etag) = match &file {
-        TaskStateFile::Local(path) => read_loop_state_file(path).await?,
+        TaskStateFile::Local(local) => read_local_loop_state(local).await?,
         TaskStateFile::Hosted(hosted) => {
             let (state_json, etag, _) = read_hosted_loop_state(hosted).await?;
             (state_json, etag)
@@ -2317,7 +2317,7 @@ pub async fn write_loop_state(
     let lock = loop_state_lock(file.lock_key())?;
     let _guard = lock.lock().await;
     let (current_etag, expectation) = match &file {
-        TaskStateFile::Local(path) => (read_loop_state_file(path).await?.1, None),
+        TaskStateFile::Local(local) => (read_local_loop_state(local).await?.1, None),
         TaskStateFile::Hosted(hosted) => {
             let (_, etag, expectation) = read_hosted_loop_state(hosted).await?;
             (etag, Some(expectation))
@@ -2338,9 +2338,10 @@ pub async fn write_loop_state(
     let bytes = serde_json::to_vec_pretty(&new_state)
         .map_err(|err| ServerError::BadRequest(format!("invalid loop state JSON: {err}")))?;
     match &file {
-        TaskStateFile::Local(path) => write_atomic(path, &bytes)
+        TaskStateFile::Local(local) => local
+            .write(&bytes)
             .await
-            .map_err(|err| ServerError::Internal(format!("failed to write loop-state: {err}")))?,
+            .map_err(|err| task_file_error("failed to write loop-state", &err))?,
         // Compare-and-set on the executor against what was read above, so a
         // writer on another replica in between is a `412`, never a lost update.
         TaskStateFile::Hosted(hosted) => {
@@ -2399,10 +2400,6 @@ pub struct GraphWriteResponse {
     convergence: crate::task_graph::GraphConvergence,
 }
 
-fn graph_file(workspace: &FsPath) -> PathBuf {
-    workspace.join(".ah").join("graph").join("graph.json")
-}
-
 async fn graph_path(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -2412,11 +2409,10 @@ async fn graph_path(
     if crate::hosted_workspace::served_by_executors(state) {
         return hosted_task_state_file(state, tenant_ctx, &task, GRAPH_RELATIVE_PATH).await;
     }
-    Ok(TaskStateFile::Local(graph_file(&task_workspace(
-        &state.config,
-        &task,
-        task_id,
-    )?)))
+    Ok(TaskStateFile::Local(LocalTaskStateFile::new(
+        task_workspace(&state.config, &task, task_id)?,
+        GRAPH_RELATIVE_PATH,
+    )))
 }
 
 /// The graph document of `file`, with what a compare-and-set write of it on
@@ -2428,7 +2424,7 @@ async fn read_task_graph(
     Option<ah_executor_control_proto::WorkspaceExpectation>,
 )> {
     match file {
-        TaskStateFile::Local(path) => Ok((read_graph_document(path).await?, None)),
+        TaskStateFile::Local(local) => Ok((read_graph_document(local).await?, None)),
         TaskStateFile::Hosted(hosted) => {
             let (bytes, expectation) = read_hosted_task_state(hosted).await?;
             let document = match bytes {
@@ -2450,7 +2446,7 @@ async fn write_task_graph(
     expectation: Option<ah_executor_control_proto::WorkspaceExpectation>,
 ) -> ServerResult<()> {
     match file {
-        TaskStateFile::Local(path) => write_graph_document(path, document).await,
+        TaskStateFile::Local(local) => write_graph_document(local, document).await,
         TaskStateFile::Hosted(hosted) => {
             let bytes = serde_json::to_vec_pretty(document).map_err(|err| {
                 ServerError::Internal(format!("failed to serialize task graph: {err}"))
@@ -2485,29 +2481,29 @@ fn graph_etag(graph: &crate::task_graph::TaskGraph) -> ServerResult<String> {
     Ok(etag_for_bytes(&bytes))
 }
 
-async fn read_graph_document(path: &FsPath) -> ServerResult<crate::task_graph::GraphDocument> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(err) => {
-            return Err(ServerError::Internal(format!(
-                "failed to read task graph: {err}"
-            )));
-        }
+async fn read_graph_document(
+    file: &LocalTaskStateFile,
+) -> ServerResult<crate::task_graph::GraphDocument> {
+    let bytes = file
+        .read()
+        .await
+        .map_err(|err| task_file_error("failed to read task graph", &err))?;
+    let Some(bytes) = bytes else {
+        return Ok(Default::default());
     };
     serde_json::from_slice(&bytes)
         .map_err(|err| ServerError::Internal(format!("stored task graph is unreadable: {err}")))
 }
 
 async fn write_graph_document(
-    path: &FsPath,
+    file: &LocalTaskStateFile,
     document: &crate::task_graph::GraphDocument,
 ) -> ServerResult<()> {
     let bytes = serde_json::to_vec_pretty(document)
         .map_err(|err| ServerError::Internal(format!("failed to serialize task graph: {err}")))?;
-    write_atomic(path, &bytes)
+    file.write(&bytes)
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to write task graph: {err}")))
+        .map_err(|err| task_file_error("failed to write task graph", &err))
 }
 
 fn graph_rejection(rejection: crate::task_graph::GraphRejection) -> Response {
@@ -2953,14 +2949,14 @@ pub async fn read_memory(
             size,
         }));
     }
-    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
-    let content = tokio::fs::read_to_string(&path).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ServerError::NotFound(format!("memory file '{filename}' not found"))
-        } else {
-            ServerError::Internal(format!("failed to read memory file: {err}"))
-        }
-    })?;
+    let file = local_memory_file(&state, &tenant_ctx, &task_id, &filename).await?;
+    let content = file
+        .read()
+        .await
+        .map_err(|err| task_file_error("failed to read memory file", &err))?
+        .ok_or_else(|| ServerError::NotFound(format!("memory file '{filename}' not found")))?;
+    let content = String::from_utf8(content)
+        .map_err(|err| ServerError::Internal(format!("failed to read memory file: {err}")))?;
     let size = content.len() as u64;
     Ok(Json(MemoryFileResponse {
         filename,
@@ -2998,11 +2994,11 @@ pub async fn write_memory(
             content: None,
         }));
     }
-    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
-    enforce_memory_size(&path, request.content.as_bytes()).await?;
-    write_atomic(&path, request.content.as_bytes())
+    let file = local_memory_file(&state, &tenant_ctx, &task_id, &filename).await?;
+    enforce_memory_size(&file.workspace, &filename, request.content.len() as u64).await?;
+    file.write(request.content.as_bytes())
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to write memory file: {err}")))?;
+        .map_err(|err| task_file_error("failed to write memory file", &err))?;
     Ok(Json(MemoryFileResponse {
         filename,
         size: request.content.len() as u64,
@@ -3054,13 +3050,14 @@ pub async fn append_memory(
             content: None,
         }));
     }
-    let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
-    let mut bytes = tokio::fs::read(&path).await.unwrap_or_default();
+    let file = local_memory_file(&state, &tenant_ctx, &task_id, &filename).await?;
+    // Only a file that is not there is an empty one: what cannot be read is not
+    // replaced.
+    let failed = |err: std::io::Error| task_file_error("failed to append memory file", &err);
+    let mut bytes = file.read().await.map_err(failed)?.unwrap_or_default();
     bytes.extend_from_slice(request.entry.as_bytes());
-    enforce_memory_size(&path, &bytes).await?;
-    write_atomic(&path, &bytes)
-        .await
-        .map_err(|err| ServerError::Internal(format!("failed to append memory file: {err}")))?;
+    enforce_memory_size(&file.workspace, &filename, bytes.len() as u64).await?;
+    file.write(&bytes).await.map_err(failed)?;
     Ok(Json(MemoryFileResponse {
         filename,
         size: bytes.len() as u64,
@@ -3126,39 +3123,36 @@ pub async fn search_memory(
         }
         return Ok(Json(rank_memory_matches(results, request.limit)));
     }
-    let memory_dir = memory_dir(&state, &tenant_ctx, &task_id).await?;
+    let task = task_record(&state, &tenant_ctx, &task_id).await?;
+    let workspace = task_workspace(&state.config, &task, &task_id)?;
+    let results = search_memory_files(workspace, query, query_len)
+        .await
+        .map_err(|err| task_file_error("failed to read memory directory", &err))?;
 
-    // Scanning the memory directory and reading every file is multi-step
-    // blocking fs I/O. Run it on a blocking thread so the async worker is not
-    // stalled.
-    let results = tokio::task::spawn_blocking(move || {
+    Ok(Json(rank_memory_matches(results, request.limit)))
+}
+
+/// The memory files of the workspace that hold `query`, which is lower case.
+/// A file that cannot be read, or is over the file limit, is passed over.
+async fn search_memory_files(
+    workspace: PathBuf,
+    query: String,
+    query_len: usize,
+) -> std::io::Result<Vec<MemorySearchMatch>> {
+    crate::workspace_files::blocking(move || {
         let mut results = Vec::new();
-        let entries = match std::fs::read_dir(&memory_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
-            }
-            Err(err) => {
-                return Err(ServerError::Internal(format!(
-                    "failed to read memory directory: {err}"
-                )));
-            }
-        };
-
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                ServerError::Internal(format!("failed to read memory directory entry: {err}"))
-            })?;
-            let path = entry.path();
-            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+        for (filename, _) in list_memory_files(&workspace)? {
+            let Some(filename) = filename.to_str().filter(|name| is_valid_memory_filename(name))
+            else {
                 continue;
             };
-            if !path.is_file() || !is_valid_memory_filename(filename) {
-                continue;
-            }
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            let lower = content.to_lowercase();
-            let Some(idx) = lower.find(&query) else {
+            let content = LocalTaskStateFile::memory(workspace.clone(), filename)
+                .read_blocking()
+                .ok()
+                .flatten()
+                .and_then(|content| String::from_utf8(content).ok())
+                .unwrap_or_default();
+            let Some(idx) = content.to_lowercase().find(&query) else {
                 continue;
             };
             results.push(MemorySearchMatch {
@@ -3167,12 +3161,9 @@ pub async fn search_memory(
                 score: 1.0,
             });
         }
-        Ok::<_, ServerError>(results)
+        Ok(results)
     })
     .await
-    .map_err(|err| ServerError::Internal(format!("memory search task failed: {err}")))??;
-
-    Ok(Json(rank_memory_matches(results, request.limit)))
 }
 
 /// Order memory-search matches best first (filename breaks ties) and keep the
@@ -4389,16 +4380,12 @@ pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
     }
 }
 
-fn loop_state_file(workspace: &FsPath) -> PathBuf {
-    workspace.join(".ah").join("loop-state").join("loop-state.json")
-}
-
 /// The loop state, relative to the task's workspace.
 const LOOP_STATE_RELATIVE_PATH: &str = ".ah/loop-state/loop-state.json";
 /// The task graph, relative to the task's workspace.
 const GRAPH_RELATIVE_PATH: &str = ".ah/graph/graph.json";
 /// The memory directory, relative to the task's workspace.
-const MEMORY_RELATIVE_DIRECTORY: &str = ".ah/memory";
+pub(super) const MEMORY_RELATIVE_DIRECTORY: &str = ".ah/memory";
 
 /// Where one of a task's `.ah/` files is.
 ///
@@ -4409,9 +4396,83 @@ const MEMORY_RELATIVE_DIRECTORY: &str = ".ah/memory";
 /// own filesystem"); the server never touches a path of its own for it.
 enum TaskStateFile {
     /// On this server's disk.
-    Local(PathBuf),
+    Local(LocalTaskStateFile),
     /// In the task's workspace on its executor.
     Hosted(HostedTaskStateFile),
+}
+
+/// A task-state file on this server's disk. It is reached without following a
+/// link and used only as a regular file ([`WorkspaceFiles`]): sessions write in
+/// the workspace too.
+#[derive(Clone)]
+struct LocalTaskStateFile {
+    workspace: PathBuf,
+    /// Relative to the workspace (below `.ah/`).
+    relative: PathBuf,
+    /// The most bytes it may have.
+    limit: u64,
+    lock_key: PathBuf,
+}
+
+impl LocalTaskStateFile {
+    /// The loop state or the task graph; the limit is the one on an executor.
+    fn new(workspace: PathBuf, relative: &str) -> Self {
+        Self {
+            lock_key: workspace.join(relative),
+            workspace,
+            relative: PathBuf::from(relative),
+            limit: ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES,
+        }
+    }
+
+    /// The memory file `filename`, a valid memory file name.
+    fn memory(workspace: PathBuf, filename: &str) -> Self {
+        Self {
+            limit: MEMORY_FILE_LIMIT_BYTES,
+            ..Self::new(workspace, &memory_relative_path(filename))
+        }
+    }
+
+    /// Its content; `None` when it does not exist.
+    async fn read(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let file = self.clone();
+        crate::workspace_files::blocking(move || file.read_blocking()).await
+    }
+
+    fn read_blocking(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let content = WorkspaceFiles::open(&self.workspace)
+            .and_then(|files| files.read(&self.relative, self.limit, Links::Refused, |_| true));
+        match content {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Replace it at once, or make it and the folders it lies in.
+    async fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.len() as u64 > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("more than {} bytes", self.limit),
+            ));
+        }
+        let (file, bytes) = (self.clone(), bytes.to_vec());
+        crate::workspace_files::blocking(move || {
+            WorkspaceFiles::open_or_make(&file.workspace)?.write(&file.relative, &bytes)
+        })
+        .await
+    }
+}
+
+/// The answer for a file of the task that could not be read or written.
+fn task_file_error(what: &str, err: &std::io::Error) -> ServerError {
+    let text = format!("{what}: {err}");
+    if err.kind() == std::io::ErrorKind::FileTooLarge {
+        ServerError::PayloadTooLarge(text)
+    } else {
+        ServerError::Internal(text)
+    }
 }
 
 /// A task-state file on the task's executor.
@@ -4429,7 +4490,7 @@ impl TaskStateFile {
     /// The key [`loop_state_lock`] serializes this file's writers by.
     fn lock_key(&self) -> &FsPath {
         match self {
-            TaskStateFile::Local(path) => path,
+            TaskStateFile::Local(local) => &local.lock_key,
             TaskStateFile::Hosted(hosted) => &hosted.lock_key,
         }
     }
@@ -4787,11 +4848,10 @@ async fn loop_state_path(
     if crate::hosted_workspace::served_by_executors(state) {
         return hosted_task_state_file(state, tenant_ctx, &task, LOOP_STATE_RELATIVE_PATH).await;
     }
-    Ok(TaskStateFile::Local(loop_state_file(&task_workspace(
-        &state.config,
-        &task,
-        task_id,
-    )?)))
+    Ok(TaskStateFile::Local(LocalTaskStateFile::new(
+        task_workspace(&state.config, &task, task_id)?,
+        LOOP_STATE_RELATIVE_PATH,
+    )))
 }
 
 /// A hosted task's loop state: the document (`{}` when absent), its ETag, and
@@ -4810,43 +4870,15 @@ async fn read_hosted_loop_state(
     Ok((state_json, etag_for_bytes(&bytes), expectation))
 }
 
-async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => b"{}".to_vec(),
-        Err(err) => {
-            return Err(ServerError::Internal(format!(
-                "failed to read loop-state: {err}"
-            )));
-        }
-    };
+async fn read_local_loop_state(file: &LocalTaskStateFile) -> ServerResult<(Value, String)> {
+    let bytes = file
+        .read()
+        .await
+        .map_err(|err| task_file_error("failed to read loop-state", &err))?
+        .unwrap_or_else(|| b"{}".to_vec());
     let state_json = serde_json::from_slice(&bytes)
         .map_err(|err| ServerError::BadRequest(format!("loop-state is not valid JSON: {err}")))?;
     Ok((state_json, etag_for_bytes(&bytes)))
-}
-
-/// Atomically replace `path` with `bytes` (temp file + rename). The multi-step
-/// blocking fs work runs on a blocking thread so the async worker is not stalled.
-pub(crate) async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
-    let path = path.to_path_buf();
-    let bytes = bytes.to_vec();
-    tokio::task::spawn_blocking(move || write_atomic_blocking(&path, &bytes))
-        .await
-        .map_err(|err| std::io::Error::other(format!("write task failed: {err}")))?
-}
-
-fn write_atomic_blocking(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp.ah-sdk-write");
-    {
-        let mut file =
-            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(tmp, path)
 }
 
 fn etag_for_bytes(bytes: &[u8]) -> String {
@@ -4878,67 +4910,69 @@ pub fn append_milestone_entry_in_workspace(
     milestone_id: &str,
     entry: &str,
 ) -> ServerResult<String> {
-    let file = find_milestone_file(workspace, milestone_id)?;
-    insert_milestone_entry(&file, milestone_id, entry)?;
-    Ok(file.strip_prefix(workspace).unwrap_or(&file).to_string_lossy().to_string())
+    let files = WorkspaceFiles::open(workspace).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => no_milestone_file(),
+        _ => ServerError::Internal(format!(
+            "failed to open workspace '{}': {err}",
+            workspace.display()
+        )),
+    })?;
+    let file = find_milestone_file(&files, milestone_id)?;
+    insert_milestone_entry(&files, &file, milestone_id, entry)?;
+    Ok(file.to_string_lossy().to_string())
 }
 
-fn find_milestone_file(workspace: &FsPath, milestone_id: &str) -> ServerResult<PathBuf> {
-    let mut candidates = Vec::new();
-    discover_milestone_files(workspace, &mut candidates, 0)?;
-    if candidates.is_empty() {
-        return Err(ServerError::NotFound(
-            "no .milestones.org file found for task".to_string(),
-        ));
-    }
-
-    for candidate in &candidates {
-        if let Ok(content) = std::fs::read_to_string(candidate) {
-            if content.contains(&format!("** {milestone_id}:")) {
-                return Ok(candidate.clone());
-            }
-        }
-    }
-    Ok(candidates.remove(0))
+fn no_milestone_file() -> ServerError {
+    ServerError::NotFound("no .milestones.org file found for task".to_string())
 }
 
-fn discover_milestone_files(
-    dir: &FsPath,
-    out: &mut Vec<PathBuf>,
-    depth: usize,
-) -> ServerResult<()> {
-    if depth > 10 || !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir).map_err(|err| {
-        ServerError::Internal(format!(
-            "failed to read milestone directory '{}': {err}",
-            dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            ServerError::Internal(format!("failed to read milestone directory entry: {err}"))
+/// The content of the milestone file `file` for an append, which takes no link:
+/// what it reads goes back into the file.
+fn read_milestone_file(files: &WorkspaceFiles, file: &FsPath) -> std::io::Result<Vec<u8>> {
+    files.read(file, MILESTONE_FILE_LIMIT, Links::Refused, |name| {
+        name.ends_with(MILESTONE_FILE_SUFFIX)
+    })
+}
+
+/// The milestone file that has `milestone_id`, else the first one, relative to
+/// the workspace. An entry is written to it, so a link is none.
+fn find_milestone_file(files: &WorkspaceFiles, milestone_id: &str) -> ServerResult<PathBuf> {
+    let found = files
+        .find(
+            Links::Refused,
+            |name| name.starts_with('.'),
+            |name| name.ends_with(MILESTONE_FILE_SUFFIX),
+        )
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to look for milestone files: {err}"))
         })?;
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with('.'))
-        {
-            continue;
-        }
-        if path.is_dir() {
-            discover_milestone_files(&path, out, depth + 1)?;
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".milestones.org"))
-        {
-            out.push(path);
+    let heading = format!("** {milestone_id}:");
+    let mut first = None;
+    let mut unread = None;
+    for candidate in &found.files {
+        match read_milestone_file(files, candidate) {
+            Ok(content) => {
+                let named = String::from_utf8_lossy(&content).contains(&heading);
+                if named {
+                    return Ok(candidate.clone());
+                }
+                first = first.or(Some(candidate));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => unread = unread.or(Some((candidate, err))),
         }
     }
-    out.sort();
-    Ok(())
+    // The milestone can be in what was not read: then no other file gets it.
+    if let Some((candidate, err)) = unread {
+        let what = format!("failed to read milestone file '{}'", candidate.display());
+        return Err(task_file_error(&what, &err));
+    }
+    if !found.complete {
+        return Err(ServerError::Internal(format!(
+            "no milestone file read has '{milestone_id}', and not every folder could be read"
+        )));
+    }
+    first.cloned().ok_or_else(no_milestone_file)
 }
 
 fn format_milestone_entry(request: &AppendMilestoneEntryRequest) -> ServerResult<String> {
@@ -4954,13 +4988,30 @@ fn format_milestone_entry(request: &AppendMilestoneEntryRequest) -> ServerResult
     ))
 }
 
-fn insert_milestone_entry(file: &FsPath, milestone_id: &str, entry: &str) -> ServerResult<()> {
-    let content = std::fs::read_to_string(file).map_err(|err| {
-        ServerError::Internal(format!(
-            "failed to read milestone file '{}': {err}",
+fn insert_milestone_entry(
+    files: &WorkspaceFiles,
+    file: &FsPath,
+    milestone_id: &str,
+    entry: &str,
+) -> ServerResult<()> {
+    let too_large = || {
+        ServerError::PayloadTooLarge(format!(
+            "milestone file '{}' would be over the limit of {MILESTONE_FILE_LIMIT} bytes",
             file.display()
         ))
-    })?;
+    };
+    let content = read_milestone_file(files, file)
+        .and_then(|content| {
+            String::from_utf8(content)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::FileTooLarge => too_large(),
+            _ => ServerError::Internal(format!(
+                "failed to read milestone file '{}': {err}",
+                file.display()
+            )),
+        })?;
     let heading = format!("** {milestone_id}:");
     let new_content = if let Some(start) = content.find(&heading) {
         let after_heading = start + heading.len();
@@ -4981,21 +5032,15 @@ fn insert_milestone_entry(file: &FsPath, milestone_id: &str, entry: &str) -> Ser
         output.push_str(entry);
         output
     };
-    write_atomic_blocking(file, new_content.as_bytes()).map_err(|err| {
+    if new_content.len() as u64 > MILESTONE_FILE_LIMIT {
+        return Err(too_large());
+    }
+    files.write(file, new_content.as_bytes()).map_err(|err| {
         ServerError::Internal(format!(
             "failed to append milestone entry to '{}': {err}",
             file.display()
         ))
     })
-}
-
-async fn memory_dir(
-    state: &AppState,
-    tenant_ctx: &TenantContext,
-    task_id: &str,
-) -> ServerResult<PathBuf> {
-    let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(task_workspace(&state.config, &task, task_id)?.join(".ah").join("memory"))
 }
 
 /// The task's workspace on its executor, for its memory files (a hosted
@@ -5054,14 +5099,17 @@ async fn enforce_hosted_memory_size(
     Ok(())
 }
 
-async fn memory_file_path(
+/// The memory file `filename` of the task on this server's disk.
+async fn local_memory_file(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
     filename: &str,
-) -> ServerResult<PathBuf> {
+) -> ServerResult<LocalTaskStateFile> {
     validate_memory_filename(filename)?;
-    Ok(memory_dir(state, tenant_ctx, task_id).await?.join(filename))
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    let workspace = task_workspace(&state.config, &task, task_id)?;
+    Ok(LocalTaskStateFile::memory(workspace, filename))
 }
 
 fn validate_memory_filename(filename: &str) -> ServerResult<()> {
@@ -5090,25 +5138,29 @@ fn is_valid_memory_filename(filename: &str) -> bool {
     chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-async fn enforce_memory_size(path: &FsPath, bytes: &[u8]) -> ServerResult<()> {
-    if bytes.len() as u64 > MEMORY_FILE_LIMIT_BYTES {
+/// The file limit for `new_size` bytes in the memory file `filename`, and the
+/// workspace limit together with every other file beside it.
+async fn enforce_memory_size(
+    workspace: &FsPath,
+    filename: &str,
+    new_size: u64,
+) -> ServerResult<()> {
+    if new_size > MEMORY_FILE_LIMIT_BYTES {
         return Err(ServerError::PayloadTooLarge(format!(
             "memory file exceeds {} bytes",
             MEMORY_FILE_LIMIT_BYTES
         )));
     }
-    let dir = path.parent().ok_or_else(|| {
-        ServerError::Internal(format!("memory path '{}' has no parent", path.display()))
-    })?;
-    // `memory_tree_size` walks the directory (blocking fs I/O); run it on a
-    // blocking thread so the async worker is not stalled.
-    let dir = dir.to_path_buf();
-    let exclude = path.to_path_buf();
-    let total_without_current =
-        tokio::task::spawn_blocking(move || memory_tree_size(&dir, Some(&exclude)))
-            .await
-            .map_err(|err| ServerError::Internal(format!("memory size task failed: {err}")))??;
-    if total_without_current + bytes.len() as u64 > MEMORY_WORKSPACE_LIMIT_BYTES {
+    let workspace = workspace.to_path_buf();
+    let files = crate::workspace_files::blocking(move || list_memory_files(&workspace))
+        .await
+        .map_err(|err| task_file_error("failed to read memory directory", &err))?;
+    let total_without_current: u64 = files
+        .iter()
+        .filter(|(name, _)| name.to_str() != Some(filename))
+        .map(|(_, size)| size)
+        .sum();
+    if total_without_current + new_size > MEMORY_WORKSPACE_LIMIT_BYTES {
         return Err(ServerError::PayloadTooLarge(format!(
             "memory workspace exceeds {} bytes",
             MEMORY_WORKSPACE_LIMIT_BYTES
@@ -5117,29 +5169,15 @@ async fn enforce_memory_size(path: &FsPath, bytes: &[u8]) -> ServerResult<()> {
     Ok(())
 }
 
-fn memory_tree_size(dir: &FsPath, exclude: Option<&FsPath>) -> ServerResult<u64> {
-    if !dir.exists() {
-        return Ok(0);
+/// The files in the memory folder of the workspace on this server's disk, with
+/// their sizes; none when there is no such folder.
+fn list_memory_files(workspace: &FsPath) -> std::io::Result<Vec<(std::ffi::OsString, u64)>> {
+    match WorkspaceFiles::open(workspace)
+        .and_then(|files| files.list(FsPath::new(MEMORY_RELATIVE_DIRECTORY)))
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        files => files,
     }
-    let mut total = 0;
-    for entry in std::fs::read_dir(dir).map_err(|err| {
-        ServerError::Internal(format!(
-            "failed to read memory directory '{}': {err}",
-            dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            ServerError::Internal(format!("failed to read memory directory entry: {err}"))
-        })?;
-        let path = entry.path();
-        if exclude.is_some_and(|excluded| path == excluded) {
-            continue;
-        }
-        if path.is_file() {
-            total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-        }
-    }
-    Ok(total)
 }
 
 fn snippet_around(content: &str, byte_idx: usize, query_len: usize) -> String {
@@ -5170,6 +5208,252 @@ mod tests {
     use crate::models::DatabaseSessionStore;
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
     use ah_process_output::ReliableOutput;
+
+    /// An entry goes into a milestone file of the workspace, whatever else has
+    /// such a name: links that lead out, to a file or a folder, and a pipe.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_milestone_entry_goes_into_a_file_of_the_workspace() {
+        use std::os::unix::fs::symlink;
+        const PLAN: &str = "* Plan\n** M1: First\nbody\n** M2: Second\n";
+        const OUTSIDE: &str = "* Outside\n** M3: Elsewhere\n";
+        let folder = tempfile::tempdir().expect("folder");
+        let workspace = folder.path().join("workspace");
+        let outside = folder.path().join("outside");
+        std::fs::create_dir_all(workspace.join("plans")).expect("workspace");
+        std::fs::create_dir(&outside).expect("outside");
+        let foreign = outside.join("foreign.milestones.org");
+        std::fs::write(&foreign, OUTSIDE).expect("foreign plan");
+        symlink(&foreign, workspace.join("a.milestones.org")).expect("file link");
+        symlink(&outside, workspace.join("b")).expect("folder link");
+        let pipe = workspace.join("c.milestones.org");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo");
+        assert!(made.success());
+        let append = |id: &str| append_milestone_entry_in_workspace(&workspace, id, "\n*** note\n");
+
+        // Without a file of its own the workspace has none.
+        assert!(matches!(append("M3"), Err(ServerError::NotFound(_))));
+
+        let own = workspace.join("plans").join("own.milestones.org");
+        std::fs::write(&own, PLAN).expect("own plan");
+        // A name beside it that is easy to guess is no way out either.
+        let beside = own.with_extension("tmp.ah-sdk-write");
+        symlink(&foreign, &beside).expect("link beside");
+        assert_eq!(append("M1").expect("append"), "plans/own.milestones.org");
+        assert_eq!(
+            std::fs::read_to_string(&own).expect("own plan"),
+            "* Plan\n** M1: First\nbody\n*** note\n\n** M2: Second\n"
+        );
+        // M3 is only in the file outside: the entry goes into the own one.
+        assert_eq!(append("M3").expect("append"), "plans/own.milestones.org");
+        assert_eq!(std::fs::read_to_string(&foreign).expect("foreign"), OUTSIDE);
+        let names = std::fs::read_dir(workspace.join("plans")).expect("plans").count();
+        assert_eq!(names, 2, "a temporary file stayed");
+
+        // Nor is a link to a file inside written through.
+        std::fs::create_dir(workspace.join(".kept")).expect("folder that is not searched");
+        let protected = workspace.join(".kept").join("plan.milestones.org");
+        std::fs::write(&protected, "** M4: Kept\n").expect("protected file");
+        std::fs::remove_file(workspace.join("a.milestones.org")).expect("remove link");
+        symlink(&protected, workspace.join("a.milestones.org")).expect("link inside");
+        assert_eq!(append("M4").expect("append"), "plans/own.milestones.org");
+        assert_eq!(
+            std::fs::read_to_string(&protected).expect("kept"),
+            "** M4: Kept\n"
+        );
+
+        // Nor when the link takes the file's place after the search.
+        let files = WorkspaceFiles::open(&workspace).expect("workspace");
+        let swapped = FsPath::new("a.milestones.org");
+        assert!(read_milestone_file(&files, swapped).is_err());
+        assert!(insert_milestone_entry(&files, swapped, "M4", "entry").is_err());
+        assert!(workspace.join(swapped).is_symlink());
+
+        // Without a workspace there is no milestone file.
+        for missing in [workspace.join("none"), own.clone()] {
+            let answer = append_milestone_entry_in_workspace(&missing, "M1", "entry");
+            assert!(matches!(answer, Err(ServerError::NotFound(_))));
+        }
+
+        let full = vec![b'x'; MILESTONE_FILE_LIMIT as usize];
+        std::fs::write(&own, &full).expect("full plan");
+        assert!(matches!(append("M1"), Err(ServerError::PayloadTooLarge(_))));
+        assert_eq!(std::fs::read(&own).expect("own plan"), full);
+    }
+
+    /// What a search could not read can hold the milestone: no other file gets
+    /// its entry then.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_entry_does_not_go_into_another_file_when_one_was_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("folder");
+        let workspace = temp.path();
+        let plan = workspace.join("b.milestones.org");
+        std::fs::write(&plan, "** M1: First\n").expect("plan");
+        let closed = workspace.join("closed");
+        std::fs::create_dir(&closed).expect("folder");
+        let append = |id: &str| append_milestone_entry_in_workspace(workspace, id, "note\n");
+        let mode = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        mode(0o000).expect("close");
+        // A process that may read everything (root) reads it still.
+        if std::fs::read_dir(&closed).is_err() {
+            assert!(matches!(append("M2"), Err(ServerError::Internal(_))));
+            assert_eq!(append("M1").expect("named"), "b.milestones.org");
+        }
+        mode(0o700).expect("open");
+        // A milestone file that is not used.
+        let elsewhere = tempfile::tempdir_in(workspace.parent().expect("parent")).expect("folder");
+        let kept = elsewhere.path().join("kept");
+        std::fs::write(&kept, "** M3: Kept\n").expect("file");
+        std::fs::hard_link(&kept, workspace.join("a.milestones.org")).expect("shared file");
+        let before = std::fs::read_to_string(&plan).expect("plan");
+        for id in ["M2", "M3"] {
+            assert!(matches!(append(id), Err(ServerError::Internal(_))), "{id}");
+        }
+        assert_eq!(std::fs::read_to_string(&plan).expect("plan"), before);
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("kept"),
+            "** M3: Kept\n"
+        );
+        assert_eq!(append("M1").expect("named"), "b.milestones.org");
+        std::fs::remove_file(workspace.join("a.milestones.org")).expect("remove");
+        assert_eq!(append("M2").expect("the first one"), "b.milestones.org");
+    }
+
+    /// Loop state, task graph and memory files are regular files of the
+    /// workspace that no link leads to, whatever a session has put there.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn task_state_files_stay_in_the_workspace() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().expect("folder");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).expect("folder");
+        for (index, relative) in [
+            LOOP_STATE_RELATIVE_PATH,
+            GRAPH_RELATIVE_PATH,
+            ".ah/memory/notes.md",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let workspace = temp.path().join(format!("workspace-{index}"));
+            let file = LocalTaskStateFile::new(workspace.clone(), relative);
+            let path = workspace.join(relative);
+            let folder = path.parent().expect("folder");
+            assert_eq!(file.read().await.expect("nothing yet"), None);
+            file.write(b"one").await.expect("make it");
+            assert_eq!(
+                file.read().await.expect("read").as_deref(),
+                Some(&b"one"[..])
+            );
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).expect("mode");
+
+            let kept = outside.join("kept");
+            std::fs::write(&kept, "kept").expect("file outside");
+            let inside = workspace.join("inside");
+            std::fs::write(&inside, "kept").expect("file inside");
+            // Names beside it that a session can guess.
+            for name in ["tmp.ah-sdk-write", "tmp"] {
+                symlink(&kept, path.with_extension(name)).expect("link beside it");
+            }
+            file.write(b"two").await.expect("replace it");
+            let mode = std::fs::metadata(&path).expect("file").permissions().mode();
+            assert_eq!(mode & 0o777, 0o640, "{relative}: the permissions changed");
+
+            for target in [&kept, &inside, &outside.join("none")] {
+                std::fs::remove_file(&path).expect("remove");
+                symlink(target, &path).expect("link");
+                assert!(
+                    file.read().await.is_err(),
+                    "{relative}: read through a link"
+                );
+                assert!(file.write(b"three").await.is_err(), "{relative}");
+                assert!(path.is_symlink());
+            }
+            std::fs::remove_file(&path).expect("remove");
+            std::fs::hard_link(&kept, &path).expect("shared file");
+            assert!(
+                file.read().await.is_err(),
+                "{relative}: a shared file was read"
+            );
+            std::fs::remove_file(&path).expect("remove");
+
+            // A folder on the way.
+            std::fs::rename(folder, workspace.join("moved")).expect("move the folder");
+            symlink(&outside, folder).expect("link to a folder");
+            assert!(file.write(b"four").await.is_err(), "{relative}");
+            std::fs::write(outside.join(path.file_name().expect("name")), "kept").expect("file");
+            assert!(
+                file.read().await.is_err(),
+                "{relative}: read through a folder"
+            );
+            let names = std::fs::read_dir(&outside).expect("outside").count();
+            assert_eq!(names, 2, "{relative}: something was made outside");
+            for name in [path.file_name().expect("name"), "kept".as_ref()] {
+                let content = std::fs::read_to_string(outside.join(name)).expect("file");
+                assert_eq!(content, "kept", "{relative}");
+            }
+            assert_eq!(std::fs::read_to_string(&inside).expect("inside"), "kept");
+            std::fs::remove_file(outside.join(path.file_name().expect("name"))).expect("remove");
+        }
+    }
+
+    /// The memory folder's size counts its regular files, and a search reads
+    /// those only.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn memory_folder_is_read_without_links() {
+        let temp = tempfile::tempdir().expect("folder");
+        let workspace = temp.path().join("workspace");
+        let search = |query: &str| {
+            let (workspace, query) = (workspace.clone(), query.to_string());
+            async move {
+                let len = query.len();
+                let found = search_memory_files(workspace, query, len).await.expect("search");
+                found.into_iter().map(|found| found.filename).collect::<Vec<_>>()
+            }
+        };
+        assert!(search("word").await.is_empty(), "no workspace");
+        enforce_memory_size(&workspace, "notes.md", 1).await.expect("no workspace");
+        let file = LocalTaskStateFile::memory(workspace.clone(), "notes.md");
+        file.write(b"a Word").await.expect("write");
+        assert_eq!(search("word").await, ["notes.md"]);
+        let outside = temp.path().join("outside.md");
+        std::fs::write(&outside, "a word").expect("file outside");
+        std::fs::File::options()
+            .write(true)
+            .open(&outside)
+            .and_then(|file| file.set_len(MEMORY_WORKSPACE_LIMIT_BYTES))
+            .expect("a large file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, workspace.join(".ah/memory/linked.md")).expect("link");
+        assert_eq!(search("word").await, ["notes.md"]);
+        enforce_memory_size(&workspace, "notes.md", 1)
+            .await
+            .expect("a link has no size");
+        let large = vec![b'x'; MEMORY_FILE_LIMIT_BYTES as usize + 1];
+        let error = file.write(&large).await.expect_err("too large");
+        assert!(matches!(
+            task_file_error("write", &error),
+            ServerError::PayloadTooLarge(_)
+        ));
+        // The file itself does not count, every other one does.
+        let other = workspace.join(".ah/memory/other.txt");
+        std::fs::rename(&outside, &other).expect("move");
+        let resize = |size| std::fs::File::options().write(true).open(&other)?.set_len(size);
+        resize(MEMORY_WORKSPACE_LIMIT_BYTES - 1).expect("resize");
+        enforce_memory_size(&workspace, "notes.md", 1).await.expect("just enough");
+        resize(MEMORY_WORKSPACE_LIMIT_BYTES).expect("resize");
+        assert!(matches!(
+            enforce_memory_size(&workspace, "notes.md", 1).await,
+            Err(ServerError::PayloadTooLarge(_))
+        ));
+    }
 
     /// A sub-session may name its agent with the ONE WORD a loop has.
     ///

@@ -566,7 +566,7 @@ fn login_folders_of(config: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 fn create_folder(folder: &Path) -> Result<()> {
     let creator = nix::unistd::geteuid().as_raw();
     let roots = [folder.to_path_buf()];
-    let skipped = ensure_state_roots_exist(&roots, creator).with_context(|| {
+    let skipped = ensure_state_roots_exist(&roots, creator, None).with_context(|| {
         format!(
             "the sandbox is not started: {} cannot be created, so it could not be hidden",
             folder.display()

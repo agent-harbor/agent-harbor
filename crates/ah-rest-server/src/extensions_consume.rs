@@ -41,7 +41,7 @@ use ah_domain_types::AgentSoftware;
 use ah_extensions::enablement::{DisabledExclusion, ExtensionFacts, resolve_enablement};
 use ah_extensions::entitlement::EntitlementDecision;
 use ah_extensions::role::{ResolvedRoleExtensions, resolve_role_extensions};
-use ah_extensions::store::{ExtensionStore, ref_name};
+use ah_extensions::store::{ExtensionStore, link_note, ref_name};
 use ah_extensions::{EntitlementSource, Extension, InMemoryEntitlementSource, load_extension};
 use ah_local_db::Database;
 use ah_prompt_assembly::RoleSelection;
@@ -318,11 +318,11 @@ pub(crate) fn json_scalar_to_string(value: &Json) -> Option<String> {
 fn load_resolved(refs: &[String], store: &dyn ExtensionStore) -> Result<Vec<ResolvedExtension>> {
     let mut out = Vec::with_capacity(refs.len());
     for reference in refs {
-        let name = ref_name(reference);
-        let dir = store.extra_dir(&name).ok_or_else(|| {
+        let dir = ref_name(reference).and_then(|name| store.extra_dir(&name)).ok_or_else(|| {
             anyhow!(
                 "refusing to materialize: Extension '{reference}' is not available (no source \
-                 directory found) (fail-closed)"
+                 directory found) (fail-closed){}",
+                link_note(store, [reference.as_str()])
             )
         })?;
         let extra = load_extension(&dir)
@@ -680,7 +680,7 @@ where
     // superset of the session + workspace candidates the resolver routes.
     let mut candidate_names: BTreeSet<String> = ah_extensions::fragment::enabled_flags(merged);
     for reference in with_refs {
-        candidate_names.insert(ref_name(reference));
+        candidate_names.extend(ref_name(reference));
     }
 
     // The unique paid SKUs among those candidates (free Extensions have no SKU).

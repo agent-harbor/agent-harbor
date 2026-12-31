@@ -3064,6 +3064,235 @@ fn test_sandbox_hides_stored_api_keys() {
     }
 }
 
+/// Under the account's own home, whatever the launch's environment says
+/// (Direct-Sandbox-Launch.md § The launcher's environment), all of these
+/// hold in the sandbox:
+/// - the credential key store and `~/.ssh` are hidden;
+/// - the state root is hidden whole, so an entry no list names reads as
+///   missing;
+/// - the configuration directory is read-only.
+///
+/// The account's home is a fixture here ([`with_account_home`]). `HOME`
+/// and the XDG directories point at the scratch environment, so the set the
+/// environment locates does not cover it.
+///
+/// Control: without the account's home, the fixture's files are readable and
+/// its configuration directory writable inside the sandbox. So what the
+/// second launch hides and seals comes from the account's home alone. Fails, without
+/// each of the four account sets, because the second launch reads a file or
+/// writes the probe. Every planted file stays readable outside.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_the_accounts_own_keys_whatever_home_says() {
+    let _user_env = ScratchUserEnv::new();
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let fixture = tempfile::tempdir_in(&base).expect("fixture");
+    let account = fixture.path().canonicalize().expect("canonical fixture");
+    let config_dir = account.join(".config").join("agent-harbor");
+    let key = config_dir.join("credentials").join("keys").join("work").join("claude.json");
+    std::fs::create_dir_all(key.parent().expect("parent")).expect("key dir");
+    std::fs::write(&key, b"FIXTURE-ACCOUNT-KEY").expect("key");
+    let ssh_key = account.join(".ssh").join("id_fixture");
+    std::fs::create_dir_all(ssh_key.parent().expect("parent")).expect("ssh dir");
+    std::fs::write(&ssh_key, b"FIXTURE-ACCOUNT-KEY").expect("ssh key");
+    let visible = config_dir.join("config.toml");
+    std::fs::write(&visible, b"VISIBLE").expect("visible");
+    // An entry no list names: only hiding the state root whole covers it.
+    let state_log = account.join(".local").join("state").join("agent-harbor").join("ah.log");
+    std::fs::create_dir_all(state_log.parent().expect("parent")).expect("state root");
+    std::fs::write(&state_log, b"FIXTURE-ACCOUNT-KEY").expect("state log");
+    // Written by the control launch, refused once the configuration is sealed.
+    let write_probe = config_dir.join("write-probe");
+
+    let q = |p: &std::path::Path| format!("'{}'", p.display());
+    let launch = |script: String| {
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: None,
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: None,
+            gid_map: None,
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .exec_as_pid1()
+    };
+    let visible_check = format!(
+        "[ \"$(cat {f})\" = VISIBLE ] || {{ echo \"control unreadable: {f}\" >&2; exit 2; }}\n",
+        f = q(&visible)
+    );
+
+    let mut control_script = format!("set -u\n{visible_check}");
+    let mut hidden_script = format!("set -u\n{visible_check}");
+    control_script.push_str(&format!(
+        "echo W > {p} || {{ echo \"control: the configuration is read-only without the passwd home\" >&2; exit 3; }}\n",
+        p = q(&write_probe)
+    ));
+    hidden_script.push_str(&format!(
+        "if echo W > {p} 2>/dev/null; then echo \"the account's configuration is writable: {p}\" >&2; exit 1; fi\n",
+        p = q(&write_probe)
+    ));
+    for file in [&key, &ssh_key, &state_log] {
+        control_script.push_str(&format!(
+            "[ \"$(cat {k} 2>/dev/null)\" = FIXTURE-ACCOUNT-KEY ] || \
+             {{ echo \"control: hidden without the passwd home: {k}\" >&2; exit 3; }}\n",
+            k = q(file)
+        ));
+        hidden_script.push_str(&format!(
+            "k=$(cat {k} 2>/dev/null || true); [ -z \"$k\" ] || \
+             {{ echo \"the account's key is readable: {k}\" >&2; exit 1; }}\n",
+            k = q(file)
+        ));
+    }
+    let control = launch(control_script);
+    let control_wrote = write_probe.exists();
+    let _ = std::fs::remove_file(&write_probe);
+
+    let hidden = {
+        let _account = with_account_home(&account);
+        launch(hidden_script)
+    };
+
+    for file in [&key, &ssh_key, &state_log] {
+        assert_eq!(
+            std::fs::read(file).expect("host read"),
+            b"FIXTURE-ACCOUNT-KEY"
+        );
+    }
+    assert!(
+        control_wrote,
+        "control: the probe write did not reach the host"
+    );
+    assert!(
+        !write_probe.exists(),
+        "the sealed launch wrote into the account's configuration"
+    );
+    if let Err(e) = control {
+        panic!("control failed, so the test proves nothing: {e}");
+    }
+    if let Err(e) = hidden {
+        panic!("the account's own key is visible inside the sandbox (or the launch failed): {e}");
+    }
+}
+
+/// A launch whose account has an own home the launcher cannot create (one
+/// that does not exist, in a place only another user may write: a service
+/// account's `/nonexistent`; here a fresh name in `/`) still starts and runs
+/// its command, and the home is not created: the account's configuration
+/// paths there are skipped with a warning
+/// (`AgentHarborProtectedConfig::ensure_exist_for_launch`).
+///
+/// Control: the same launch with an own home it may write starts and
+/// creates the account's configuration directory there.
+///
+/// Falsifying mutation: the launcher creates the protected paths with
+/// `ensure_exist` again, which fails closed on every path (fault L6).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_starts_when_the_passwd_home_cannot_be_written() {
+    let _user_env = ScratchUserEnv::new();
+    let root_dir = std::path::Path::new("/");
+    let others = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(root_dir).expect("/"))
+        != nix::unistd::geteuid().as_raw();
+    let read_only = !nix::sys::statvfs::statvfs(root_dir)
+        .is_ok_and(|fs| !fs.flags().contains(nix::sys::statvfs::FsFlags::ST_RDONLY));
+    if !others || read_only || nix::unistd::access(root_dir, nix::unistd::AccessFlags::W_OK).is_ok()
+    {
+        ci_skip_tracker::skip_void!("`/` is the test's own, writable to it, or read-only");
+    }
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let fixture = tempfile::tempdir_in(&base).expect("fixture");
+    let root = fixture.path().canonicalize().expect("canonical fixture");
+    let writable = root.join("writable-home");
+    std::fs::create_dir(&writable).expect("writable home");
+    let missing = root_dir.join(format!("ah-test-missing-home-{}", std::process::id()));
+    if missing.exists() {
+        ci_skip_tracker::skip_void!("the fixture name exists in `/`");
+    }
+
+    let launch = || {
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
+            working_dir: None,
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: false,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: None,
+            gid_map: None,
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .exec_as_pid1()
+    };
+    let control = {
+        let _account = with_account_home(&writable);
+        launch()
+    };
+    let skipped = {
+        let _account = with_account_home(&missing);
+        launch()
+    };
+
+    if let Err(e) = control {
+        panic!("control failed, so the test proves nothing: {e}");
+    }
+    assert!(
+        writable.join(".config").join("agent-harbor").is_dir(),
+        "control: a launch creates the account's configuration directory under a home it may write"
+    );
+    if let Err(e) = skipped {
+        panic!("a launch whose passwd home cannot be written must still start: {e}");
+    }
+    assert!(
+        !missing.exists(),
+        "the missing passwd home must not be created"
+    );
+}
+
 /// The person's browser profiles are hidden like `~/.ssh`
 /// (`Local-Sandboxing-on-Linux.md` § 5.2; the operator's decision of
 /// 2026-11-19, `ah_domain_types::browser_stores`): with `HOME` at a fixture

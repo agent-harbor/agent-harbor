@@ -295,10 +295,10 @@ struct PreparedLaunch {
     /// effective user is no longer the account's. The setup helper hides
     /// the paths under it as well as those under `HOME`.
     account_home: Option<std::path::PathBuf>,
-    /// The state roots under the account's own home, when that is not
-    /// `HOME`, that exist
+    /// The state roots under the account's own home that exist
     /// (`ah_domain_types::agent_harbor_state::account_home_state_roots_to_hide`):
-    /// hidden whole like [`Self::state_roots`], but never created.
+    /// hidden whole like [`Self::state_roots`], which holds them as well, with
+    /// the missing ones the launcher creates.
     account_state_roots: Vec<std::path::PathBuf>,
     /// This launch's home layer, created in the parent (see
     /// [`home_layer::HomeLayerSession`]); `None` when the homes are sealed.
@@ -1720,7 +1720,7 @@ impl ProcessManager {
     /// directory). A launcher whose environment no longer says which daemon it
     /// talks to must name it: `ah agent start` removes `AH_HOME` and
     /// `AH_DAEMON_DB_PATH` from its own environment before it launches, and a
-    /// sandbox job's launcher runs with the REST caller's environment.
+    /// sandbox job's launcher is given its daemon's database by that daemon.
     pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
         self.launch_options.agent_harbor_daemon_dir = dir;
         self
@@ -2340,17 +2340,26 @@ impl ProcessManager {
                     dir.display()
                 )));
             }
-            prepared.protected_config = fs_policy::host_protected_config(daemon_dir);
+            // The account's own home: its configuration is protected and its
+            // state roots are hidden whole whatever `HOME` and the XDG
+            // variables say.
+            prepared.account_home = account_home_for_launch()?;
+            prepared.protected_config =
+                fs_policy::host_protected_config(daemon_dir, prepared.account_home.as_deref());
             // The same environment the setup helper inherits, and the
-            // directory of the launch's daemon, which it may no longer name.
-            prepared.state_roots = ah_domain_types::agent_harbor_state::linux_state_roots_to_hide(
-                &|key| std::env::var_os(key),
-                prepared
-                    .protected_config
-                    .daemon_step_up_factors
-                    .as_deref()
-                    .and_then(std::path::Path::parent),
-            );
+            // directory of the launch's daemon, which it may no longer name;
+            // plus the account's own roots under its home, created like the
+            // others when they are missing.
+            prepared.state_roots =
+                ah_domain_types::agent_harbor_state::linux_state_roots_to_hide_with_account(
+                    &|key| std::env::var_os(key),
+                    prepared
+                        .protected_config
+                        .daemon_step_up_factors
+                        .as_deref()
+                        .and_then(std::path::Path::parent),
+                    prepared.account_home.as_deref(),
+                );
             // The managed state root the launcher named, which its
             // environment may no longer name.
             if let Some(root) = state_root {
@@ -2358,7 +2367,6 @@ impl ProcessManager {
                     prepared.state_roots.push(root.to_path_buf());
                 }
             }
-            prepared.account_home = account_home_for_launch()?;
             prepared.account_state_roots =
                 ah_domain_types::agent_harbor_state::account_home_state_roots_to_hide(
                     &|key| std::env::var_os(key),
@@ -2491,12 +2499,29 @@ impl ProcessManager {
         // Create the protected paths that do not exist yet, as the caller,
         // before forking: the sandbox can only protect an existing path, and
         // a missing configuration directory or factor file is precisely what
-        // the workload would create. Fail closed.
-        prepared.protected_config.ensure_exist().map_err(|e| {
-            Error::Execution(format!(
-                "cannot protect Agent Harbor's configuration from the sandbox: {e}"
-            ))
-        })?;
+        // the workload would create. Fail closed, except for a path under
+        // the account's own home that the caller cannot create because
+        // another user owns its place or its file system is read-only (a
+        // service account's `/nonexistent` or `/var/empty`): the workload,
+        // running as the same account, cannot create it there either, so it
+        // is skipped with a warning.
+        let account_home = prepared.account_home.clone();
+        let skipped_config = prepared
+            .protected_config
+            .ensure_exist_for_launch(account_home.as_deref(), nix::unistd::geteuid().as_raw())
+            .map_err(|e| {
+                Error::Execution(format!(
+                    "cannot protect Agent Harbor's configuration from the sandbox: {e}"
+                ))
+            })?;
+        for skipped in &skipped_config {
+            warn!(
+                path = %skipped.path.display(),
+                reason = %skipped.reason,
+                "Agent Harbor configuration path under the account's own home not created: \
+                 the launcher cannot write there, so neither can the workload"
+            );
+        }
         // Likewise the state roots the sandbox hides whole: a mount can only
         // cover an existing path, and a root a daemon creates during the
         // session (its first `server.pid`, its sockets when `XDG_RUNTIME_DIR`
@@ -2506,10 +2531,12 @@ impl ProcessManager {
         // the place of (`sudo` with the user's HOME), or that cannot be
         // created where it is (a read-only or missing HOME), is skipped with
         // a warning: no daemon of this user can create it either. Any other
-        // failure fails closed.
+        // failure fails closed. A root under the account's own home follows
+        // the stricter rule of the configuration paths above.
         let skipped_roots = ah_domain_types::agent_harbor_state::ensure_state_roots_exist(
             &prepared.state_roots,
             nix::unistd::geteuid().as_raw(),
+            account_home.as_deref(),
         )
         .map_err(|e| {
             Error::Execution(format!(

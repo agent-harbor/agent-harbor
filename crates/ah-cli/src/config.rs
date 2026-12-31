@@ -927,6 +927,19 @@ fn config_result_from_resolved(
     // top-level `auto-answer` (when present) overrides `manager.auto-answer`.
     reconcile_auto_answer_key(&mut resolved.json);
 
+    // The policy floor's value of every security-critical key that a layer sets goes into
+    // the merged document, before anything is read from it. What is left for the typed
+    // sections (below) is what a grant requires of a key that no layer sets.
+    let floor = crate::security_floor::evaluate(
+        &resolved.provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    config_core::applied_floor::apply_floor_to_document(
+        &mut resolved.json,
+        &mut resolved.provenance,
+        &floor,
+    );
+
     // Read the flat `command-execution-shell*` family off the merged document.
     // A misspelled OS suffix is fatal here rather than silently inert -- see
     // `ConfigResult::command_execution`. An untrusted layer with one is not in
@@ -2942,8 +2955,8 @@ editor = "vim"
         let config: Config = serde_json::from_value(resolved.json).unwrap();
         assert_eq!(
             config.agent_session_user(),
-            Some("repo-agent"),
-            "a repo-scoped value must narrow the system-wide one"
+            Some("fleet-agent"),
+            "a repo-scoped value must not replace the system-wide one"
         );
 
         // --- ENV outranks both ------------------------------------------------

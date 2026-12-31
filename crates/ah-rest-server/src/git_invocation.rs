@@ -55,6 +55,10 @@ pub const NULL_DEVICE: &str = "/dev/null";
 /// (`specs/Executor-Enrollment.md` §6.9 "Git").
 pub const MIN_HARDENED_GIT_VERSION: (u32, u32) = (2, 36);
 
+/// How long git may take to answer a question about a repository. It waits for a
+/// writer where the repository has a pipe in place of a file.
+pub const QUESTION_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `(major, minor)` of a `git --version` line (`git version 2.43.0`,
 /// `git version 2.55.0.windows.5`); `None` when it is not one.
 pub fn parse_git_version(text: &str) -> Option<(u32, u32)> {

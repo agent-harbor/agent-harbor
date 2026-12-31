@@ -214,6 +214,20 @@ pub(crate) fn manifest_filename(root: &Dir) -> Result<Option<&'static str>> {
         .map_err(|ambiguous| crate::ExtensionError::Validation(ambiguous.to_string()).into())
 }
 
+/// The `name` in the manifest of the Extension rooted at `dir`, read as the loader
+/// reads it. The rest of the manifest is not looked at.
+pub(crate) fn manifest_name(dir: &Path) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        name: String,
+    }
+    let root = open_root(dir)?;
+    let file = manifest_filename(&root)?.context("no manifest")?;
+    let bytes = read_file(&root, file, MAX_MANIFEST_BYTES)?;
+    let manifest: Named = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    Ok(manifest.name)
+}
+
 /// Read from a held regular-file handle. The bounded read also detects growth
 /// after metadata inspection; no allocation trusts an untrusted file length.
 pub(crate) fn read_file(root: &Dir, path: &str, limit: u64) -> Result<Vec<u8>> {

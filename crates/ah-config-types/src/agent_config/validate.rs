@@ -249,6 +249,37 @@ pub fn validate_name_part(part: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A name that a folder or a file is called by: ASCII letters, digits, `-` and
+/// `_`, with `.` between them, 1–64 characters, the first a letter or a digit. It
+/// is one part of a path on every system, so a name that Windows keeps for a
+/// device is none.
+pub fn validate_folder_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_NAME_PART_LEN {
+        return Err(format!(
+            "not a valid name: it is 1 to {MAX_NAME_PART_LEN} characters"
+        ));
+    }
+    if !name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        || name.ends_with('.')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(
+            "not a valid name: use ASCII letters, digits, `-` and `_`, with `.` between them, \
+             and begin with a letter or a digit"
+                .to_string(),
+        );
+    }
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let numbered = ["COM", "LPT"]
+        .iter()
+        .filter_map(|device| stem.strip_prefix(device))
+        .any(|number| matches!(number.as_bytes(), [b'0'..=b'9']));
+    if numbered || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) {
+        return Err("not a valid name: Windows keeps it for a device".to_string());
+    }
+    Ok(())
+}
+
 /// A command name: name parts separated by `:` (`review`, `git:commit`).
 pub fn validate_command_name(name: &str) -> Result<(), String> {
     name.split(':').try_for_each(validate_name_part)
@@ -1439,6 +1470,52 @@ mod tests {
 
     fn args(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_folder_name_is_one_part_of_a_path() {
+        let longest = "a".repeat(MAX_NAME_PART_LEN);
+        for name in [
+            "review",
+            "Repo_Skill-2",
+            "v1.2",
+            "console",
+            "com10",
+            &longest,
+        ] {
+            assert_eq!(validate_folder_name(name), Ok(()), "{name}");
+        }
+        let longer = "a".repeat(MAX_NAME_PART_LEN + 1);
+        let valid: Vec<_> = [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-review",
+            "_review",
+            "review.",
+            "review ",
+            "my review",
+            "a/b",
+            "a\\b",
+            "/review",
+            "C:review",
+            "review:stream",
+            "r\u{e9}view",
+            "re\u{202e}view",
+            "re\u{200b}view",
+            "re\nview",
+            "re\0view",
+            "nul",
+            "CON.md",
+            "Com1",
+            "lpt9.txt",
+            &longer,
+        ]
+        .into_iter()
+        .filter(|name| validate_folder_name(name).is_ok())
+        .collect();
+        assert!(valid.is_empty(), "{valid:?}");
     }
 
     #[test]

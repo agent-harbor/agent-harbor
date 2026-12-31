@@ -292,6 +292,8 @@ axum = { version = "0.7", features = [
 axum-extra = { version = "0.9", features = ["typed-header"] }
 base64 = { workspace = true }
 blake3 = "1.8"
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }

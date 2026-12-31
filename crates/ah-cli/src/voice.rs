@@ -1152,13 +1152,13 @@ fn read_synthesis_text(file: Option<&Path>, text: &[String]) -> anyhow::Result<S
 }
 
 async fn run_correct(text: &str, repo_root: &std::path::Path) -> anyhow::Result<()> {
-    use ah_semantic_index::{SemanticIndex, SqliteSemanticIndex};
+    use ah_semantic_index::{SemanticIndex, workspace_index};
     use ah_voice::correction::DomainErrorCorrector;
 
     // Try to load vocabulary from the semantic index
-    let db_path = repo_root.join(".ah/semantic-index.db");
-    let vocab = if db_path.exists() {
-        let index = SqliteSemanticIndex::open(&db_path).await?;
+    let db = workspace_index(repo_root);
+    let vocab = if db.exists()? {
+        let index = db.open().await?;
         index.vocabulary().await.unwrap_or_default()
     } else {
         eprintln!(
@@ -1182,14 +1182,14 @@ async fn run_correct(text: &str, repo_root: &std::path::Path) -> anyhow::Result<
 }
 
 async fn run_rebuild_dictionary(repo_root: &std::path::Path) -> anyhow::Result<()> {
-    use ah_semantic_index::{SemanticIndex, SqliteSemanticIndex};
+    use ah_semantic_index::{SemanticIndex, workspace_index};
 
-    let db_path = repo_root.join(".ah/semantic-index.db");
-    if !db_path.exists() {
+    let db = workspace_index(repo_root);
+    if !db.exists()? {
         anyhow::bail!("No semantic index found. Run 'ah search reindex' first.");
     }
 
-    let index = SqliteSemanticIndex::open(&db_path).await?;
+    let index = db.open().await?;
     let vocab = index.vocabulary().await?;
     println!("Domain vocabulary: {} terms", vocab.len());
 

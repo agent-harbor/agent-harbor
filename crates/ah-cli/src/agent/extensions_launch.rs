@@ -73,8 +73,8 @@ use crate::extensions_resolve::{
 // `name[@version]` identity helper now live in `ah_extensions::store` so the launch
 // path, the `ah extensions` CLI, and the REST server share one store contract.
 use ah_extensions::floor::clamp_untrusted_enablement_keys;
-use ah_extensions::store::ref_name;
 pub use ah_extensions::store::{DirExtensionStore, ExtensionStore};
+use ah_extensions::store::{link_note, ref_name};
 
 /// One resolved, loaded Extension plus the directory it was loaded from.
 #[derive(Clone, Debug)]
@@ -124,7 +124,7 @@ pub fn resolve_launch_extras(
     // 1. Compose the layered default under the monotonic policy floor.
     let composed = compose_layered_default_with_floor(per_scope, |reference| {
         store
-            .extra_dir(&ref_name(reference))
+            .extra_dir(&ref_name(reference)?)
             .and_then(|dir| load_extension(&dir).ok())
             .map(|extra| extra.is_privileged())
     });
@@ -165,8 +165,7 @@ pub fn resolve_launch_extras(
     // 4. Load every surviving reference; missing/unresolvable ⇒ fail closed.
     let mut resolved = Vec::with_capacity(effective_refs.len());
     for reference in effective_refs {
-        let name = ref_name(&reference);
-        let dir = store.extra_dir(&name).ok_or_else(|| {
+        let dir = ref_name(&reference).and_then(|name| store.extra_dir(&name)).ok_or_else(|| {
             anyhow!(
                 "refusing to launch: Extension '{reference}' is not available (no source directory \
                  found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
@@ -290,7 +289,7 @@ pub fn resolve_launch_enablement(
     //    that; we fail closed on any clamp before touching the vault.
     let is_privileged = |reference: &str| {
         store
-            .extra_dir(&ref_name(reference))
+            .extra_dir(&ref_name(reference)?)
             .and_then(|dir| load_extension(&dir).ok())
             .map(|extra| extra.is_privileged())
     };
@@ -313,8 +312,9 @@ pub fn resolve_launch_enablement(
             .join("; ");
         bail!(
             "refusing to launch: {} Extension grant(s) withheld by the monotonic policy floor \
-             (fail-closed, no credentials injected): {details}",
-            clamped.len()
+             (fail-closed, no credentials injected): {details}{}",
+            clamped.len(),
+            link_note(store, clamped.iter().map(|one| one.extra.as_str()))
         );
     }
 
@@ -408,12 +408,12 @@ pub fn resolve_launch_enablement(
     //    ⇒ fail closed. Refuse a REVOKED version before any vault access.
     let mut resolved = Vec::with_capacity(enablement.session_extras.len());
     for reference in &enablement.session_extras {
-        let name = ref_name(reference);
-        let dir = store.extra_dir(&name).ok_or_else(|| {
+        let dir = ref_name(reference).and_then(|name| store.extra_dir(&name)).ok_or_else(|| {
             anyhow!(
                 "refusing to launch: Extension '{reference}' is not available (no source directory \
                  found); add it with `ah extensions add --from <dir>` (fail-closed, no credentials \
-                 injected)"
+                 injected){}",
+                link_note(store, [reference.as_str()])
             )
         })?;
         let extra = load_extension(&dir).with_context(|| {
@@ -1404,12 +1404,12 @@ pub fn trust_tier_for_launch(
             resolution.trust_tier(*scope)
                 == ah_config_types::policy_floor::ConfigScopeTier::Untrusted
         })
-        .flat_map(|(_, refs)| refs.iter().map(|r| ref_name(r)))
+        .flat_map(|(_, refs)| refs.iter().filter_map(|r| ref_name(r)))
         .collect();
 
     let any_third_party = resolved.iter().any(|item| {
         // Signal 1: an untrusted config scope introduced this Extension.
-        if untrusted_names.contains(&ref_name(&item.reference)) {
+        if ref_name(&item.reference).is_none_or(|name| untrusted_names.contains(&name)) {
             return true;
         }
         // Signal 2: the store provenance records an UNSIGNED / unknown-publisher
@@ -2392,8 +2392,7 @@ pub fn materialize_role_extensions(
     // Load every effective reference from the store (fail-closed on missing).
     let mut resolved: Vec<ResolvedExtension> = Vec::with_capacity(effective_refs.len());
     for reference in effective_refs {
-        let name = ref_name(reference);
-        let dir = store.extra_dir(&name).ok_or_else(|| {
+        let dir = ref_name(reference).and_then(|name| store.extra_dir(&name)).ok_or_else(|| {
             anyhow!(
                 "refusing to materialize role '{role}': Extension '{reference}' is not available \
                  (no source directory found) (fail-closed)"

@@ -221,6 +221,8 @@ The Semantic Index watches the `.ah/memory/` directory for changes and re-indexe
 
 ### Context Assembly
 
+The prompt of a task's startup session holds the `.md` files that lie directly in `.ah/memory/`: regular files of at most 1 MiB that no link leads to, together at most 50 MiB. Any other is left out; the server's log names one that cannot be read, one over 1 MiB, and the one at which the 50 MiB are reached.
+
 When the system assembles context for a worker session that has no seed of its own, it:
 
 1. Loads `preferences.md` in full (always included).

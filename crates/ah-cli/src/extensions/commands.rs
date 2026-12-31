@@ -368,8 +368,8 @@ impl ExtensionsArgs {
                 // source is signature-verified before install (trusted), so no
                 // confirm gate is needed there.
                 if let Some(from) = from.as_deref() {
-                    let name = ah_extensions::store::ref_name(&spec);
-                    confirm_unsigned_install(&name, from, &policy, yes)?;
+                    let reference: ExtensionRef = spec.parse()?;
+                    confirm_unsigned_install(&reference.name, from, &policy, yes)?;
                 }
                 let outcome = manage::install_extra(
                     &config.paths,
@@ -563,6 +563,9 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
     for problem in store.builtins().problems() {
         eprintln!("warning: {problem}");
     }
+    for name in store.unused_links() {
+        eprintln!("warning: {}", ah_extensions::store::unused_link(&name));
+    }
     let listed: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     let installed: Vec<&String> =
         installed_names.iter().filter(|n| listed.contains(n.as_str())).collect();
@@ -635,7 +638,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
     } else {
         println!("Default Extensions (effective, after the policy floor):");
         for reference in &set.effective {
-            println!("  - {reference}");
+            println!("  - {}", reference.escape_debug());
         }
     }
     if !set.clamped.is_empty() {

@@ -303,7 +303,7 @@ fn collect_leaf_paths(document: &J, path: &[String], out: &mut Vec<Vec<String>>)
 
 /// The floor's value of one JSON leaf. Strings and booleans (every key here)
 /// map exactly; anything else is compared as its JSON text.
-fn security_value(value: &J) -> SecurityValue {
+pub(crate) fn security_value(value: &J) -> SecurityValue {
     match value {
         J::Bool(b) => SecurityValue::Bool(*b),
         J::String(s) => SecurityValue::text(s),
@@ -312,8 +312,8 @@ fn security_value(value: &J) -> SecurityValue {
 }
 
 /// The JSON of a value the floor chose that no layer wrote (an intrinsic safe
-/// value: a boolean for every key here).
-fn json_value(value: &SecurityValue) -> J {
+/// value: a boolean for every key of `[telemetry.otel]`).
+pub(crate) fn json_value(value: &SecurityValue) -> J {
     match value {
         SecurityValue::Bool(b) => J::Bool(*b),
         SecurityValue::Text(s) => J::String(s.clone()),
@@ -323,7 +323,7 @@ fn json_value(value: &SecurityValue) -> J {
 }
 
 /// The value at `path` under `value`.
-fn value_at<'a>(value: &'a J, path: &[&str]) -> Option<&'a J> {
+pub(crate) fn value_at<'a>(value: &'a J, path: &[&str]) -> Option<&'a J> {
     path.iter().try_fold(value, |value, segment| value.get(*segment))
 }
 
@@ -340,7 +340,7 @@ fn set_at(json: &mut J, path: &[&str], new: J) {
 }
 
 /// Remove the value at `path`, if present.
-fn remove_at(json: &mut J, path: &[&str]) {
+pub(crate) fn remove_at(json: &mut J, path: &[&str]) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };

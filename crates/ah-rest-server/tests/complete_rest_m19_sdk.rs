@@ -798,6 +798,163 @@ async fn test_sdk_reads_reviewer_after_task_binding_race_but_denies_cross_task_r
 }
 
 #[tokio::test]
+async fn test_sdk_milestone_files_stay_in_the_workspace() -> anyhow::Result<()> {
+    let mut log = TestLog::new("milestone-files-stay-in-the-workspace");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let outside = temp.path().join("outside.milestones.org");
+    fs::write(&outside, "* Outside\n** M20: Other\n")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, workspace.join("A.milestones.org"))?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 milestone task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let append = |milestone_id: &str| {
+        sdk_request(
+            &http,
+            Method::POST,
+            server.api_url(&format!("/tasks/{}/milestones/append", task.task_id)),
+            &token,
+            Some(json!({
+                "milestoneId": milestone_id,
+                "type": "manager_note",
+                "payload": {"note": milestone_id},
+            })),
+        )
+    };
+    let own = workspace.join("Complete-REST-API.milestones.org");
+    // M20 is named only by the file outside, which a link leads to.
+    for milestone_id in ["M19", "M20"] {
+        let response = append(milestone_id).await?;
+        let (status, body) = (response.status(), response.text().await?);
+        log.record(format!("append {milestone_id}: {status} {body}"));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Complete-REST-API.milestones.org"), "{body}");
+        let note = format!("{{\"note\":\"{milestone_id}\"}}");
+        assert!(fs::read_to_string(&own)?.contains(&note));
+    }
+    assert_eq!(fs::read_to_string(&outside)?, "* Outside\n** M20: Other\n");
+    let progress = http
+        .get(server.api_url(&format!("/tasks/{}/milestones", task.task_id)))
+        .send()
+        .await?
+        .text()
+        .await?;
+    log.record(format!("progress: {progress}"));
+    assert!(
+        progress.contains("Complete-REST-API.milestones.org"),
+        "{progress}"
+    );
+    assert!(!progress.contains("A.milestones.org\""), "{progress}");
+    // A file that would grow over the limit is refused and stays as it is.
+    fs::write(
+        &own,
+        format!("** M19: x\n{}", "x".repeat(8 * 1024 * 1024 - 20)),
+    )?;
+    let refused = append("M19").await?;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fs::metadata(&own)?.len(), 8 * 1024 * 1024 - 10);
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Loop state, task graph and memory files that a session replaced by links are
+/// neither read nor written.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sdk_state_files_stay_in_the_workspace() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    let mut log = TestLog::new("state-files-stay-in-the-workspace");
+    let temp = tempfile::tempdir()?;
+    let workspace = create_workspace(temp.path(), "workspace")?;
+    let outside = temp.path().join("outside");
+    fs::write(&outside, "{\"kept\": true}")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let task = create_task(&server, &workspace, "M19 state files task").await?;
+    let token = server.mint_sdk_token(&task.task_id)?;
+    let http = Client::new();
+    let call = |method: Method, path: &str, body: Option<Value>| {
+        let mut request = http
+            .request(
+                method,
+                server.api_url(&format!("/tasks/{}/{path}", task.task_id)),
+            )
+            .header("Authorization", format!("AhSdkToken {token}"))
+            .header("If-Match", "*");
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request.send()
+    };
+    let note = json!({"content": "a note"});
+    let entry = json!({"entry": " and more"});
+    let files = [
+        (
+            "loop-state",
+            ".ah/loop-state/loop-state.json",
+            json!({"phase": "review"}),
+        ),
+        ("memory/notes.md", ".ah/memory/notes.md", note),
+    ];
+    for (route, relative, body) in files {
+        let path = workspace.join(relative);
+        fs::create_dir_all(path.parent().expect("folder"))?;
+        symlink(&outside, path.with_extension("tmp.ah-sdk-write"))?;
+        let written = call(Method::PUT, route, Some(body.clone())).await?;
+        assert_eq!(written.status(), StatusCode::OK, "{route}");
+        let own = fs::read_to_string(&path)?;
+        if route.starts_with("memory") {
+            let added = call(
+                Method::POST,
+                &format!("{route}/append"),
+                Some(entry.clone()),
+            )
+            .await?;
+            assert_eq!(added.status(), StatusCode::OK);
+            assert_eq!(fs::read_to_string(&path)?, "a note and more");
+        }
+        fs::remove_file(&path)?;
+        symlink(&outside, &path)?;
+        let mut answers = vec![
+            call(Method::GET, route, None).await?,
+            call(Method::PUT, route, Some(body)).await?,
+        ];
+        if route.starts_with("memory") {
+            answers.push(
+                call(
+                    Method::POST,
+                    &format!("{route}/append"),
+                    Some(entry.clone()),
+                )
+                .await?,
+            );
+        }
+        for answer in answers {
+            let (status, text) = (answer.status(), answer.text().await?);
+            log.record(format!("{route}: {status} {text}"));
+            assert!(!status.is_success(), "{route}: {status}");
+            assert!(!text.contains("kept"), "{route}: {text}");
+        }
+        assert!(path.is_symlink(), "{route}");
+        fs::remove_file(&path)?;
+        fs::write(&path, own)?;
+        let read = call(Method::GET, route, None).await?;
+        assert_eq!(read.status(), StatusCode::OK, "{route}");
+    }
+    let graph = workspace.join(".ah/graph");
+    fs::create_dir_all(&graph)?;
+    symlink(&outside, graph.join("graph.json"))?;
+    let read = call(Method::GET, "graph", None).await?;
+    assert!(!read.status().is_success(), "graph: {}", read.status());
+    assert_eq!(fs::read_to_string(&outside)?, "{\"kept\": true}");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sdk_loop_state_etag_conflict() -> anyhow::Result<()> {
     let mut log = TestLog::new("loop-state-etag-conflict");
     let temp = tempfile::tempdir()?;

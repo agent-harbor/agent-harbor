@@ -62,6 +62,9 @@ sha2 = { workspace = true }
 # The manager_journal tests resolve the real schema assets, including an
 # overlay directory, through the loader `ah lint` uses.
 ah-lib-loader = { workspace = true }
+# A test that needs a place it cannot write to records its skip where
+# there is none.
+ci-skip-tracker = { workspace = true }
 jsonschema = "0.29"
 # Capability advertisement (M8.a): the integration test in
 # tests/executor_features_round_trip.rs round-trips a FeatureDescriptor

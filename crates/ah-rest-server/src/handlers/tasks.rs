@@ -24,6 +24,7 @@ use crate::fleet_assignment::{
     AvailableHost, FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet,
 };
 use crate::handlers::agentharborfs::require_agentharborfs_branch_access;
+use crate::handlers::context_files::CONTEXT_FILE_LIMIT;
 use crate::handlers::sessions::{
     legacy_session_material_exists, load_session_events, load_session_events_batch,
     public_session_event_json, require_tenant_session,
@@ -31,6 +32,7 @@ use crate::handlers::sessions::{
 use crate::models::InternalSession;
 use crate::sandbox_defaults::resolve_sandbox_defaults_for_host;
 use crate::state::AppState;
+use crate::workspace_files::{Links, WorkspaceFiles};
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::PullRpcRequest;
@@ -2409,8 +2411,14 @@ pub(crate) async fn create_task_from_body(
             }
 
             // Step 2: Load agent memory files
-            let memory_files =
-                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
+            let memory_files = {
+                let ws = workspace_path.to_string();
+                tokio::task::spawn_blocking(move || {
+                    super::manager_agent::load_memory_files(std::path::Path::new(&ws))
+                })
+                .await
+                .map_err(|e| ServerError::Internal(format!("memory file task failed: {e}")))?
+            };
 
             // Step 3: Build enriched manager agent prompt
             let manager_prompt = super::manager_agent::build_manager_prompt(
@@ -2709,8 +2717,14 @@ pub(crate) async fn create_task_from_body(
             }
 
             // Step 2: Load agent memory files
-            let memory_files =
-                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
+            let memory_files = {
+                let ws = workspace_path.to_string();
+                tokio::task::spawn_blocking(move || {
+                    super::manager_agent::load_memory_files(std::path::Path::new(&ws))
+                })
+                .await
+                .map_err(|e| ServerError::Internal(format!("memory file task failed: {e}")))?
+            };
 
             // Step 3: Build enriched manager agent prompt
             let manager_prompt = super::manager_agent::build_manager_prompt(
@@ -4331,12 +4345,13 @@ pub(crate) fn read_loop_state_metadata(
     session_ids: &[String],
 ) -> LoopStateMetadata {
     // Try the standard location first
-    let loop_state_path = FilePath::new(workspace_path)
-        .join(".ah")
-        .join("loop-state")
-        .join("loop-state.json");
-
-    let (content, modified_at) = match read_file_with_modified_at(&loop_state_path) {
+    let standard = WorkspaceFiles::open(FilePath::new(workspace_path)).and_then(|workspace| {
+        read_file_with_modified_at(
+            &workspace,
+            &FilePath::new(LOOP_STATE_DIRECTORY).join("loop-state.json"),
+        )
+    });
+    let (content, modified_at) = match standard {
         Ok(result) => result,
         Err(_) => {
             if let Some((c, modified_at)) = read_newest_task_dump_file_with_modified_at(
@@ -4358,15 +4373,42 @@ pub(crate) fn read_loop_state_metadata(
     metadata
 }
 
+/// The loop driver's folder, relative to the workspace. Sessions write in it:
+/// its files are used only as regular files that no link leads to
+/// ([`WorkspaceFiles`]).
+const LOOP_STATE_DIRECTORY: &str = ".ah/loop-state";
+
+/// The text of the file `path`, relative to the workspace. One that exists
+/// and is not used gets a line in the log.
+fn read_loop_state_file(workspace: &WorkspaceFiles, path: &FilePath) -> std::io::Result<String> {
+    let limit = ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES;
+    workspace
+        .read(path, limit, Links::Refused, |_| true)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        .inspect_err(|error| {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(file = %path.display(), %error, "a loop state file is not used");
+            }
+        })
+}
+
+/// The text of `file_name` in the loop driver's folder of the workspace at
+/// `workspace_path`; `None` when it cannot be read.
+fn read_standard_loop_state_file(workspace_path: &str, file_name: &str) -> Option<String> {
+    let workspace = WorkspaceFiles::open(FilePath::new(workspace_path)).ok()?;
+    read_loop_state_file(
+        &workspace,
+        &FilePath::new(LOOP_STATE_DIRECTORY).join(file_name),
+    )
+    .ok()
+}
+
 fn read_file_with_modified_at(
+    workspace: &WorkspaceFiles,
     path: &FilePath,
 ) -> Result<(String, Option<chrono::DateTime<chrono::Utc>>), std::io::Error> {
-    let content = std::fs::read_to_string(path)?;
-    let modified_at = path
-        .metadata()
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map(chrono::DateTime::<chrono::Utc>::from);
+    let content = read_loop_state_file(workspace, path)?;
+    let modified_at = workspace.modified(path).ok().map(chrono::DateTime::<chrono::Utc>::from);
     Ok((content, modified_at))
 }
 
@@ -4386,28 +4428,33 @@ fn read_newest_task_dump_file_with_modified_at(
     session_ids: &[String],
     file_name: &str,
 ) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
-    let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
-    let entries = std::fs::read_dir(&dump_base).ok()?;
-    let newest = entries
-        .flatten()
-        .filter_map(|entry| {
-            let dump_dir = entry.path();
-            if !dump_task_config_matches(&dump_dir, task_id, session_ids) {
+    let workspace = WorkspaceFiles::open(FilePath::new(workspace_path)).ok()?;
+    let dump_base = FilePath::new(LOOP_STATE_DIRECTORY);
+    let newest = workspace
+        .list_folders(dump_base)
+        .ok()?
+        .into_iter()
+        .filter_map(|dump| {
+            let dump_dir = dump_base.join(dump);
+            if !dump_task_config_matches(&workspace, &dump_dir, task_id, session_ids) {
                 return None;
             }
             let candidate = dump_dir.join(file_name);
-            let metadata = candidate.metadata().ok()?;
-            let modified = metadata.modified().ok()?;
-            metadata.is_file().then_some((modified, candidate))
+            Some((workspace.modified(&candidate).ok()?, candidate))
         })
         .max_by_key(|(modified, _)| *modified)?
         .1;
 
-    read_file_with_modified_at(&newest).ok()
+    read_file_with_modified_at(&workspace, &newest).ok()
 }
 
-fn dump_task_config_matches(dump_dir: &FilePath, task_id: &str, session_ids: &[String]) -> bool {
-    let content = match std::fs::read_to_string(dump_dir.join("task-config.json")) {
+fn dump_task_config_matches(
+    workspace: &WorkspaceFiles,
+    dump_dir: &FilePath,
+    task_id: &str,
+    session_ids: &[String],
+) -> bool {
+    let content = match read_loop_state_file(workspace, &dump_dir.join("task-config.json")) {
         Ok(content) => content,
         Err(_) => return false,
     };
@@ -4668,11 +4715,8 @@ fn read_startup_decision_log_message(
     task_id: &str,
     session_ids: &[String],
 ) -> Option<String> {
-    let standard_path = FilePath::new(workspace_path)
-        .join(".ah")
-        .join("loop-state")
-        .join("startup-decision.json");
-    let content = std::fs::read_to_string(standard_path).ok().or_else(|| {
+    let standard = read_standard_loop_state_file(workspace_path, "startup-decision.json");
+    let content = standard.or_else(|| {
         read_newest_task_dump_file(
             workspace_path,
             task_id,
@@ -5454,11 +5498,8 @@ fn read_loop_state_parent_session_id(
     task_id: &str,
     session_ids: &[String],
 ) -> Option<String> {
-    let standard_task_config_path = FilePath::new(workspace_path)
-        .join(".ah")
-        .join("loop-state")
-        .join("task-config.json");
-    let content = std::fs::read_to_string(&standard_task_config_path).ok().or_else(|| {
+    let standard = read_standard_loop_state_file(workspace_path, "task-config.json");
+    let content = standard.or_else(|| {
         read_newest_task_dump_file(workspace_path, task_id, session_ids, "task-config.json")
     })?;
     parent_session_id_from_task_config(&content)
@@ -5990,15 +6031,9 @@ pub async fn get_features(
 ///
 /// Returns an empty Vec if the file does not exist or cannot be parsed.
 fn read_feature_catalog(workspace_path: &str) -> Vec<ah_rest_api_contract::FeatureEntry> {
-    let feature_catalog_path = FilePath::new(workspace_path)
-        .join(".ah")
-        .join("loop-state")
-        .join("feature-catalog.json");
-
-    match std::fs::read_to_string(&feature_catalog_path) {
-        Ok(content) => parse_feature_catalog(&content),
-        Err(_) => Vec::new(),
-    }
+    read_standard_loop_state_file(workspace_path, "feature-catalog.json")
+        .map(|content| parse_feature_catalog(&content))
+        .unwrap_or_default()
 }
 
 /// A `feature-catalog.json`'s features; none when it does not parse.
@@ -6061,9 +6096,18 @@ fn merge_context_files(
     for file_path in context_files {
         validate_context_file_path(file_path, workspace_path)?;
 
-        // Read a snippet from the file (first 500 chars) for the prompt context
-        let full_path = workspace_path.join(file_path);
-        let snippet = std::fs::read_to_string(&full_path)
+        // Read a snippet from the file (first 500 chars) for the prompt context.
+        // A link in the workspace is followed to a place in it.
+        let snippet = WorkspaceFiles::open(workspace_path)
+            .and_then(|workspace| {
+                // `./` names the same place.
+                let path: PathBuf = std::path::Path::new(file_path)
+                    .components()
+                    .filter(|part| !matches!(part, std::path::Component::CurDir))
+                    .collect();
+                workspace.read(&path, CONTEXT_FILE_LIMIT, Links::Inside, |_| true)
+            })
+            .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
             .map(|content| {
                 let truncated: String = content.chars().take(500).collect();
                 if content.len() > 500 {
@@ -7585,6 +7629,115 @@ mod tests {
         assert!(message.contains("deterministic startup decision"));
     }
 
+    /// The loop driver's files are read from its folder in the workspace: what a
+    /// link leads to is not used, and a pipe does not hold the reader.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn loop_state_files_are_read_without_links() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("folder");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).expect("folder");
+        let files = [
+            (
+                "loop-state.json",
+                r#"{"phase": "outside", "sessionIds": ["s-1"]}"#,
+            ),
+            (
+                "task-config.json",
+                r#"{"taskId": "task-test", "parentSessionId": "outside"}"#,
+            ),
+            (
+                "startup-decision.json",
+                r#"{"strategy": "PLANNING", "reasoning": "outside"}"#,
+            ),
+            (
+                "feature-catalog.json",
+                r#"[{"id": "F1", "name": "outside", "description": "", "category": "", "priority": "", "status": ""}]"#,
+            ),
+        ];
+        for (name, content) in files {
+            std::fs::write(outside.join(name), content).expect("file outside");
+        }
+        // What the four readers find, whichever file they fell back to.
+        let found = |workspace: &std::path::Path| {
+            let workspace = workspace.to_string_lossy();
+            [
+                read_loop_state_metadata(&workspace, "task-test", &[]).modified_at.is_some(),
+                read_loop_state_parent_session_id(&workspace, "task-test", &[]).is_some(),
+                read_startup_decision_log_message(&workspace, "task-test", &[]).is_some(),
+                read_standard_loop_state_file(&workspace, "feature-catalog.json").is_some(),
+            ]
+        };
+        let copy = |folder: &std::path::Path| {
+            std::fs::create_dir_all(folder).expect("folder");
+            for (name, _) in files {
+                std::fs::copy(outside.join(name), folder.join(name)).expect("copy");
+            }
+        };
+        let workspace = |name: &str| {
+            let workspace = temp.path().join(name);
+            std::fs::create_dir_all(workspace.join(".ah")).expect("workspace");
+            workspace
+        };
+
+        let plain = workspace("plain");
+        copy(&plain.join(".ah/loop-state"));
+        assert_eq!(found(&plain), [true; 4], "control: files");
+        let dump = workspace("dump");
+        copy(&dump.join(".ah/loop-state/run-1"));
+        assert_eq!(found(&dump), [true, true, true, false], "control: a dump");
+
+        let linked = workspace("linked-files");
+        for folder in ["", "run-1"] {
+            let folder = linked.join(".ah/loop-state").join(folder);
+            std::fs::create_dir_all(&folder).expect("folder");
+            for (name, _) in files {
+                symlink(outside.join(name), folder.join(name)).expect("link");
+            }
+        }
+        assert_eq!(found(&linked), [false; 4], "links to files");
+        // Only the dump's own file is a link.
+        let config = linked.join(".ah/loop-state/run-1/task-config.json");
+        std::fs::remove_file(&config).expect("remove");
+        std::fs::copy(outside.join("task-config.json"), &config).expect("copy");
+        assert_eq!(found(&linked), [false, true, false, false]);
+
+        let inside = workspace("linked-inside");
+        copy(&inside.join("kept"));
+        std::fs::create_dir(inside.join(".ah/loop-state")).expect("folder");
+        for (name, _) in files {
+            symlink(
+                std::path::Path::new("../../kept").join(name),
+                inside.join(".ah/loop-state").join(name),
+            )
+            .expect("link");
+        }
+        assert_eq!(
+            found(&inside),
+            [false; 4],
+            "links to files in the workspace"
+        );
+
+        let folder = workspace("linked-folder");
+        symlink(&outside, folder.join(".ah/loop-state")).expect("link");
+        assert_eq!(found(&folder), [false; 4], "a link to the folder");
+        let dumps = workspace("linked-dump");
+        std::fs::create_dir(dumps.join(".ah/loop-state")).expect("folder");
+        symlink(&outside, dumps.join(".ah/loop-state/run-1")).expect("link");
+        assert_eq!(found(&dumps), [false; 4], "a link to a dump");
+
+        let pipes = workspace("pipes");
+        std::fs::create_dir(pipes.join(".ah/loop-state")).expect("folder");
+        for (name, _) in files {
+            let path = pipes.join(".ah/loop-state").join(name);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.expect("mkfifo").success());
+        }
+        assert_eq!(found(&pipes), [false; 4], "pipes");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn startup_decision_log_message_ignores_unmatched_dump_directory() {
@@ -7648,6 +7801,44 @@ mod tests {
 
         let request: CreateTaskRequest = serde_json::from_value(json).expect("should deserialize");
         assert_eq!(request.context_files, None);
+    }
+
+    /// A named file is read in the workspace, through a link only to a place in
+    /// it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_context_snippet_comes_from_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("folder");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("docs")).expect("workspace");
+        std::fs::write(workspace.join("docs/a.md"), "in the workspace").expect("file");
+        symlink("docs/a.md", workspace.join("link.md")).expect("link");
+        let pipe = workspace.join("pipe.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo").success());
+        let snippet = |name: &str| {
+            merge_context_files(&[name.to_string()], &[], &workspace)
+                .map(|results| results[0].snippet.clone())
+        };
+        for name in ["docs/a.md", "./docs/a.md", "link.md"] {
+            assert_eq!(
+                snippet(name).expect("snippet"),
+                "in the workspace",
+                "{name}"
+            );
+        }
+        for name in ["pipe.md", "none.md", "docs"] {
+            assert_eq!(
+                snippet(name).expect("snippet"),
+                "(file not readable)",
+                "{name}"
+            );
+        }
+        std::fs::write(temp.path().join("outside.md"), "outside").expect("file");
+        symlink(temp.path().join("outside.md"), workspace.join("out.md")).expect("link");
+        assert!(snippet("out.md").is_err());
     }
 
     #[test]

@@ -71,6 +71,15 @@ impl Ledger {
         &self.dir
     }
 
+    /// Whether `path` is the ledger's directory or lies in it, under any
+    /// spelling. One that cannot be resolved is taken to be.
+    pub fn holds(&self, path: &Path) -> bool {
+        match (self.dir.canonicalize(), path.canonicalize()) {
+            (Ok(dir), Ok(path)) => path.starts_with(dir),
+            _ => true,
+        }
+    }
+
     fn record_path(&self, job_id: &str) -> PathBuf {
         self.dir.join(format!("{job_id}.json"))
     }

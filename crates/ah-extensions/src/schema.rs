@@ -2304,6 +2304,13 @@ impl ExtensionManifest {
                 self.name, self.name
             )));
         }
+        if !crate::is_extension_name(&self.name) {
+            return Err(ExtensionError::Validation(format!(
+                "extension name '{}' may have only ASCII letters, digits, '-' and '_', and \
+                 begins with a letter or a digit",
+                self.name
+            )));
+        }
         if ah_config_types::extensions::is_reserved_extension_name(&self.name) {
             return Err(ExtensionError::Validation(format!(
                 "extension name '{}' is reserved: [extensions] uses `{}` for its own key, so \

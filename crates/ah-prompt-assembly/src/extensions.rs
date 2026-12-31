@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ah_extensions::enablement::ExtensionFacts;
-use ah_extensions::store::{ExtensionStore, ref_name};
+use ah_extensions::store::{ExtensionStore, link_note, ref_name};
 use ah_extensions::{ExtensionManifest, VersionIdentity};
 use anyhow::Context as _;
 
@@ -145,13 +145,15 @@ pub fn load_extensions(
 ) -> anyhow::Result<Vec<AssemblyExtension>> {
     let mut loaded = Vec::with_capacity(references.len());
     for reference in references {
-        let name = ref_name(reference);
-        let dir = store.extension_dir(&name).ok_or_else(|| {
+        let not_installed = || {
             anyhow::anyhow!(
-                "the session's Extension '{name}' is not installed, so its prompt fragments \
-                 cannot be assembled"
+                "the session's Extension '{reference}' is not installed, so its prompt fragments \
+                 cannot be assembled{}",
+                link_note(store, [reference.as_str()])
             )
-        })?;
+        };
+        let name = ref_name(reference).ok_or_else(not_installed)?;
+        let dir = store.extension_dir(&name).ok_or_else(not_installed)?;
         let extension = AssemblyExtension::load(
             &dir,
             option_overrides(config, &name, per_task.get(&name)),

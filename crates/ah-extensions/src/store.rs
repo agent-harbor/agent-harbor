@@ -8,11 +8,11 @@
 //! Shared by the launch path, the `ah extensions` CLI, and the REST server so the
 //! store contract has one definition.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ah_config_types::extensions::MANIFEST_FILENAMES;
 
-use crate::ExtensionRef;
+use crate::{ExtensionRef, is_extension_name};
 
 /// Locates an Extension's on-disk source directory (an `extension.toml` or `extra.toml` plus its
 /// payload) by reference name.
@@ -36,10 +36,23 @@ pub trait ExtensionStore {
     fn extension_names(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The Extension names, sorted, that have a link in this store and no
+    /// installed Extension. A link is not used ([`unused_link`] says so); a
+    /// store that is not on disk has none.
+    fn unused_links(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A filesystem [`ExtensionStore`]: an Extension named `foo` lives at
 /// `<root>/foo/extension.toml` (or `extra.toml`), searched across the configured roots in order.
+///
+/// `foo` is an Extension's name ([`is_extension_name`]), asked before a path is
+/// made of it, and the spelling of the folder itself also where the filesystem
+/// does not tell upper from lower case. The folder is one of the root's own: a
+/// link in its place is no Extension, and neither is a folder whose manifest has
+/// another name.
 pub struct DirExtensionStore {
     roots: Vec<PathBuf>,
 }
@@ -63,44 +76,97 @@ impl DirExtensionStore {
 
 impl ExtensionStore for DirExtensionStore {
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
-        for root in &self.roots {
-            let dir = root.join(name);
-            // Either manifest spelling locates the directory; choosing between
-            // them, and refusing a directory with both, is the loader's job.
-            if MANIFEST_FILENAMES.iter().any(|manifest| dir.join(manifest).is_file()) {
-                return Some(dir);
-            }
+        if !is_extension_name(name) {
+            return None;
         }
-        None
+        self.roots.iter().find_map(|root| {
+            entries(root)
+                .find(|entry| entry.file_name() == name && is_extension(entry))
+                .map(|entry| entry.path())
+        })
     }
 
     fn extension_names(&self) -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
         for root in &self.roots {
-            let Ok(entries) = std::fs::read_dir(root) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+            for entry in entries(root) {
                 let Ok(name) = entry.file_name().into_string() else {
                     continue;
                 };
                 // Same test as `extension_dir`, so a listed name always resolves.
-                if self.extension_dir(&name).is_some() {
+                if is_extension_name(&name) && is_extension(&entry) {
                     names.insert(name);
                 }
             }
         }
         names.into_iter().collect()
     }
+
+    fn unused_links(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = self
+            .roots
+            .iter()
+            .flat_map(|root| entries(root))
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_extension_name(name) && self.extension_dir(name).is_none())
+            .collect();
+        names.into_iter().collect()
+    }
 }
 
-/// The Extension name of a `name[@version]` reference, falling back to the trimmed
-/// raw string when it does not parse.
-pub fn ref_name(reference: &str) -> String {
-    reference
-        .parse::<ExtensionRef>()
-        .map(|parsed| parsed.name)
-        .unwrap_or_else(|_| reference.trim().to_string())
+/// What the store root `root` holds.
+fn entries(root: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(root).into_iter().flatten().flatten()
+}
+
+/// Whether an entry of a store root is an Extension's folder: a folder itself,
+/// not a link to one, with a manifest of its name that is a file, not a link to
+/// one. One whose manifest cannot be read is: the loader says what is wrong
+/// with it.
+fn is_extension(entry: &std::fs::DirEntry) -> bool {
+    // Either manifest spelling locates the directory; choosing between them, and
+    // refusing a directory with both, is the loader's job.
+    entry.file_type().is_ok_and(|kind| kind.is_dir())
+        && MANIFEST_FILENAMES.iter().any(|manifest| {
+            std::fs::symlink_metadata(entry.path().join(manifest)).is_ok_and(|meta| meta.is_file())
+        })
+        && !crate::payload::manifest_name(&entry.path())
+            .is_ok_and(|name| entry.file_name() != name.as_str())
+}
+
+/// What to do about the link that `name` is in the store. It does not say where
+/// the link leads.
+pub fn unused_link(name: &str) -> String {
+    format!(
+        "{name} is a link in the Extension store and is not used. Copy the folder there, or make \
+         the whole store a link."
+    )
+}
+
+/// What a refusal says at its end when `store` does not find `references`:
+/// [`unused_link`] for each that is a link there, nothing for the others.
+pub fn link_note<'a, S>(store: &S, references: impl IntoIterator<Item = &'a str>) -> String
+where
+    S: ExtensionStore + ?Sized,
+{
+    let links = store.unused_links();
+    let notes: Vec<String> = references
+        .into_iter()
+        .filter_map(ref_name)
+        .filter(|name| links.contains(name))
+        .map(|name| unused_link(&name))
+        .collect();
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(". {}", notes.join(" "))
+    }
+}
+
+/// The Extension name of a `name[@version]` reference, `None` when it is not one.
+pub fn ref_name(reference: &str) -> Option<String> {
+    reference.parse::<ExtensionRef>().ok().map(|parsed| parsed.name)
 }
 
 /// The primary (writable) Extension store root — `$AH_HOME/extensions`, honoring

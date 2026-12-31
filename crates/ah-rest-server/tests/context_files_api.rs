@@ -366,6 +366,68 @@ async fn auto_discovered_symlink_context_file_is_not_served() {
     server.abort();
 }
 
+/// A registered file whose folder became a link after the task was created is
+/// neither read nor written, and a write uses no name that can be guessed.
+#[cfg(unix)]
+#[tokio::test]
+async fn registered_context_file_stays_in_the_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace").to_string_lossy().into_owned();
+    let folder = std::path::Path::new(&workspace).join(".ah/plans");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("notes.md"), "own notes\n").unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("notes.md"), "kept outside\n").unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("notes.md"),
+        folder.join("notes.tmp.ah-context-write"),
+    )
+    .unwrap();
+    let registered = vec![ContextFile {
+        name: "notes".into(),
+        path: folder.join("notes.md").to_string_lossy().into_owned(),
+        purpose: "Notes".into(),
+        editable: true,
+        append_only: false,
+        last_modified: String::new(),
+        size: None,
+        etag: String::new(),
+        source: ContextFileSource::Registered,
+    }];
+    let (base_url, server) = spawn_mock_server().await;
+    let task_id = create_task_and_get_id(
+        &base_url,
+        &task_request_with_context("context folder", Some(workspace.clone()), registered),
+    )
+    .await;
+    let client = Client::new();
+    let url = format!("{base_url}/api/v1/tasks/{task_id}/context-files/notes");
+    let append = serde_json::json!({ "text": "added\n" });
+
+    let put = client.put(&url).body("new notes\n").send().await.unwrap();
+    assert_eq!(put.status(), 200);
+    let added = client.post(format!("{url}/append")).json(&append).send().await.unwrap();
+    assert_eq!(added.status(), 200);
+    let content = std::fs::read_to_string(folder.join("notes.md")).unwrap();
+    assert_eq!(content, "new notes\nadded\n");
+
+    std::fs::rename(&folder, folder.with_file_name("moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, &folder).unwrap();
+    let read = client.get(&url).send().await.unwrap();
+    assert!(!read.status().is_success(), "{}", read.status());
+    assert!(!read.text().await.unwrap().contains("kept outside"));
+    let put = client.put(&url).body("new notes\n").send().await.unwrap();
+    assert!(!put.status().is_success(), "{}", put.status());
+    let added = client.post(format!("{url}/append")).json(&append).send().await.unwrap();
+    assert!(!added.status().is_success(), "{}", added.status());
+    let content = std::fs::read_to_string(outside.join("notes.md")).unwrap();
+    assert_eq!(content, "kept outside\n");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+
+    server.abort();
+}
+
 /// GET serves the file content with an ETag header. PUT honouring
 /// `If-Match` updates the file; a stale `If-Match` returns 412.
 #[tokio::test]

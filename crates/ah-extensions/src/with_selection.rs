@@ -38,7 +38,7 @@ use std::collections::BTreeSet;
 use crate::schema::{
     DEPARTMENT_PRESET_CATEGORY, ExtensionManifest, SAAS_CONNECTOR_CATEGORY, load_extension,
 };
-use crate::store::{ExtensionStore, ref_name};
+use crate::store::{ExtensionStore, link_note, ref_name};
 
 /// Why a `--with` selection could not be expanded.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
@@ -157,10 +157,15 @@ where
     let mut roots: Vec<(String, String)> = Vec::new();
     for reference in requested {
         let reference = reference.trim();
-        let name = ref_name(reference);
-        if name.is_empty() {
+        if reference.is_empty() {
             return Err(WithSelectionError::EmptyName);
         }
+        let Some(name) = ref_name(reference) else {
+            return Err(WithSelectionError::Unknown {
+                name: reference.to_string(),
+                known: describe_known_extensions(&known_names()),
+            });
+        };
         // The same reference twice is one request; two different pins of one
         // name are both kept, and reported by the set resolver.
         if !out.iter().any(|existing| existing == reference) {
@@ -231,7 +236,8 @@ where
 
 /// [`expand_connector_selection`] over an [`ExtensionStore`]: manifests are
 /// loaded and validated from the directory the store resolves each name to
-/// ([`load_extension`]), and the known names are the store's own listing.
+/// ([`load_extension`]), and the known names are the store's own listing. A name
+/// that is a link in the store is said to be one ([`link_note`]).
 ///
 /// # Errors
 ///
@@ -253,6 +259,21 @@ where
         },
         || store.extension_names(),
     )
+    .map_err(|mut error| {
+        if let WithSelectionError::Unknown {
+            name: wanted,
+            known,
+        }
+        | WithSelectionError::MissingDependency {
+            dependency: wanted,
+            known,
+            ..
+        } = &mut error
+        {
+            known.push_str(&link_note(store, [wanted.as_str()]));
+        }
+        error
+    })
 }
 
 #[cfg(test)]

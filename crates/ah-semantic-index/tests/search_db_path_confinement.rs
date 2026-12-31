@@ -31,7 +31,10 @@ use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
 use ah_semantic_index::index_db::IndexDb;
 use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
-use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex as _};
+use ah_semantic_index::{
+    DocType, DocumentMeta, IndexQueryRequest, SemanticIndex as _, query_index_in_process,
+    workspace_index,
+};
 use common::Log;
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt as _;
@@ -300,6 +303,43 @@ async fn search_index_db_removes_a_planted_rollback_journal() {
     assert_eq!(index.document_count().await.unwrap(), 0);
     drop(index);
     assert!(!journal.exists(), "the planted journal is gone");
+}
+
+/// A server's query reads the workspace's index in the same way: a planted
+/// journal is not played back, and a link is refused.
+#[tokio::test]
+async fn a_query_request_reads_the_index_in_the_state_directory() {
+    let log = Log::new("a_query_request_reads_the_index_in_the_state_directory");
+    let fixture = Fixture::new();
+    let before = fixture.home_listing();
+    let request = || IndexQueryRequest {
+        workspace: fixture.repo.clone(),
+        query: None,
+        options: Default::default(),
+        embedding: None,
+    };
+    let database = fixture.repo.join(".ah/semantic-index.db");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let (page_size, pages) = rollback_mode_database(&database);
+    let journal = fixture.repo.join(".ah/semantic-index.db-journal");
+    let named = fixture.home.join("semantic-index.db");
+    std::fs::write(&journal, hot_journal(page_size, pages, &named)).unwrap();
+    let answer = query_index_in_process(request()).await;
+    log.write(&format!("planted journal: {answer:?}"));
+    assert_eq!(fixture.home_listing(), before, "a planted journal");
+    assert_eq!(answer.unwrap().document_count, 0);
+
+    std::fs::remove_file(&database).unwrap();
+    symlink(fixture.home.join("semantic-index.db"), &database).unwrap();
+    let error = query_index_in_process(request()).await.expect_err("a link is refused");
+    log.write(&format!("link: {error}"));
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert_eq!(fixture.home_listing(), before, "a link");
+
+    let missing = fixture.repo.join("missing");
+    assert!(!workspace_index(&missing).exists().unwrap());
+    assert!(!workspace_index(&missing).remove().unwrap());
+    assert!(!missing.exists(), "looking makes no folder");
 }
 
 #[tokio::test]

@@ -26,7 +26,9 @@ use crate::org::OrgContext;
 use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
-use crate::store::{DirExtensionStore, extensions_store_root, extensions_store_roots, ref_name};
+use crate::store::{
+    DirExtensionStore, ExtensionStore, extensions_store_root, extensions_store_roots, ref_name,
+};
 use crate::{Extension, ExtensionRef, load_extension};
 
 /// The grant that gates an outward Marketplace publish
@@ -330,7 +332,7 @@ pub fn effective_default(provenance: &Provenance) -> DefaultSet {
     let store = DirExtensionStore::new(extensions_store_roots());
     let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
         store
-            .extra_dir(&ref_name(reference))
+            .extension_dir(&ref_name(reference)?)
             .and_then(|dir| load_extension(&dir).ok())
             .map(|e| e.is_privileged())
     });
@@ -343,27 +345,7 @@ pub fn effective_default(provenance: &Provenance) -> DefaultSet {
 /// Extension names installed in the local store (`<root>/<name>/extension.toml`, or
 /// the legacy `extra.toml`).
 pub fn installed_extensions() -> Vec<String> {
-    let mut names = Vec::new();
-    for root in extensions_store_roots() {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if ah_config_types::extensions::MANIFEST_FILENAMES
-                .iter()
-                .any(|manifest| path.join(manifest).is_file())
-            {
-                if let Some(name) = entry.file_name().to_str() {
-                    if !names.iter().any(|n| n == name) {
-                        names.push(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    names.sort();
-    names
+    DirExtensionStore::new(extensions_store_roots()).extension_names()
 }
 
 /// Locate an Extension's source directory in the local store.
@@ -934,6 +916,28 @@ pub use installed_extensions as list_installed;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The floor of `extensions.trust.unsigned` when no trusted layer names a
+    /// value is this engine's default: the two cannot drift apart.
+    #[test]
+    fn the_engine_default_is_the_floor_of_unsigned() {
+        use ah_config_types::policy_floor::{
+            SecurityCriticalKey, SecurityValue, intrinsic_safe_value,
+        };
+        let Some(SecurityValue::Text(rung)) =
+            intrinsic_safe_value(SecurityCriticalKey::ExtensionsTrustUnsigned)
+        else {
+            panic!("extensions.trust.unsigned has a floor of its own");
+        };
+        assert_eq!(
+            TrustPolicy::from_tokens(Some(rung.as_str()), None),
+            TrustPolicy::default()
+        );
+        assert_ne!(
+            TrustPolicy::from_tokens(Some("allow"), None),
+            TrustPolicy::default()
+        );
+    }
 
     /// Self-Hosted-Fleet M9: `ah extensions add/remove` edit `[extensions] default`
     /// as a format-preserving patch through the compare-and-swap writer.

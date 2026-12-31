@@ -335,7 +335,15 @@ streamed to this terminal, and `ah sandbox` exits with the job's exit status.
 Ctrl-C destroys the job. Piped (non-terminal) stdin of up to 1 MiB and this
 process's environment are forwarded to the job. The daemon runs the job
 through the same sandbox launcher as the direct path, always in static mode
-with the escape hatch disabled.
+with the escape hatch disabled. The forwarded environment is the job command's
+only. The launcher runs with the daemon's environment, so its configuration
+and the data its sandbox hides are the daemon's, as for any sandbox job
+([Direct-Sandbox-Launch § The launcher's environment](../REST-Service/Direct-Sandbox-Launch.md#the-launchers-environment)).
+The job's `workingDirectory` is this process's current directory. The daemon
+refuses it (`400`, nothing runs) unless it lies below the daemon's workspace
+roots and passes the other checks of
+[Direct-Sandbox-Launch.md](../REST-Service/Direct-Sandbox-Launch.md)
+(`workingDirectory`), so run it from such a directory.
 
 - `--via-daemon`:
   Run as a sandbox job of the local daemon (auto-started). Environment: `AH_SANDBOX_VIA_DAEMON=1`.

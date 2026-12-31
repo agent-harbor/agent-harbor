@@ -13,6 +13,7 @@
 //! - `e2e_branch_hook_persisted_consent_and_reprompt_on_change`
 //! - `e2e_branch_hook_third_party_grant_refused`
 //! - `e2e_a_grant_decides_by_the_layer_that_sets_a_hook`
+//! - `e2e_a_repository_does_not_let_its_agent_ask_for_domains`
 //! - `e2e_config_explain_security_reports_branch_hooks`
 //! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
 //! - `e2e_branch_create_branch_id_is_honoured_only_for_an_open_obligation`
@@ -1130,9 +1131,61 @@ fn e2e_a_hook_consent_without_a_repository_does_not_count() {
     assert!(!output.status.success());
 }
 
+/// `ah agent start` in `repo`, with `global` options in front, of an ACP
+/// command that is `agent`, a program that ends at once: the launch itself fails
+/// after it.
+#[cfg(unix)]
+fn launch_in(repo: &Path, profile: &Path, home: &Path, agent: &Path, global: &[&str]) -> Output {
+    let mut command = ah(profile);
+    for name in [
+        "TMUX",
+        "AH_API_BASE_URL",
+        "AH_TASK_MANAGER_SOCKET",
+        "AH_SESSION_ID",
+        "AH_RECORDER_IPC_SOCKET",
+        "AH_NOTIFICATION_SOCKET",
+        "AH_BRANCH_ID",
+        "AH_BRANCH_PATH",
+        "IN_AGENT_SHELL",
+        "AH_ACP_AGENT_CMD",
+        "AH_THIRD_PARTY_GRANT",
+        "AH_NET_ALLOW_DYNAMIC_DOMAINS",
+        "AH_NET_CONFIG_JSON",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .args(global)
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--no-sandbox",
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "git",
+            "--prompt",
+            "hi",
+            "--acp-agent-cmd",
+        ])
+        .arg(agent)
+        .env("HOME", home)
+        .env("AH_HOME", home)
+        .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
+        .env("AH_DAEMON_INPROC", "1")
+        .env("AH_LEAK_GC_ENABLED", "0")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .expect("run agent start")
+}
+
 /// `ah agent start` prepares its branch with `ah branch create`: started in
-/// such a repository, it runs neither command and starts its agent: an ACP
-/// command that leaves a file and ends, so the launch itself fails after it.
+/// such a repository, it runs neither command and starts its agent.
 #[cfg(unix)]
 #[test]
 fn e2e_a_launch_in_a_repository_with_a_branch_list_runs_no_hook() {
@@ -1150,51 +1203,66 @@ fn e2e_a_launch_in_a_repository_with_a_branch_list_runs_no_hook() {
         ),
     )
     .expect("the stand-in agent");
-    let mut command = ah(profile.path());
-    for name in [
-        "TMUX",
-        "AH_API_BASE_URL",
-        "AH_TASK_MANAGER_SOCKET",
-        "AH_SESSION_ID",
-        "AH_RECORDER_IPC_SOCKET",
-        "AH_NOTIFICATION_SOCKET",
-        "AH_BRANCH_ID",
-        "AH_BRANCH_PATH",
-        "IN_AGENT_SHELL",
-        "AH_ACP_AGENT_CMD",
-        "AH_THIRD_PARTY_GRANT",
-    ] {
-        command.env_remove(name);
-    }
-    let output = command
-        .args([
-            "agent",
-            "start",
-            "--agent",
-            "acp",
-            "--no-sandbox",
-            "--no-record",
-            "--non-interactive",
-            "--working-copy",
-            "worktree",
-            "--fs-snapshots",
-            "git",
-            "--prompt",
-            "hi",
-            "--acp-agent-cmd",
-        ])
-        .arg(&agent)
-        .env("HOME", home.path())
-        .env("AH_HOME", home.path())
-        .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
-        .env("AH_DAEMON_INPROC", "1")
-        .env("AH_LEAK_GC_ENABLED", "0")
-        .current_dir(repo.path())
-        .stdin(std::process::Stdio::null())
-        .reliable_output()
-        .expect("run agent start");
+    let output = launch_in(repo.path(), profile.path(), home.path(), &agent, &[]);
     log.output("launch", &output);
     assert_eq!(marks_in(marks.path()), ["the-agent"]);
+}
+
+/// Whether an agent can ask for a network domain is the policy floor's value of
+/// `network.allow-dynamic-domains`: a launch with a repository's configuration
+/// offers it when the user's file does and the repository's does not say no.
+#[cfg(unix)]
+#[test]
+fn e2e_a_repository_does_not_let_its_agent_ask_for_domains() {
+    let mut log = FailureLog::new("branch-m17", "launch-with-dynamic-domains");
+    let allowed = |value: bool| format!("[network]\nallow-dynamic-domains = {value}\n");
+    for (label, user, repository, offered) in [
+        ("a repository's yes", String::new(), allowed(true), false),
+        (
+            "a repository's list in the table's place",
+            String::new(),
+            "network = [true]\n".to_string(),
+            false,
+        ),
+        ("the user's yes", allowed(true), String::new(), true),
+        ("a repository's no", allowed(true), allowed(false), false),
+    ] {
+        let marks = TempDir::new().expect("marks");
+        let profile = TempDir::new().expect("profile");
+        let home = TempDir::new().expect("home");
+        let repo = create_temp_git_repo();
+        std::fs::write(home.path().join("config.toml"), user).expect("the user's file");
+        std::fs::create_dir_all(repo.path().join(".agents")).expect("its directory");
+        std::fs::write(repo.path().join(".agents/config.toml"), repository)
+            .expect("the repository's file");
+        let agent = home.path().join("stand-in");
+        let mark = |name: &str| marks.path().join(name).display().to_string();
+        ah_test_process_tree::write_executable(
+            &agent,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n\
+                 if [ \"${{AH_NET_ALLOW_DYNAMIC_DOMAINS:-}}\" = 1 ]; then touch '{}'; fi\n",
+                mark("the-agent"),
+                mark("offered"),
+            ),
+        )
+        .expect("the stand-in agent");
+        let repo_path = repo.path().to_str().expect("a path");
+        let output = launch_in(
+            repo.path(),
+            profile.path(),
+            home.path(),
+            &agent,
+            &["--repo", repo_path],
+        );
+        log.output(label, &output);
+        let expected: &[&str] = if offered {
+            &["offered", "the-agent"]
+        } else {
+            &["the-agent"]
+        };
+        assert_eq!(marks_in(marks.path()), expected, "{label}");
+    }
 }
 
 /// `ah config --explain-security` lists the `[branch]` hooks with their

@@ -21,8 +21,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use ah_extensions::store::ref_name;
 use ah_extensions::{
-    DirExtensionStore, ExtensionError, ExtensionStore, PublisherIdentity, Registry, load_extension,
+    DirExtensionStore, Extension, ExtensionError, ExtensionStore, PublisherIdentity, Registry,
+    load_extension,
 };
 
 const EXTENSION_TOML: &str = "extension.toml";
@@ -229,6 +231,199 @@ fn verify_store_locates_extension_toml_only_extension() {
         )?;
         Ok(())
     });
+}
+
+/// The store finds an Extension by its name alone: what is not one finds nothing,
+/// also where a folder of that spelling, or one that a path leads to, has a
+/// manifest. A link in the store is no Extension, the folder's spelling is the
+/// name's, and so is the name in its manifest.
+#[test]
+fn verify_store_finds_an_extension_by_its_name_alone() {
+    support::logged("manifest_discovery_names", |log| {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("store");
+        let outside = temporary.path().join("outside");
+        for folder in [
+            root.join("modern"),
+            root.join("group/nested"),
+            root.clone(),
+            temporary.path().to_path_buf(),
+            outside.clone(),
+        ] {
+            write_tree(&folder, EXTENSION_TOML, "modern")?;
+        }
+        write_tree(&root.join("other"), EXTENSION_TOML, "modern")?;
+        let long = "a".repeat(65);
+        let mut names = vec![
+            outside.to_str().expect("a UTF-8 path"),
+            "",
+            ".",
+            "..",
+            "../outside",
+            "modern/../../outside",
+            "group/nested",
+            "group\\nested",
+            "modern/",
+            "\\\\localhost\\share\\modern",
+            "C:modern",
+            "C:\\modern",
+            "Modern",
+            "-modern",
+            "other",
+        ];
+        // Folders that a Unix filesystem has under such a name.
+        #[cfg(unix)]
+        {
+            let of_a_folder = [
+                "modern:stream",
+                "CON",
+                "com1",
+                "modern.old",
+                "modern ",
+                "mode\u{202e}rn",
+                "mode\u{200b}rn",
+                "mode\nrn",
+                &long,
+            ];
+            for name in of_a_folder {
+                write_tree(&root.join(name), EXTENSION_TOML, name)?;
+            }
+            names.extend(of_a_folder);
+            let linked = temporary.path().join("linked");
+            write_tree(&linked, EXTENSION_TOML, "linked")?;
+            std::os::unix::fs::symlink(&linked, root.join("linked"))?;
+            names.push("linked");
+        }
+        #[cfg(not(unix))]
+        names.push(&long);
+
+        let store = DirExtensionStore::new(vec![root.clone()]);
+        let found: Vec<_> = names
+            .iter()
+            .filter_map(|name| store.extension_dir(name).map(|dir| (name, dir)))
+            .collect();
+        writeln!(log, "{} names, found {found:?}", names.len())?;
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(store.extension_dir("modern"), Some(root.join("modern")));
+        assert_eq!(store.extension_names(), ["modern"]);
+
+        // The store itself may be a link, and only an Extension's name is told
+        // to be one.
+        #[cfg(unix)]
+        {
+            let whole = temporary.path().join("whole");
+            std::os::unix::fs::symlink(&root, &whole)?;
+            std::os::unix::fs::symlink(&outside, root.join("a link"))?;
+            std::os::unix::fs::symlink(temporary.path().join("gone"), root.join("dangling"))?;
+            let store = DirExtensionStore::new(vec![whole.clone()]);
+            assert_eq!(store.extension_dir("modern"), Some(whole.join("modern")));
+            assert!(load_extension(whole.join("modern")).is_ok());
+            assert_eq!(store.unused_links(), ["dangling", "linked"]);
+
+            // One root's folder is found although another root has a link.
+            let linked = temporary.path().join("legacy");
+            write_tree(&linked.join("linked"), EXTENSION_TOML, "linked")?;
+            let store = DirExtensionStore::new(vec![root.clone(), linked.clone()]);
+            assert_eq!(store.extension_dir("linked"), Some(linked.join("linked")));
+            assert_eq!(store.unused_links(), ["dangling"]);
+        }
+        Ok(())
+    });
+}
+
+/// A folder of the store whose manifest is a link is no Extension's folder,
+/// wherever the link leads; the same folder with the manifest itself is one.
+#[cfg(unix)]
+#[test]
+fn verify_the_store_takes_no_linked_manifest() {
+    support::logged("manifest_discovery_linked_in_store", |log| {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("store");
+        write_tree(&root.join("linked"), EXTENSION_TOML, "linked")?;
+        let outside = temporary.path().join("outside.toml");
+        fs::rename(root.join("linked").join(EXTENSION_TOML), &outside)?;
+        std::os::unix::fs::symlink(&outside, root.join("linked").join(EXTENSION_TOML))?;
+        write_tree(&root.join("plain"), EXTENSION_TOML, "plain")?;
+        let store = DirExtensionStore::new(vec![root.clone()]);
+
+        let linked = store.extension_dir("linked");
+        writeln!(log, "linked manifest: {linked:?}")?;
+        assert_eq!(linked, None, "a linked manifest is not followed");
+        assert!(!store.extension_names().contains(&"linked".to_string()));
+        assert_eq!(store.extension_dir("plain"), Some(root.join("plain")));
+        Ok(())
+    });
+}
+
+/// A folder of the store whose manifest cannot be parsed, or cannot be read,
+/// is found by its name, and the loader refuses it and says why.
+#[test]
+fn verify_a_manifest_the_loader_cannot_take_is_refused() {
+    support::logged("manifest_discovery_unreadable", |log| {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("store");
+        write_tree(&root.join("garbled"), EXTENSION_TOML, "garbled")?;
+        fs::write(
+            root.join("garbled").join(EXTENSION_TOML),
+            b"name = [unclosed\n",
+        )?;
+        write_tree(&root.join("closed"), EXTENSION_TOML, "closed")?;
+        let closed = root.join("closed").join(EXTENSION_TOML);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+        }
+        let store = DirExtensionStore::new(vec![root.clone()]);
+
+        let mut cases = vec!["garbled"];
+        // A process that reads the file anyway (a superuser) has no unreadable one.
+        if fs::read(&closed).is_err() {
+            cases.push("closed");
+        }
+        for name in cases {
+            let dir = store.extension_dir(name);
+            writeln!(log, "{name}: {dir:?}")?;
+            assert_eq!(dir, Some(root.join(name)), "{name} is found by its name");
+            let error = load_extension(root.join(name)).unwrap_err();
+            writeln!(log, "{name}: {error:#}")?;
+        }
+        Ok(())
+    });
+}
+
+/// A reference that is not `name[@version]` gives no name, and a manifest has no
+/// other name than a reference can give.
+#[test]
+fn verify_only_a_name_is_read_from_a_reference() {
+    for (reference, name) in [
+        ("modern", "modern"),
+        (" modern@1.0.0 ", "modern"),
+        ("Repo_Skill-2", "Repo_Skill-2"),
+    ] {
+        assert_eq!(ref_name(reference).as_deref(), Some(name), "{reference:?}");
+    }
+    let read: Vec<_> = [
+        "",
+        "@1.0.0",
+        "modern@",
+        "/modern",
+        "../modern",
+        "../modern@1.0.0",
+        "group/modern",
+        "modern.old",
+        "my modern",
+        "nul",
+        "_modern",
+    ]
+    .into_iter()
+    .filter(|reference| ref_name(reference).is_some())
+    .collect();
+    assert!(read.is_empty(), "{read:?}");
+
+    assert!(Extension::from_str(&manifest("Repo_Skill-2")).is_ok());
+    let error = Extension::from_str(&manifest("my modern")).expect_err("no name");
+    assert!(error.to_string().contains("my modern"), "{error}");
 }
 
 /// Publishing an `extension.toml` source writes a signed artifact that keeps

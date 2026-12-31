@@ -7022,6 +7022,11 @@ algorithm: [UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)
 Endpoints for tracking task progress through milestones parsed from `.milestones.org` files. The response is grouped by milestone file because a workspace can contain more than one plan.
 
 - `GET /api/v1/tasks/{id}/milestones` → Get milestone progress for a task.
+  Files below the workspace are opened without following links out of it. A
+  name that does not lead to a regular UTF-8 file of at most 8 MiB in the
+  workspace is left out, with a line in the server's log. At most 2000
+  milestone files are read. On a server that has the workspace itself, the
+  answer is `503` when that takes longer than 30 seconds.
 
   Response `200 OK`:
 
@@ -7326,7 +7331,7 @@ The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#ac
 
 The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
 
-**Where a context file may be.** On every deployment a registered path (`taskContextFiles`) is absolute and below the task's `<workspace>/.ah/`, with no `.` or `..` component, and `.ah/` itself is not a symbolic link. Task creation refuses any other path with `400`, and the routes below check it again, with symbolic links resolved, before they read, write or stat it, so a registered entry whose target has left `.ah/` is not served. Possession of a task id never reaches a file outside its workspace's `.ah/`.
+**Where a context file may be.** On every deployment a registered path (`taskContextFiles`) is absolute and below the task's `<workspace>/.ah/`, with no `.` or `..` component, and `.ah/` itself is not a symbolic link. Task creation refuses any other path with `400`, and the routes below check it again, with symbolic links resolved, before they read, write or stat it, so a registered entry whose target has left `.ah/` is not served. Content is then read and written from the workspace's directory without following a link, and only in a regular file; a file over 64 MiB answers `413` when it is read. Possession of a task id never reaches a file outside its workspace's `.ah/`.
 
 **Hosted deployments.** A hosted task's context files are in its workspace on its executor, and every route below reads, writes and stats them there, with the same listing, ETags and preconditions. The server checks a registered path lexically at task creation and never resolves it; the executor applies the check above, symbolic links resolved, below the workspace. An executor that is not connected answers `503 {"code": "executor_unavailable"}`.
 
@@ -9117,7 +9122,14 @@ Every replica of a deployment signs them with the deployment's
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
   `If-Match`; stale values return `412 Precondition Failed`.
 - `POST /api/v1/tasks/{id}/milestones/append` - append a typed SDK entry to the
-  task's `*.milestones.org` file.
+  task's `*.milestones.org` file. Files below the workspace are opened without
+  following links: a link is not a milestone file for an append. The new
+  content replaces the file at once. On Linux and macOS the new file takes the
+  old one's read, write and execute permissions; if its group cannot be kept,
+  the group gets no more than everybody has. An append that would make the file
+  larger than 8 MiB answers `413 Payload Too Large`.
+  When no file that was read has the milestone and some file or folder could not
+  be read, nothing is written and the answer is an error.
 - `GET /api/v1/tasks/{id}/memory/{filename}` - read manager memory.
 - `PUT /api/v1/tasks/{id}/memory/{filename}` - atomically replace manager
   memory.
@@ -9125,7 +9137,14 @@ Every replica of a deployment signs them with the deployment's
 - `POST /api/v1/tasks/{id}/memory/search` - search manager memory files.
 
 Memory filenames must match `^[a-z0-9][a-z0-9-]{0,62}\.md$`. The server
-enforces a 1 MiB per-file cap and a 50 MiB per-task memory workspace cap.
+enforces a 1 MiB per-file cap and a 50 MiB per-task memory workspace cap. Loop
+state and task graph have a cap of 4 MiB each.
+
+Loop state, task graph and memory files are read and written below the
+workspace without following a link, and only as regular files. A link in the
+place of such a file, or of a folder it lies in, is an error of the request; a
+memory search passes over a linked file. A write replaces the file at once,
+with permissions as for a milestone append.
 
 #### Semantic Search
 

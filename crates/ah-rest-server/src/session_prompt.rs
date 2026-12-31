@@ -484,7 +484,7 @@ fn fresh_origin(task: &PromptTaskSet, role: &str, name: &str) -> String {
         selection
             .with
             .iter()
-            .any(|reference| ah_extensions::store::ref_name(reference) == name)
+            .any(|reference| ah_extensions::store::ref_name(reference).as_deref() == Some(name))
     });
     if role_selected {
         return format!("extras.roles.{role}.with {name} (task request)");

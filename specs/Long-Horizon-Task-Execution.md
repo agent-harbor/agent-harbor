@@ -1965,7 +1965,7 @@ ${repo_context}
 
 ## Output Format
 
-Analyze the task and respond with JSON in /tmp/startup_decision.json:
+Analyze the task and end the answer with a JSON object:
 
 {
   "strategy": "ONE_OFF | PLANNING | RESEARCH | CUSTOM | SPEC_WRITING",

@@ -511,6 +511,12 @@ pub enum AbsentFloor {
     /// With no trusted scope value there is nothing to be stricter than, so a
     /// lower-trust request stands. The grant floor still applies on top.
     LowerScopeStands,
+    /// The key's built-in default, a rung of its ladder that is not the
+    /// strictest one, is the floor when no trusted scope named a value. A
+    /// lower-trust request for a weaker rung relaxes that default and is clamped
+    /// to it; one for the default or a stricter rung stands. A trusted scope's own
+    /// weaker rung is a floor like any other and holds.
+    BuiltInRungIsTheFloor(&'static str),
 }
 
 /// Declare the closed set of security-critical keys **together with** their
@@ -869,8 +875,10 @@ security_critical_keys! {
     /// differently from its token is off the ladder and silently unordered.
     ExtensionsTrustUnsigned => "extensions.trust.unsigned",
         Monotonicity::Ladder(&["allow", "warn", "refuse"]),
-        // absent floor: the install-trust default is not the strictest rung.
-        AbsentFloor::LowerScopeStands,
+        // absent floor: the install-trust default `warn` (`ah_extensions::manage::
+        // TrustPolicy::default`), not the strictest rung: a lone repository
+        // `allow` reads `warn`, its `refuse` stands.
+        AbsentFloor::BuiltInRungIsTheFloor("warn"),
         GrantFloor::LatticeOnly;
     /// `[extensions.trust] require-signature` (EX7).
     ExtensionsTrustRequireSignature => "extensions.trust.require-signature",
@@ -3211,7 +3219,9 @@ pub fn intersect_policy_token_lists<'a>(
 /// The safe value a key falls back to when no trusted scope named one.
 ///
 /// `None` when the key declares [`AbsentFloor::LowerScopeStands`] (its safe value
-/// is not its default, so there is nothing to be stricter than), and `None` for
+/// is not its default, so there is nothing to be stricter than); the default rung
+/// when it declares [`AbsentFloor::BuiltInRungIsTheFloor`], and `None` if that rung
+/// is not on the key's ladder (a test holds every such rung on it); and `None` for
 /// keys with no lattice order at all — guessing one would be a silent relaxation
 /// for half the domain, which is exactly why `Configuration.md` says
 /// `agent-session-user` is disclosed and pinned rather than clamped.
@@ -3226,8 +3236,17 @@ pub fn intersect_policy_token_lists<'a>(
 /// value on a refusal, and it reads it from here rather than transcribing the table
 /// into a second crate.
 pub fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
-    if key.absent_floor() == AbsentFloor::LowerScopeStands {
-        return None;
+    match key.absent_floor() {
+        AbsentFloor::LowerScopeStands => return None,
+        AbsentFloor::BuiltInRungIsTheFloor(rung) => {
+            return match key.lattice() {
+                Monotonicity::Ladder(rungs) if rungs.contains(&rung) => {
+                    Some(SecurityValue::text(rung))
+                }
+                _ => None,
+            };
+        }
+        AbsentFloor::SafeValueIsTheDefault => {}
     }
     match key.lattice() {
         Monotonicity::BoolSafe(safe) => Some(SecurityValue::Bool(safe)),
@@ -4104,6 +4123,43 @@ mod tests {
         );
     }
 
+    /// With no trusted value, the built-in `warn` is the floor of
+    /// `extensions.trust.unsigned`: a lone repository `allow` reads `warn`, its
+    /// `warn` and `refuse` stand, and the user's own `allow` holds.
+    #[test]
+    fn t_the_built_in_warn_is_the_floor_of_unsigned() {
+        let key = SecurityCriticalKey::ExtensionsTrustUnsigned;
+        let floor_of = |history: Vec<(ScopeRef, &str)>| {
+            let history = history
+                .into_iter()
+                .map(|(scope, value)| (scope, SecurityValue::text(value)))
+                .collect();
+            apply_scope_floor(&KeyRequest { key, history })
+        };
+        let (value, constraint) = floor_of(vec![(untrusted("repo"), "allow")]);
+        assert_eq!(value, Some(SecurityValue::text("warn")));
+        assert_eq!(
+            constraint,
+            Constraint::ClampedToScopeFloor {
+                by_scope: "repo".into(),
+                floor_scope: None,
+            }
+        );
+        for stands in ["warn", "refuse"] {
+            let (value, constraint) = floor_of(vec![(untrusted("repo"), stands)]);
+            assert_eq!(value, Some(SecurityValue::text(stands)));
+            assert_eq!(constraint, Constraint::Honoured);
+        }
+        let (value, constraint) = floor_of(vec![
+            (configured("user"), "allow"),
+            (untrusted("repo"), "allow"),
+        ]);
+        assert_eq!(value, Some(SecurityValue::text("allow")));
+        assert_eq!(constraint, Constraint::Honoured);
+        let (value, _) = floor_of(vec![(configured("user"), "allow")]);
+        assert_eq!(value, Some(SecurityValue::text("allow")));
+    }
+
     /// **The absent-floor table, swept over the whole closed key set.**
     ///
     /// The table is a per-key security decision, so it gets an exhaustive sweep
@@ -4153,7 +4209,10 @@ mod tests {
             (K::BranchPreCreate, AbsentFloor::LowerScopeStands),
             (K::BranchPostCreate, AbsentFloor::LowerScopeStands),
             (K::ExtensionsDefault, AbsentFloor::LowerScopeStands),
-            (K::ExtensionsTrustUnsigned, AbsentFloor::LowerScopeStands),
+            (
+                K::ExtensionsTrustUnsigned,
+                AbsentFloor::BuiltInRungIsTheFloor("warn"),
+            ),
             (
                 K::ExtensionsTrustRequireSignature,
                 AbsentFloor::LowerScopeStands,
@@ -4663,6 +4722,37 @@ mod tests {
                     );
                     assert_eq!(value.as_ref(), Some(&relaxing), "{}", key.dotted());
                 }
+                AbsentFloor::BuiltInRungIsTheFloor(rung) => {
+                    assert!(
+                        matches!(constraint, Constraint::ClampedToScopeFloor { .. }),
+                        "{} must clamp a lone relaxation to its default: {constraint:?}",
+                        key.dotted()
+                    );
+                    assert_eq!(value, Some(SecurityValue::text(*rung)), "{}", key.dotted());
+                }
+            }
+        }
+        // The keys whose built-in rung is the floor, each rung on its own ladder
+        // and below its strictest rung (else `SafeValueIsTheDefault` says it).
+        let built_in: Vec<(&str, &str)> = expected
+            .iter()
+            .filter_map(|(key, floor)| match floor {
+                AbsentFloor::BuiltInRungIsTheFloor(rung) => Some((key.dotted(), *rung)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(built_in, vec![("extensions.trust.unsigned", "warn")]);
+        for (key, floor) in expected {
+            if let AbsentFloor::BuiltInRungIsTheFloor(rung) = floor {
+                let Monotonicity::Ladder(rungs) = key.lattice() else {
+                    panic!("{}: a built-in rung needs a ladder", key.dotted());
+                };
+                let at = rungs.iter().position(|r| r == rung);
+                assert!(
+                    at.is_some_and(|at| at + 1 < rungs.len()),
+                    "{}: {rung} is not a rung below the strictest",
+                    key.dotted()
+                );
             }
         }
     }

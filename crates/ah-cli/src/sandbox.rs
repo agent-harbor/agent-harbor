@@ -804,21 +804,170 @@ pub(crate) fn arm_death_signal(command: &mut std::process::Command) {
     }
 }
 
+/// Clean up the sandbox's cgroup (`cleanup`), then record how the command
+/// ended (`record`: the status file and the status), only once the cleanup
+/// has succeeded: every process of the sandbox has ended with its cgroup.
+/// Without that no status is recorded, and the caller sees the launcher fail.
+/// A record that cannot be written is logged; the launcher's own status
+/// stands.
+#[cfg(target_os = "linux")]
+fn record_after_cleanup(
+    cleanup: impl FnOnce() -> Result<()>,
+    record: Option<(&Path, std::process::ExitStatus)>,
+) -> Result<()> {
+    let cleaned_up = cleanup();
+    if let (Some((status_file, status)), Ok(())) = (record, cleaned_up.as_ref()) {
+        if let Err(err) = write_command_status_file(status_file, status) {
+            tracing::warn!(
+                error = %ErrorChain(&err),
+                path = %status_file.display(),
+                "could not record the command's exit status"
+            );
+        }
+    }
+    cleaned_up
+}
+
+/// Read and remove the workload environment a sandbox-job backend wrote for
+/// this launch (`--workload-env-file`).
+///
+/// Removed first thing, so its values stay on disk only until the launcher
+/// has them. Every name must be a valid environment name and no value may hold
+/// a NUL, the rules a job request's own variables follow.
+///
+/// # Errors
+///
+/// The file cannot be read or is not a JSON object of valid names to strings.
+fn take_workload_env_file(path: &Path) -> Result<Vec<(String, String)>> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("reading the workload environment file {}", path.display()))?;
+    if let Err(err) = std::fs::remove_file(path) {
+        tracing::warn!(
+            error = %err,
+            path = %path.display(),
+            "could not remove the workload environment file after reading it"
+        );
+    }
+    parse_workload_env(&raw)
+        .with_context(|| format!("the workload environment file {}", path.display()))
+}
+
+/// The variables of a workload environment file, in name order.
+fn parse_workload_env(raw: &[u8]) -> Result<Vec<(String, String)>> {
+    let map: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(raw).context("is not a JSON object of names to strings")?;
+    for (name, value) in &map {
+        if !ah_rest_api_contract::sandbox_jobs::is_valid_env_key(name) {
+            anyhow::bail!("holds an invalid environment variable name {name:?}");
+        }
+        if value.contains('\0') {
+            anyhow::bail!("holds a NUL in the value of {name}");
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
+/// Lay a sandbox job's workload variables over the environment the workload
+/// starts from, each replacing the launcher's value of the same name, as if
+/// it had been the launcher's own. Windows names match without case, as the
+/// OS matches them.
+fn overlay_workload_env(env_vars: &mut Vec<(String, String)>, workload: Vec<(String, String)>) {
+    for (name, value) in workload {
+        env_vars.retain(|(existing, _)| {
+            if cfg!(windows) {
+                !existing.eq_ignore_ascii_case(&name)
+            } else {
+                existing != &name
+            }
+        });
+        env_vars.push((name, value));
+    }
+}
+
 /// Record how the sandboxed command ended (see `--command-status-file`).
 /// Written to a temporary sibling and renamed, so a reader never sees a
 /// partial record.
+///
+/// The launcher runs outside the sandbox and writes this once every process
+/// of the sandbox has ended, so nothing can replace the record afterwards.
+/// Nothing at either name is followed: both are reached below a descriptor
+/// of their directory, held without following a link; the temporary file has
+/// a name of its own, made new (`O_EXCL | O_NOFOLLOW`), and the rename
+/// replaces the entry at the final name, never a file a link there names. A
+/// link planted at the final name cannot turn this write onto another file,
+/// and a file planted there is replaced.
 #[cfg(target_os = "linux")]
 fn write_command_status_file(path: &Path, status: std::process::ExitStatus) -> Result<()> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     let record = match (status.code(), status.signal()) {
         (Some(code), _) => serde_json::json!({ "exitCode": code }),
         (None, Some(signal)) => serde_json::json!({ "signal": signal }),
         (None, None) => anyhow::bail!("unclassifiable command status {status:?}"),
     };
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&record)?)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+        .with_context(|| format!("opening the directory {}", parent.display()))?;
+    let final_name = CString::new(name.as_bytes())?;
+    // A name nothing could have planted anything at.
+    let mut tmp_bytes = b".".to_vec();
+    tmp_bytes.extend_from_slice(name.as_bytes());
+    tmp_bytes.extend_from_slice(format!(".{}.tmp", uuid::Uuid::new_v4().simple()).as_bytes());
+    let tmp_name = CString::new(tmp_bytes)?;
+    let tmp = parent.join(std::ffi::OsStr::from_bytes(tmp_name.as_bytes()));
+    // SAFETY: `directory` is an open descriptor and `tmp_name` a C string;
+    // the returned descriptor, when valid, is owned by the `File` made from it
+    // and by nothing else.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            tmp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("creating {}", tmp.display()));
+    }
+    // SAFETY: `fd` is a valid descriptor this function just opened.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if let Err(error) = file.write_all(&serde_json::to_vec(&record)?) {
+        drop(file);
+        // SAFETY: as for `openat`; unlinkat removes the entry itself and
+        // follows no link.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), tmp_name.as_ptr(), 0) };
+        return Err(error).with_context(|| format!("writing {}", tmp.display()));
+    }
+    drop(file);
+    // SAFETY: both names are C strings below the same open descriptor;
+    // renameat replaces the entry at the final name and follows no link.
+    let renamed = unsafe {
+        libc::renameat(
+            directory.as_raw_fd(),
+            tmp_name.as_ptr(),
+            directory.as_raw_fd(),
+            final_name.as_ptr(),
+        )
+    };
+    if renamed != 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: as for `openat`; unlinkat removes the entry itself and
+        // follows no link.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), tmp_name.as_ptr(), 0) };
+        return Err(error).with_context(|| format!("renaming into {}", path.display()));
+    }
     Ok(())
 }
 
@@ -1410,6 +1559,20 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub command_status_file: Option<PathBuf>,
 
+    /// Lay the variables of this file (a JSON object of names to values) over
+    /// the workload's environment, then remove it. The daemon's sandbox-job
+    /// backend names it: a job request's variables are the workload's, while
+    /// this launcher runs with the daemon's environment, which decides its
+    /// configuration and the data its sandbox hides
+    /// (`REST-Service/Direct-Sandbox-Launch.md` § The launcher's
+    /// environment). A launch given this file is a sandbox job's, and starts
+    /// only when the path of its working directory still names that
+    /// directory. The launch is refused when the file cannot be read or holds
+    /// an invalid name or a NUL.
+    #[arg(long = "workload-env-file", value_name = "PATH", hide = true)]
+    #[serde(skip)]
+    pub workload_env_file: Option<PathBuf>,
+
     /// Run the workload as this Agent Harbor session: export it to the
     /// workload as `AH_SESSION_ID` (a nested `ah agent start` takes it as its
     /// own session), and host the session's notification drain endpoint
@@ -1424,7 +1587,7 @@ pub struct SandboxRunArgs {
     /// The organization a notification drain endpoint for the workload's
     /// session is scoped to (`crate::notification_drain::sandbox_drain_scope`).
     /// Written by the daemon from the authenticated sandbox job, whose
-    /// environment is the REST caller's and is therefore never read for it.
+    /// request environment is never read for it.
     /// An interactive launch defaults to `AH_TENANT_ID`.
     #[arg(long = "notification-drain-org", value_name = "ORG", hide = true)]
     #[serde(skip)]
@@ -1682,11 +1845,16 @@ impl SandboxRunArgs {
             branch_id,
             command,
             command_status_file,
+            workload_env_file,
             session_id: workload_session_id,
             notification_drain_org,
             notification_drain_database,
             ..
         } = self;
+        let workload_env = match workload_env_file.as_deref() {
+            Some(path) => take_workload_env_file(path)?,
+            None => Vec::new(),
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = command_status_file;
         // The notification drain endpoints are hosted by the Linux arm and
@@ -1895,6 +2063,27 @@ impl SandboxRunArgs {
             std::env::current_dir().context("Failed to get current working directory")?,
         )
         .context("Failed to resolve launch directory")?;
+        // A sandbox job's launcher starts in the directory the daemon's gate
+        // opened (`REST-Service/Direct-Sandbox-Launch.md`, `workingDirectory`)
+        // and from here on uses that directory by its path. So it starts only
+        // when that path, opened without following a link, is still the
+        // directory it is in.
+        #[cfg(unix)]
+        if workload_env_file.is_some() {
+            use std::os::unix::fs::MetadataExt as _;
+            let cwd = std::fs::metadata(".")
+                .context("Failed to inspect the current working directory")?;
+            crate::sandbox_job_workspace::check_path_names_directory(
+                &launch_path,
+                (cwd.dev(), cwd.ino()),
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!(
+                    "refusing to start the sandbox job in {}: {reason}",
+                    launch_path.display()
+                )
+            })?;
+        }
         // Snapshot the workspace; preserve the independent launch cwd.
         // Git pointers cannot expand the workspace into unrelated host paths.
         #[cfg(target_os = "linux")]
@@ -2105,6 +2294,7 @@ impl SandboxRunArgs {
         let provider_kind = prepared_workspace.provider.clone();
         #[allow(unused)]
         let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
+        overlay_workload_env(&mut env_vars, workload_env);
         #[allow(unused)]
         let mut command = command;
 
@@ -2527,8 +2717,8 @@ impl SandboxRunArgs {
                 host_view_hidden: &host_view_hidden,
                 data_source_read_only: &[],
                 // A sandbox job: the daemon names its own database here, as
-                // it does for the drain, because the launcher's environment
-                // is the REST caller's. An interactive launch resolves its
+                // it does for the drain, so the launcher never resolves it
+                // from an environment. An interactive launch resolves its
                 // daemon from its own environment.
                 agent_harbor_daemon_dir: notification_drain_database
                     .as_deref()
@@ -2633,17 +2823,14 @@ impl SandboxRunArgs {
                 "Executing command in sandbox"
             );
 
+            // The command's status, recorded only once nothing of the sandbox
+            // runs any more (below), so no process of it can replace the record.
+            let mut command_status = None;
             let exec_result = match command_status_file.as_deref() {
                 None => sandbox.exec_process().await,
-                Some(status_file) => match sandbox.exec_process_status().await {
+                Some(_) => match sandbox.exec_process_status().await {
                     Ok(status) => {
-                        if let Err(err) = write_command_status_file(status_file, status) {
-                            tracing::warn!(
-                                error = %ErrorChain(&err),
-                                path = %status_file.display(),
-                                "could not record the command's exit status"
-                            );
-                        }
+                        command_status = Some(status);
                         if status.success() {
                             Ok(())
                         } else {
@@ -2664,7 +2851,10 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            let cgroup_cleanup = sandbox.stop().context("mandatory sandbox cgroup cleanup failed");
+            let cgroup_cleanup = record_after_cleanup(
+                || sandbox.stop().context("mandatory sandbox cgroup cleanup failed"),
+                command_status_file.as_deref().zip(command_status),
+            );
 
             if let Err(err) = sandbox.cleanup().await {
                 tracing::warn!(error = %ErrorChain(&err), "Sandbox filesystem cleanup encountered an error");
@@ -10312,11 +10502,61 @@ mod tests {
             job_name: None,
             labels: Vec::new(),
             command_status_file: None,
+            workload_env_file: None,
             session_id: None,
             notification_drain_org: None,
             notification_drain_database: None,
             command: vec!["true".to_string()],
         }
+    }
+
+    /// A sandbox job's workload environment file is read, removed and laid
+    /// over the workload's environment, each of its variables replacing the
+    /// launcher's value of the same name; a file with an invalid name, a NUL
+    /// or a non-string value refuses the launch (Direct-Sandbox-Launch.md
+    /// § The launcher's environment). Fails if the file stays on disk, if a
+    /// launcher value survives a workload value of the same name, or if a bad
+    /// file is accepted.
+    ///
+    /// @tag unit
+    #[test]
+    fn a_workload_env_file_is_taken_once_and_laid_over_the_workload_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workload-env.json");
+        std::fs::write(&file, r#"{"HOME":"/job/home","JOB_VAR":"v=1 x"}"#).unwrap();
+        let workload = take_workload_env_file(&file).expect("a valid file");
+        assert!(!file.exists(), "the file must be removed once read");
+        let mut env = vec![
+            ("HOME".to_string(), "/daemon/home".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+        overlay_workload_env(&mut env, workload);
+        env.sort();
+        assert_eq!(
+            env,
+            [
+                ("HOME".to_string(), "/job/home".to_string()),
+                ("JOB_VAR".to_string(), "v=1 x".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ]
+        );
+
+        for bad in [
+            r#"{"BAD-NAME":"x"}"#,
+            r#"{"":"x"}"#,
+            r#"{"A":"x\u0000y"}"#,
+            r#"{"A":1}"#,
+            r#"["A","x"]"#,
+        ] {
+            assert!(
+                parse_workload_env(bad.as_bytes()).is_err(),
+                "accepted {bad}"
+            );
+        }
+        assert!(
+            take_workload_env_file(&dir.path().join("missing.json")).is_err(),
+            "a missing file must refuse the launch"
+        );
     }
 
     /// The `[sandbox]` settings `args` lowers to on `host`, against `config`
@@ -13018,5 +13258,116 @@ exit 0"#;
             !home.join("elsewhere").exists(),
             "a file was made through a link"
         );
+    }
+
+    /// A link the workload plants at the temporary name of the status file,
+    /// in a folder it can write, does not turn the launcher's write onto the
+    /// file it names: that file keeps its content, and the record is written
+    /// at the status file's own name.
+    ///
+    /// Falsifying mutation: write the temporary file by its path under one
+    /// fixed name, `command-status.tmp` (`std::fs::write`), which follows the
+    /// link. With a temporary name of its own the write never meets the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_planted_at_the_status_files_temporary_name_is_not_followed() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let victim = scratch.path().join("the-persons-file");
+        std::fs::write(&victim, "kept").expect("the person's file");
+        let writable = scratch.path().join("run");
+        std::fs::create_dir(&writable).expect("the run's folder");
+        let status_file = writable.join("command-status.json");
+        std::os::unix::fs::symlink(&victim, writable.join("command-status.tmp"))
+            .expect("plant the link");
+        write_command_status_file(&status_file, std::process::ExitStatus::from_raw(3 << 8))
+            .expect("the record is written");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(record, serde_json::json!({ "exitCode": 3 }));
+        assert!(
+            !std::fs::symlink_metadata(&status_file).unwrap().file_type().is_symlink(),
+            "the record is a file of its own"
+        );
+    }
+
+    /// No status is recorded when the cleanup of the sandbox's cgroup fails:
+    /// then a process of the sandbox may still run, and the caller sees the
+    /// launcher fail instead. (The command runs as PID 1 of its own PID
+    /// namespace, so by the time its status is known the kernel has ended every
+    /// process of that namespace, and none can see the record; what the order
+    /// holds is that no record stands beside a failed cleanup.)
+    ///
+    /// Falsifying mutation: record the status before the cleanup.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_status_is_recorded_when_the_cgroup_cleanup_fails() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let status_file = scratch.path().join("command-status.json");
+        let failed = record_after_cleanup(
+            || anyhow::bail!("the cgroup is still populated"),
+            Some((&status_file, std::process::ExitStatus::from_raw(3 << 8))),
+        );
+        assert!(
+            failed.is_err(),
+            "the failed cleanup is the launcher's failure"
+        );
+        assert!(
+            !status_file.exists(),
+            "a status was recorded beside a failed cleanup"
+        );
+    }
+
+    /// Once the cleanup has succeeded the command's status is recorded, with
+    /// the status the command ended with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_status_is_recorded_once_the_cgroup_is_cleaned_up() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let status_file = scratch.path().join("command-status.json");
+        record_after_cleanup(
+            || Ok(()),
+            Some((&status_file, std::process::ExitStatus::from_raw(3 << 8))),
+        )
+        .expect("the cleanup succeeds");
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(record, serde_json::json!({ "exitCode": 3 }));
+    }
+
+    /// A link the workload plants at the status file's own name is replaced,
+    /// not followed: the file it names keeps its content. A record planted
+    /// there is replaced as well, and a directory at a fixed temporary name
+    /// (`command-status.tmp`) does not stop the record.
+    ///
+    /// Falsifying mutations: write the record to the final name directly; give
+    /// the temporary file one fixed name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_planted_at_the_status_files_name_is_replaced() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let victim = scratch.path().join("the-persons-file");
+        std::fs::write(&victim, "kept").expect("the person's file");
+        let status_file = scratch.path().join("command-status.json");
+        std::os::unix::fs::symlink(&victim, &status_file).expect("plant the link");
+        write_command_status_file(&status_file, std::process::ExitStatus::from_raw(9))
+            .expect("the record is written");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(record, serde_json::json!({ "signal": 9 }));
+
+        std::fs::remove_file(&status_file).unwrap();
+        std::fs::write(&status_file, br#"{"exitCode":0}"#).unwrap();
+        std::fs::create_dir_all(scratch.path().join("command-status.tmp/x")).unwrap();
+        write_command_status_file(&status_file, std::process::ExitStatus::from_raw(7 << 8))
+            .expect("the record is written");
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(record, serde_json::json!({ "exitCode": 7 }));
     }
 }

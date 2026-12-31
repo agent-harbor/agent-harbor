@@ -9,7 +9,7 @@
 //! A full-sandbox launch creates the Agent Harbor directories it protects or
 //! hides when they are missing, before it forks
 //! (`ah_domain_types::agent_harbor_state::ensure_state_roots_exist`,
-//! `AgentHarborProtectedConfig::ensure_exist`), and resolves them from
+//! `AgentHarborProtectedConfig::ensure_exist_for_launch`), and resolves them from
 //! `HOME` and the XDG base directories. A test that launches one in the
 //! test runner's own environment therefore creates
 //! `~/.local/state/agent-harbor`, `~/.local/share/agent-harbor`,

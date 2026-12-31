@@ -8,6 +8,7 @@
 //! All operations work on serde_json::Value for field-agnostic processing.
 
 pub mod account_policy_store;
+pub mod applied_floor;
 pub mod cli_value;
 pub mod enforcement;
 pub mod env;
@@ -1439,7 +1440,7 @@ fn layer_pins(
 
 /// Whether the dotted `key` is a security-critical key, a table containing
 /// one, or a path inside one.
-fn touches_security_critical_key(key: &str) -> bool {
+pub fn touches_security_critical_key(key: &str) -> bool {
     use ah_config_types::policy_floor::SecurityCriticalKey;
     SecurityCriticalKey::ALL.iter().any(|critical| {
         provenance::path_covers(key, critical.dotted())

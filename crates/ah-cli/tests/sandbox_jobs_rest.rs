@@ -41,12 +41,20 @@ use ah_rest_server::sandbox_jobs::{CapabilitySigner, verify_signed_manifest};
 
 const AH: &str = env!("CARGO_BIN_EXE_ah");
 
+/// `text` as a TOML string.
+fn toml_string(text: &str) -> String {
+    toml::Value::String(text.to_owned()).to_string()
+}
+
 /// Per-test isolated daemon environment + log.
 struct Harness {
     _tmp: tempfile::TempDir,
     /// Daemon state (DB, ledger, job workspaces), outside `/tmp` like a real
     /// daemon's `~/.local/state`.
     state: tempfile::TempDir,
+    /// The fixture `HOME`, outside `/tmp` as well: a job has a private `/tmp`,
+    /// so nothing below the host's could show what its sandbox hides.
+    home: tempfile::TempDir,
     root: PathBuf,
     log_path: PathBuf,
     log: std::fs::File,
@@ -63,9 +71,27 @@ impl Harness {
         // Short /tmp path: the daemon's Unix sockets live under it.
         let tmp = tempfile::Builder::new().prefix("ah-sbj-").tempdir_in("/tmp").unwrap();
         let root = tmp.path().to_path_buf();
-        for d in ["ah-home", "work", "home/.local/share", "home/.config"] {
+        for d in ["ah-home", "work"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
+        // A job's workingDirectory must lie below a workspace root, which the
+        // daemon reads from its host configuration (else its passwd home,
+        // which is not the fixture's). `work` is owner-only, as a directory
+        // the gate admits must be whatever the umask.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        // `AH_HOME` is set for every `ah` here, so the user file lies in it.
+        std::fs::write(
+            root.join("ah-home/config.toml"),
+            format!(
+                "[sandbox-jobs]\nworkspace-roots = [{}]\n",
+                toml_string(&root.to_string_lossy())
+            ),
+        )
+        .unwrap();
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/sandbox_jobs_rest");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -75,10 +101,18 @@ impl Harness {
             .prefix("ah-sbj-state-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
+        let home = tempfile::Builder::new()
+            .prefix("ah-sbj-home-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        for d in [".local/share", ".config"] {
+            std::fs::create_dir_all(home.path().join(d)).unwrap();
+        }
         let snapshots_socket = isolated_snapshots_socket();
         Self {
             _tmp: tmp,
             state,
+            home,
             root,
             log_path,
             log,
@@ -114,7 +148,7 @@ impl Harness {
 
     /// The fixture `HOME` every `ah` here runs with.
     fn home(&self) -> PathBuf {
-        self.root.join("home")
+        self.home.path().to_path_buf()
     }
 
     /// Fail if the run reached the host's own state: a daemon database (or
@@ -994,6 +1028,169 @@ async fn t_ah_rest_job_launcher_runs_with_its_daemons_identity() {
             }
         }
     }
+    h.stop_daemon();
+    h.assert_no_leak();
+    h.note("PASS");
+}
+
+/// A job request's environment belongs to the workload, and the launcher that
+/// builds its sandbox runs with the daemon's (Direct-Sandbox-Launch.md § The
+/// launcher's environment). The launcher locates the paths its sandbox hides
+/// from its own `HOME` and `XDG_CONFIG_HOME`, so they stay the daemon's
+/// whatever a request sets.
+///
+/// Canary: a file in the daemon user's `credentials/keys`. Control: a job
+/// without those variables sees a neighbouring file of the same configuration
+/// directory, and not the canary. The job that names another `HOME` and
+/// `XDG_CONFIG_HOME` does not see the canary either. Its command still gets
+/// both values, and the launcher writes nothing into the directory they name.
+///
+/// Fails if the second job reads the canary, if its command lacks the values
+/// its request set, or if the launcher writes into the directory they name.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_ah_rest_job_environment_leaves_the_daemons_hidden_paths_hidden() {
+    let mut h = Harness::new("t_ah_rest_job_environment_leaves_the_daemons_hidden_paths_hidden");
+    let config_dir = h.home().join(".config/agent-harbor");
+    let keys = config_dir.join("credentials/keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let secret = format!("ah-canary-{}", std::process::id());
+    let canary = keys.join("canary");
+    std::fs::write(&canary, &secret).unwrap();
+    let visible = config_dir.join("visible-probe");
+    std::fs::write(&visible, "visible").unwrap();
+    let elsewhere = h.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+
+    let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
+    if !h.pid_file().exists() {
+        h.fail(format!(
+            "--via-daemon did not auto-start the daemon (exit {code})"
+        ));
+    }
+    const PROBE: &str = r#"
+if cat "$1" >/dev/null 2>&1; then echo "visible=read"; else echo "visible=denied"; fi
+if c=$(cat "$2" 2>/dev/null); then echo "canary=read:$c"; else echo "canary=denied"; fi
+echo "home=$HOME config=${XDG_CONFIG_HOME:-unset}"
+"#;
+    let argv = [
+        "sh",
+        "-c",
+        PROBE,
+        "probe",
+        visible.to_str().unwrap(),
+        canary.to_str().unwrap(),
+    ];
+
+    let mut outputs = Vec::new();
+    for (name, env) in [
+        ("hidden-control", Vec::new()),
+        (
+            "elsewhere",
+            vec![
+                ("HOME", elsewhere.clone()),
+                ("XDG_CONFIG_HOME", elsewhere.join(".config")),
+            ],
+        ),
+    ] {
+        let mut request = job_request(name, &argv);
+        for (k, v) in &env {
+            request.env.insert(k.to_string(), v.to_string_lossy().into_owned());
+        }
+        let (status, body) = h.post_job(&request, None).await;
+        if status != 201 {
+            h.fail(format!("POST {name} -> {status} {body}"));
+        }
+        let id = body["id"].as_str().unwrap().to_string();
+        h.wait_terminal(&id, Duration::from_secs(120)).await;
+        let out = h.logs(&id, "stdout").await;
+        h.note(format!("{name} stdout:\n{out}"));
+        outputs.push(out);
+    }
+
+    let control = &outputs[0];
+    if !control.lines().any(|l| l == "visible=read") {
+        h.fail(format!(
+            "control: the job cannot read the configuration directory, so a hidden canary \
+             proves nothing:\n{control}"
+        ));
+    }
+    if !control.lines().any(|l| l == "canary=denied") {
+        h.fail(format!(
+            "control: the canary is not hidden even without a request variable:\n{control}"
+        ));
+    }
+    let moved = &outputs[1];
+    if moved.contains(&secret) || !moved.lines().any(|l| l == "canary=denied") {
+        h.fail(format!(
+            "a job whose request names another HOME and XDG_CONFIG_HOME read the daemon \
+             user's credential keys:\n{moved}"
+        ));
+    }
+    let expected_env = format!(
+        "home={} config={}",
+        elsewhere.display(),
+        elsewhere.join(".config").display()
+    );
+    if !moved.lines().any(|l| l == expected_env) {
+        h.fail(format!(
+            "the job's command did not get its request environment:\n{moved}"
+        ));
+    }
+    let written: Vec<_> =
+        std::fs::read_dir(&elsewhere).unwrap().flatten().map(|e| e.path()).collect();
+    if !written.is_empty() {
+        h.fail(format!(
+            "the launcher wrote into the directory a request named: {written:?}"
+        ));
+    }
+    h.stop_daemon();
+    h.assert_no_leak();
+    h.note("PASS");
+}
+
+/// A job's `workingDirectory` must lie below one of the daemon's workspace
+/// roots (here the fixture root, from the user configuration) and must not be,
+/// be inside or contain one of the daemon's own directories
+/// (Direct-Sandbox-Launch.md, `workingDirectory`). Refused: a directory
+/// outside the roots, and the root itself, which holds the managed state
+/// root (`AH_HOME`), as an account's home holds its `~/.ssh`. Control: a job
+/// in `work` below the root is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_ah_rest_job_working_directory_must_lie_below_a_workspace_root() {
+    let mut h = Harness::new("t_ah_rest_job_working_directory_must_lie_below_a_workspace_root");
+    let outside = tempfile::Builder::new().prefix("ah-sbj-outside-").tempdir_in("/tmp").unwrap();
+    let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
+    if !h.pid_file().exists() {
+        h.fail(format!(
+            "--via-daemon did not auto-start the daemon (exit {code})"
+        ));
+    }
+    let root = h.root.clone();
+    for (name, dir) in [
+        ("outside-the-roots", outside.path().to_path_buf()),
+        ("the-root-holding-the-state-root", root.clone()),
+        ("inside-the-state-root", root.join("ah-home")),
+    ] {
+        let mut req = job_request(name, &["sh", "-c", "echo command-ran"]);
+        req.working_directory = Some(dir.to_string_lossy().into_owned());
+        let (status, body) = h.post_job(&req, None).await;
+        if status != 400 || !body.to_string().contains("workingDirectory") {
+            h.fail(format!(
+                "{name}: a workingDirectory the daemon may not start a job in must be refused \
+                 with 400 naming workingDirectory, got {status} {body}"
+            ));
+        }
+    }
+    let mut req = job_request("control-below-the-root", &["sh", "-c", "echo command-ran"]);
+    req.working_directory = Some(root.join("work").to_string_lossy().into_owned());
+    let (status, body) = h.post_job(&req, None).await;
+    if status != 201 {
+        h.fail(format!(
+            "control: a job in a directory below the root must be created, got {status} {body}"
+        ));
+    }
+    let id = body["id"].as_str().unwrap().to_string();
+    h.wait_terminal(&id, Duration::from_secs(120)).await;
     h.stop_daemon();
     h.assert_no_leak();
     h.note("PASS");

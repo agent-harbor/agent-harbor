@@ -279,7 +279,12 @@ impl Confined {
     /// made when `create`, and otherwise means there is no database
     /// (`Ok(None)`).
     fn walk(&self, shown: &Path, create: bool) -> Result<Option<sys::Dir>> {
-        let mut dir = sys::Dir::open_root(&self.root)?;
+        let mut dir = match sys::Dir::open_root(&self.root) {
+            Ok(dir) => dir,
+            // Without a repository there is no database either.
+            Err(e) if e.kind() == ErrorKind::NotFound && !create => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let mut reached = PathBuf::new();
         for name in &self.dirs {
             reached.push(name);

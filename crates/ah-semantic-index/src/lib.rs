@@ -271,6 +271,13 @@ pub async fn open(db_path: &Path) -> Result<SqliteSemanticIndex> {
     SqliteSemanticIndex::open(db_path).await
 }
 
+/// The default index of the workspace at `workspace`
+/// (`.ah/semantic-index.db`), reached without following a link
+/// ([`index_db`]).
+pub fn workspace_index(workspace: &Path) -> index_db::IndexDb {
+    index_db::IndexDb::locate(workspace, &index_db::IndexLocation::default())
+}
+
 /// The `ah foreign-helper` operation of [`query_index`].
 pub const SEMANTIC_INDEX_QUERY_OPERATION: &str = "semantic-index-query";
 
@@ -278,8 +285,8 @@ pub const SEMANTIC_INDEX_QUERY_OPERATION: &str = "semantic-index-query";
 /// document count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexQueryRequest {
-    /// The index database (`<workspace>/.ah/semantic-index.db`).
-    pub db_path: std::path::PathBuf,
+    /// The workspace whose index ([`workspace_index`]) is read.
+    pub workspace: std::path::PathBuf,
     /// The text to search for; `None` only counts the documents.
     pub query: Option<String>,
     /// The query options.
@@ -336,7 +343,7 @@ pub async fn query_index(
 ///
 /// The index cannot be opened or read.
 pub async fn query_index_in_process(request: IndexQueryRequest) -> Result<IndexQueryAnswer> {
-    let mut index = SqliteSemanticIndex::open(&request.db_path).await?;
+    let mut index = workspace_index(&request.workspace).open().await?;
     // A provider that cannot be built is reported like one that fails a
     // request: the query still runs, by keywords, and says why.
     let mut build_failure = None;

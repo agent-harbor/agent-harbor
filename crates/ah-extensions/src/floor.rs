@@ -49,7 +49,9 @@ pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
 /// The name identity of an Extension reference, used for set membership so that a
 /// bare `name` and a pinned `name@version` are the same Extension for union, dedup,
 /// and `--without` removal. Falls back to the trimmed raw string when the
-/// reference does not parse (so a malformed ref is still comparable).
+/// reference does not parse (so a malformed ref is still comparable, and `ah
+/// extensions remove` takes it out of a list). It names no Extension: a store is
+/// asked with [`crate::store::ref_name`].
 ///
 /// Shared with the `ah extensions add/remove` array-aware config write so
 /// dedup-by-name is one definition.
@@ -152,8 +154,9 @@ pub struct LayeredDefault {
 ///   scope *remove/narrow* freely: a repo list that omits a user Extension removes
 ///   it, and removals always win.
 /// - **Floor** = the set of Extension names that any *trusted* scope
-///   ([`is_trusted_layer`]) listed. A privileged Extension is permitted only
-///   if it is in this set (a trusted scope granted it).
+///   ([`is_trusted_layer`]) listed, and those that the trusted scopes together
+///   enable by their keys. A privileged Extension is permitted only if it is in
+///   this set (a trusted scope granted it).
 /// - **Clamp** = for each Extension in the requested set introduced by an
 ///   *untrusted* scope, drop it (with a diagnostic) when it is privileged and
 ///   not permitted by the floor. Non-privileged (repo-appropriate) additions
@@ -219,8 +222,20 @@ where
 
         // A trusted winning scope needs no clamp; the floor only constrains
         // additions introduced by an untrusted (workspace) scope.
-        if is_trusted_layer(resolution, winner_scope) || permitted.contains(&identity) {
+        if is_trusted_layer(resolution, winner_scope)
+            || permitted.contains(&identity)
+            || enabled_in_trusted_layers(resolution, &identity)
+        {
             effective.push(reference.clone());
+            continue;
+        }
+
+        if reference.parse::<ExtensionRef>().is_err() {
+            clamped.push(ExtensionClampDiagnostic {
+                extra: reference.clone(),
+                scope: winner_scope,
+                reason: no_name(EXTENSIONS_DEFAULT_KEY, winner_scope),
+            });
             continue;
         }
 
@@ -231,7 +246,7 @@ where
                 extra: reference.clone(),
                 scope: winner_scope,
                 reason: format!(
-                    "extensions.default: {scope} scope may not grant privileged Extension '{reference}' \
+                    "extensions.default: {scope} scope may not grant privileged Extension '{identity}' \
                      — it is not permitted by the user/org policy floor (monotonic floor: a \
                      lower-trust scope may remove/narrow freely but may only add privileged \
                      Extensions within the floor); the grant is clamped",
@@ -245,6 +260,17 @@ where
     }
 
     LayeredDefault { effective, clamped }
+}
+
+/// Whether the trusted layers alone enable the Extension `name` by its key: the
+/// highest of them that has the key decides.
+fn enabled_in_trusted_layers(resolution: &config_core::provenance::Provenance, name: &str) -> bool {
+    let history = resolution.changes.get(&format!("extensions.{name}.enabled"));
+    history
+        .and_then(|history| {
+            history.iter().rev().find(|(scope, _)| is_trusted_layer(resolution, *scope))
+        })
+        .is_some_and(|(_, value)| value.as_bool() == Some(true))
 }
 
 /// Extract the per-scope `[extensions] default` contributions from a resolved
@@ -321,7 +347,18 @@ where
                 value.as_bool() == Some(true) && is_trusted_layer(resolution, *scope)
             })
         });
-        if granted_by_trusted || !is_privileged(&name).unwrap_or(true) {
+        if granted_by_trusted {
+            continue;
+        }
+        if !crate::is_extension_name(&name) {
+            clamped.push(ExtensionClampDiagnostic {
+                extra: name,
+                scope: winner,
+                reason: no_name("extensions.<name>.enabled", winner),
+            });
+            continue;
+        }
+        if !is_privileged(&name).unwrap_or(true) {
             continue;
         }
         clamped.push(ExtensionClampDiagnostic {
@@ -337,6 +374,16 @@ where
         });
     }
     clamped
+}
+
+/// Why an entry of `key` that is not an Extension's name is withheld. It does not
+/// repeat the entry.
+fn no_name(key: &str, scope: Scope) -> String {
+    format!(
+        "{key}: an entry of the {scope} scope is not the name of an Extension (ASCII letters, \
+         digits, '-' and '_'); the grant is clamped",
+        scope = format_scope(scope),
+    )
 }
 
 /// Convert a JSON array value into a list of Extension reference strings, ignoring

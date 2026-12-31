@@ -97,14 +97,15 @@ async fn sie3_provider_outage_prints_keyword_only_notice() {
     let stub = StubEmbeddings::start(32);
     let (endpoint, dimension) = (stub.endpoint(), stub.dimension());
     let repo = fixture_repo();
-    let db = repo.path().join("index.db");
+    let db = repo.path().join(".ah/semantic-index.db");
+    std::fs::create_dir_all(repo.path().join(".ah")).unwrap();
     drop(index_corpus_with(repo.path(), &db, Some(provider(&stub, "m"))).await.unwrap());
     // The endpoint goes away: its port now refuses connections.
     stub.stop();
 
     // Through the request the daemon sends, with the provider from settings.
     let answer = query_index_in_process(IndexQueryRequest {
-        db_path: db.clone(),
+        workspace: repo.path().to_path_buf(),
         query: Some("tide tables".into()),
         options: hybrid(5),
         embedding: Some(EmbeddingSettings::OpenAiCompatible {
@@ -231,10 +232,11 @@ async fn sie3_repository_config_cannot_set_the_endpoint() {
     );
 
     // Indexing and searching with those settings sends the stub nothing.
-    let db = repo.path().join("index.db");
+    let db = repo.path().join(".ah/semantic-index.db");
+    std::fs::create_dir_all(repo.path().join(".ah")).unwrap();
     drop(index_corpus_with(repo.path(), &db, None).await.unwrap());
     let answer = query_index_in_process(IndexQueryRequest {
-        db_path: db.clone(),
+        workspace: repo.path().to_path_buf(),
         query: Some("lamp".into()),
         options: hybrid(5),
         embedding: settings.embedding,

@@ -59,15 +59,34 @@ fn local_sandbox_isolation() -> Vec<String> {
 
 /// The single translation from a job to the sandbox launcher argv.
 ///
+/// The launcher's environment is the server's, never the request's
+/// ([`SpawnSpec::env`]): the request's variables reach the workload only,
+/// through the private file named by the hidden `--workload-env-file`, which
+/// the launcher lays over the workload's environment.
+///
 /// `drain_database` is the daemon's own database. It and the job's
 /// authenticated tenant are written as the launcher's
 /// `--notification-drain-database` / `--notification-drain-org`: the only
-/// source a job's notification drain endpoint takes its scope from, because
-/// the launcher's environment is the REST caller's request and its argv is
-/// not (`crate::notification_drain::sandbox_drain_scope`).
+/// source a job's notification drain endpoint takes its scope from
+/// (`crate::notification_drain::sandbox_drain_scope`). A session the request
+/// declares (`AH_SANDBOX_SESSION_ID`) is written as one `--session-id=<id>`
+/// argument.
 pub fn launcher_argv(ah_exe: &Path, spec: &SpawnSpec, drain_database: &Path) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![ah_exe.into(), "sandbox".into()];
     argv.extend(spec.options.to_cli_args().into_iter().map(OsString::from));
+    argv.push("--workload-env-file".into());
+    argv.push(spec.workload_env_path.clone().into_os_string());
+    if let Some(session) = spec
+        .request_env
+        .get(crate::notification_drain::ENV_SANDBOX_SESSION_ID)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        // One argument, so a value that starts with `-` is still a value.
+        let mut flag = OsString::from("--session-id=");
+        flag.push(session);
+        argv.push(flag);
+    }
     argv.push("--command-status-file".into());
     argv.push(spec.command_status_path.clone().into_os_string());
     argv.push("--notification-drain-org".into());
@@ -271,6 +290,11 @@ pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
         ah_local_db::Database::default_daemon_path().map_err(anyhow::Error::from),
         snapshots_socket,
     )?;
+    // Off Unix there is no gate, so every workingDirectory is refused.
+    #[cfg(unix)]
+    {
+        config.working_directory_gate = Some(crate::sandbox_job_workspace::production_gate());
+    }
     if let Ok(extra) = std::env::var("AH_SANDBOX_JOB_EXTRA_LABELS") {
         config.extra_labels = extra
             .split(',')
@@ -716,7 +740,9 @@ mod tests {
             name: req.name.clone(),
             command: req.command.clone(),
             stdin: None,
-            env: req.env.clone(),
+            env: BTreeMap::new(),
+            workload_env: req.env.clone(),
+            workload_env_path: "/w".into(),
             request_env: req.env.clone(),
             tenant: "t".into(),
             server_id: "ahsrv-test".into(),
@@ -724,6 +750,7 @@ mod tests {
             image: None,
             flavor: None,
             working_directory: "/work".into(),
+            opened_working_directory: None,
             options: req.sandbox.clone(),
             labels: req.labels.clone(),
             stdout_path: "/o".into(),
@@ -750,6 +777,8 @@ mod tests {
                 "yes",
                 "--pids-max",
                 "64",
+                "--workload-env-file",
+                "/w",
                 "--command-status-file",
                 "/s",
                 "--notification-drain-org",
@@ -855,5 +884,100 @@ mod tests {
             "a blank --session-id declares nothing: {:?}",
             blank.env
         );
+    }
+
+    /// A job's launcher takes nothing from the request's environment: the
+    /// request's variables reach it only as the `--workload-env-file` it lays
+    /// over the workload's environment, and a session the request declares
+    /// reaches it as one `--session-id=<id>` argument, so an id that starts
+    /// with `-` stays a value (Direct-Sandbox-Launch.md § The launcher's
+    /// environment). Fails if the argv drops the file or the declared session,
+    /// splits the flag from its value, or if a blank declaration becomes a
+    /// flag.
+    ///
+    /// Falsifying mutation: `let mut flag = OsString::from("--session-id=");` -> `let mut flag = OsString::from("--session=");`
+    ///
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_jobs_launcher_gets_the_workload_env_file_and_the_declared_session_in_argv() {
+        let spec_with = |session: Option<&str>| {
+            let mut request_env = BTreeMap::from([("JOB_VAR".to_string(), "v".to_string())]);
+            if let Some(session) = session {
+                request_env.insert(
+                    crate::notification_drain::ENV_SANDBOX_SESSION_ID.to_string(),
+                    session.to_string(),
+                );
+            }
+            SpawnSpec {
+                job_id: "sbj_x".into(),
+                name: "n".into(),
+                command: vec!["true".into()],
+                stdin: None,
+                env: BTreeMap::new(),
+                workload_env: request_env.clone(),
+                workload_env_path: "/state/sbj_x/workload-env.json".into(),
+                request_env,
+                tenant: "t".into(),
+                server_id: "ahsrv-test".into(),
+                expires_at: chrono::Utc::now(),
+                image: None,
+                flavor: None,
+                working_directory: "/work".into(),
+                opened_working_directory: None,
+                options: Default::default(),
+                labels: BTreeMap::new(),
+                stdout_path: "/o".into(),
+                stderr_path: "/e".into(),
+                command_status_path: "/s".into(),
+            }
+        };
+        let argv_of = |spec: &SpawnSpec| -> Vec<String> {
+            launcher_argv(
+                Path::new("/bin/ah"),
+                spec,
+                Path::new("/srv/ah/daemon.sqlite"),
+            )
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect()
+        };
+        // The launcher's own arguments, before the `--` that starts the
+        // command.
+        let own = |argv: &[String]| -> Vec<String> {
+            let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
+            argv[..end].to_vec()
+        };
+        let flag_value = |argv: &[String], flag: &str| -> Option<String> {
+            let own = own(argv);
+            own.iter().position(|a| a == flag).and_then(|i| own.get(i + 1).cloned())
+        };
+        let session_args = |argv: &[String]| -> Vec<String> {
+            own(argv).into_iter().filter(|a| a.starts_with("--session")).collect()
+        };
+
+        let declared = argv_of(&spec_with(Some(" ses-1 ")));
+        assert_eq!(
+            flag_value(&declared, "--workload-env-file").as_deref(),
+            Some("/state/sbj_x/workload-env.json"),
+            "{declared:?}"
+        );
+        assert_eq!(
+            session_args(&declared),
+            ["--session-id=ses-1"],
+            "{declared:?}"
+        );
+        assert!(
+            !declared.iter().any(|a| a.contains("JOB_VAR")),
+            "a request variable must not appear in the argv: {declared:?}"
+        );
+
+        let dashed = argv_of(&spec_with(Some("-ses-2")));
+        assert_eq!(session_args(&dashed), ["--session-id=-ses-2"], "{dashed:?}");
+
+        let blank = argv_of(&spec_with(Some("  ")));
+        assert!(session_args(&blank).is_empty(), "{blank:?}");
+        let none = argv_of(&spec_with(None));
+        assert!(session_args(&none).is_empty(), "{none:?}");
     }
 }

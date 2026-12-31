@@ -321,6 +321,71 @@ async fn manager_thinking_spawn_report_get_persists_context_and_memory() -> anyh
     Ok(())
 }
 
+/// A report whose files are links in the workspace is not written through them.
+#[cfg(unix)]
+#[tokio::test]
+async fn manager_thinking_report_stays_in_the_workspace() -> anyhow::Result<()> {
+    let mut log = TestLog::new("report-stays-in-the-workspace");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join(".ah/memory"))?;
+    let task_id = format!("task-{}", Uuid::new_v4());
+    let server = start_server_with_task(&task_id, workspace.to_string_lossy().as_ref()).await?;
+    let client = reqwest::Client::new();
+    for (index, (name, relative)) in [
+        ("contextFileName", ".ah/report.md"),
+        ("memoryFilename", ".ah/memory/report.md"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = if index == 0 { "report" } else { "report.md" };
+        let mut request = json!({
+            "callId": format!("call-{index}"),
+            "taskId": task_id,
+            "source": "webUi",
+            "objective": "Look at the current task",
+            "deadlineMs": 10_000,
+            "reportCadenceMs": 10_000,
+            "toolPermissions": ["read"],
+            "resourcePermissions": ["ah://tasks/read"]
+        });
+        request[name] = json!(file);
+        let spawned: Value = client
+            .post(format!(
+                "{}/api/v1/manager/thinking-assistants",
+                server.base_url
+            ))
+            .json(&request)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let url = format!(
+            "{}/api/v1/manager/thinking-assistants/{}/reports",
+            server.base_url,
+            spawned["assistantId"].as_str().expect("assistant id")
+        );
+        let report = json!({"status": "running", "summary": "A first look."});
+        client.post(&url).json(&report).send().await?.error_for_status()?;
+        let path = workspace.join(relative);
+        assert!(std::fs::read_to_string(&path)?.contains("A first look."));
+
+        let outside = temp.path().join(format!("outside-{index}"));
+        std::fs::write(&outside, "kept")?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&outside, &path)?;
+        let answer = client.post(&url).json(&report).send().await?;
+        log.record(format!("{relative}: {}", answer.status()));
+        assert!(!answer.status().is_success(), "{relative}");
+        assert_eq!(std::fs::read_to_string(&outside)?, "kept", "{relative}");
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn manager_thinking_blocked_and_completed_reports_update_status() -> anyhow::Result<()> {
     let mut log = TestLog::new("status");

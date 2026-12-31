@@ -686,6 +686,11 @@ impl ClampedConsumerKeys {
         &self.report
     }
 
+    /// Whether the floor made another value of `key` than its last layer gives.
+    fn constrains(&self, key: SecurityCriticalKey) -> bool {
+        self.report.row(key).is_some_and(|row| row.constraint != Constraint::Honoured)
+    }
+
     /// The floor's verdict on one boolean key.
     fn boolean_verdict(&self, key: SecurityCriticalKey) -> FloorVerdict {
         match self.report.row(key) {
@@ -815,6 +820,11 @@ impl ClampedConsumerKeys {
     /// `SecurityCriticalKey::ALL` would have nothing to write for the other twenty-two.
     /// The list is reconciled against the ledger's own enumeration by a test, so a key
     /// added to the clamped set and not to this function is visible.
+    ///
+    /// The section of a loaded configuration holds the values that layers set already
+    /// ([`config_core::applied_floor`]). This writes a grant's pin where no layer sets
+    /// the key, and reports what the floor changed: a key counts by its row in the
+    /// floor's report, not by what `config` holds.
     pub fn apply_to_sandbox(
         &self,
         config: &mut ah_config_types::sandbox::SandboxConfig,
@@ -854,10 +864,8 @@ impl ClampedConsumerKeys {
                     // there is no strictest finite list) leave the value alone and report
                     // the refusal: emptying a blacklist would itself be a relaxation.
                     if let Some(SecurityValue::List(safe)) = intrinsic_safe_value(key) {
-                        if *field != safe {
-                            *field = safe;
-                            report.clamped_keys.push(key.dotted());
-                        }
+                        *field = safe;
+                        report.clamped_keys.push(key.dotted());
                     }
                 }
                 None => {}
@@ -879,7 +887,7 @@ impl ClampedConsumerKeys {
         let mut apply_bool =
             |key: SecurityCriticalKey, field: &mut Option<bool>| match self.boolean_verdict(key) {
                 FloorVerdict::Decided(value) => {
-                    if *field != Some(value) {
+                    if self.constrains(key) {
                         *field = Some(value);
                         report.clamped_keys.push(key.dotted());
                     }
@@ -891,10 +899,8 @@ impl ClampedConsumerKeys {
                     // safe value exists and a refused `allow-network = true` must not be
                     // the value a consumer reads.
                     if let Some(SecurityValue::Bool(safe)) = intrinsic_safe_value(key) {
-                        if *field != Some(safe) {
-                            *field = Some(safe);
-                            report.clamped_keys.push(key.dotted());
-                        }
+                        *field = Some(safe);
+                        report.clamped_keys.push(key.dotted());
                     }
                 }
                 FloorVerdict::NoOpinion => {}
