@@ -9,7 +9,7 @@
 
 use crate::cbor::{self, Value};
 use crate::error::{Refusal, RefusalReason};
-use crate::grant::{Grant, sorted_unique};
+use crate::grant::Grant;
 use crate::vocab::{CapabilityKind, OpStatus, OperationKind};
 
 pub const MAX_OPERATIONS_PER_PLAN: usize = 64;
@@ -221,8 +221,18 @@ pub fn decode_record(bytes: &[u8]) -> Result<Value, Refusal> {
 // ---------------------------------------------------------------------
 // Grants, operations, intents and plans.
 
+/// The text of a set of grants in the order a plan encodes it: ascending by
+/// the bytes of the text, as context entries are, each once. `sorted_unique`
+/// follows the vocabulary's order instead.
+fn grant_texts(gs: &[Grant]) -> Vec<String> {
+    let mut texts: Vec<String> = gs.iter().map(Grant::to_string).collect();
+    texts.sort();
+    texts.dedup();
+    texts
+}
+
 fn grants_value(gs: &[Grant]) -> Value {
-    Value::Array(sorted_unique(gs).iter().map(|g| Value::Text(g.to_string())).collect())
+    Value::Array(grant_texts(gs).into_iter().map(Value::Text).collect())
 }
 
 fn decode_grants(v: &Value, what: &str, max: usize) -> Result<Vec<Grant>, Refusal> {
@@ -230,7 +240,7 @@ fn decode_grants(v: &Value, what: &str, max: usize) -> Result<Vec<Grant>, Refusa
     for e in as_array(v, what, max)? {
         out.push(Grant::parse(&as_text(e, "grant")?)?);
     }
-    if out != sorted_unique(&out) {
+    if !out.iter().map(Grant::to_string).eq(grant_texts(&out)) {
         return Err(Refusal::malformed(format!(
             "{what} is not sorted and unique"
         )));
@@ -263,8 +273,7 @@ fn context_value(entries: &[ContextEntry]) -> Value {
 }
 
 /// Decode an array of context entries. They are in ascending order of the
-/// bytes of their grants' text (not the order grant arrays use), one per
-/// grant.
+/// bytes of their grants' text, one per grant.
 pub fn decode_context(v: &Value) -> Result<Vec<ContextEntry>, Refusal> {
     let mut out = Vec::new();
     let mut previous: Option<String> = None;
