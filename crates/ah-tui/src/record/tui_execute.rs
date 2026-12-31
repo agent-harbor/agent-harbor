@@ -2181,7 +2181,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // The daemon this recording records to watches its
                     // native session roots for it (AHR-Event-Fusion.md
                     // § "Discovery wakeups through the daemon").
-                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from))
+                    .with_native_watch_sockets(
+                        args.supervision.native_watch_sockets(args.task_manager_socket.as_deref()),
+                    )
                     .with_stop_notice(Some(session_watcher_stop_notice.clone())),
                 session_watcher_stop.clone(),
             );
