@@ -91,11 +91,13 @@
 # installer never writes or unsets a setting outside the repository's `local`
 # configuration.
 #
-# The shared lock `H/.facets.lock` (a directory; its `owner` file records
-# `agent-harbor <pid> <UTC start>`) is held for the whole install and released
-# on every exit path. A holder's lock older than 10 minutes whose pid no longer
-# runs is removed, naming it; the wait is bounded (AH_GIT_HOOKS_LOCK_TIMEOUT
-# seconds, default 60).
+# The shared lock `H/.facets.lock` is held for the whole install and released
+# on every exit path; the wait is bounded (AH_GIT_HOOKS_LOCK_TIMEOUT seconds,
+# default 60). Every write in H is prepared in a copy of H beside it
+# (`<H>.facet-stage.*`), then recorded in `H/.facets.journal` and made one rename at
+# a time, so that a run killed in between is finished by the next one
+# (scripts/hooks/facet-writer-lib.sh). Another writer's open journal stops the
+# run before it writes anything.
 #
 # Report mode (`--report`, what entering the dev shell runs, nix/devshell.nix)
 # writes nothing: it names, for every event, what an install would write,
@@ -136,6 +138,14 @@ fi
 # shellcheck source=hooks/pinned-launcher-lib.sh
 . "$AH_HOOKS_VENDOR_DIR/pinned-launcher-lib.sh"
 
+# The lock and the journal of the hooks directory.
+if [ ! -f "$AH_HOOKS_VENDOR_DIR/facet-writer-lib.sh" ]; then
+  echo "install-git-hooks: $AH_HOOKS_VENDOR_DIR/facet-writer-lib.sh is missing; nothing was written." >&2
+  exit 1
+fi
+# shellcheck source=hooks/facet-writer-lib.sh
+. "$AH_HOOKS_VENDOR_DIR/facet-writer-lib.sh"
+
 # The facet composition's listed texts. The dispatcher is the current revision
 # (5); a slot holding it is left as it is. AH_FACET_DISPATCHER_OLDER_SHA256 is
 # the space-separated list of earlier published revisions (3 and 4), which an
@@ -161,22 +171,37 @@ readonly AH_WRAPPER_MARKER="# Agent Harbor dev-shell hook wrapper v1 (scripts/in
 readonly AH_PREK_SHIM_ID=182c10f181da4464a3eec51b83331688
 
 die() {
-  echo "install-git-hooks: $*" >&2
+  echo "install-git-hooks: $(ah_hooks_real "$*")" >&2
   exit 1
 }
 
-say() { echo "install-git-hooks: $*" >&2; }
+say() { echo "install-git-hooks: $(ah_hooks_real "$*")" >&2; }
+
+# While an install is prepared, AH_H is its stage (AH_H_STAGE), a copy of the
+# hooks directory AH_H_REAL. A message names the hooks directory.
+AH_H_REAL=""
+AH_H_STAGE=""
+ah_hooks_real() {
+  local rest="$1" text=""
+  if [ -n "$AH_H_STAGE" ]; then
+    while [ "$rest" != "${rest#*"$AH_H_STAGE"}" ]; do
+      text="$text${rest%%"$AH_H_STAGE"*}$AH_H_REAL"
+      rest="${rest#*"$AH_H_STAGE"}"
+    done
+  fi
+  printf '%s\n' "$text$rest"
+}
 
 # A failure: named, and the run's status becomes non-zero.
 ah_hooks_status=0
 fail() {
-  echo "install-git-hooks: FAIL: $*" >&2
+  echo "install-git-hooks: FAIL: $(ah_hooks_real "$*")" >&2
   ah_hooks_status=1
 }
 
 # A refusal: what was refused and its remedy; the run's status becomes non-zero.
 refuse() {
-  echo "install-git-hooks: refused: $*" >&2
+  echo "install-git-hooks: refused: $(ah_hooks_real "$*")" >&2
   ah_hooks_status=1
 }
 
@@ -1023,49 +1048,38 @@ ah_hooks_is_own_launcher() {
 
 # --- The shared lock -------------------------------------------------------------
 
-ah_hooks_lock_dir=""
-readonly AH_HOOKS_LOCK_STALE_MINUTES=10
-
-# Whether the lock directory $1 is stale: its owner record is older than ten
-# minutes and the process it names no longer runs; or it has no owner record
-# and is itself older than ten minutes (its holder died between the mkdir and
-# the record).
-ah_hooks_lock_is_stale() {
-  local lock="$1" _owner pid _rest
-  if [ -f "$lock/owner" ]; then
-    [ -n "$(find "$lock/owner" -prune -mmin "+$AH_HOOKS_LOCK_STALE_MINUTES" 2>/dev/null)" ] || return 1
-    read -r _owner pid _rest <"$lock/owner" 2>/dev/null || return 1
-    case "$pid" in '' | *[!0-9]*) return 0 ;; esac
-    ! ah_hooks_process_exists "$pid"
-  else
-    [ -n "$(find "$lock" -prune -mmin "+$AH_HOOKS_LOCK_STALE_MINUTES" 2>/dev/null)" ]
-  fi
+ah_hooks_lock() {
+  local timeout="${AH_GIT_HOOKS_LOCK_TIMEOUT:-60}"
+  case "$timeout" in '' | *[!0-9]*) die "AH_GIT_HOOKS_LOCK_TIMEOUT must be a whole number of seconds, not '$timeout'" ;; esac
+  facet_lock_take "$AH_H" agent-harbor "$timeout" || die "$facet_lock_reason"
+  ah_hooks_note
 }
 
-ah_hooks_lock() {
-  local lock="$AH_H/.facets.lock" timeout deadline holder
-  timeout="${AH_GIT_HOOKS_LOCK_TIMEOUT:-60}"
-  case "$timeout" in '' | *[!0-9]*) die "AH_GIT_HOOKS_LOCK_TIMEOUT must be a whole number of seconds, not '$timeout'" ;; esac
-  deadline=$((SECONDS + timeout))
-  while ! mkdir "$lock" 2>/dev/null; do
-    if [ ! -d "$lock" ] || [ -L "$lock" ]; then
-      [ -e "$lock" ] || [ -L "$lock" ] || continue
-      die "$lock exists and is not a lock directory; remove it and run this again."
-    fi
-    holder="$(cat "$lock/owner" 2>/dev/null || true)"
-    if ah_hooks_lock_is_stale "$lock"; then
-      say "removing a stale hooks-directory lock $lock (${holder:-its holder recorded nothing}; no such process, and older than $AH_HOOKS_LOCK_STALE_MINUTES minutes)"
-      rm -rf -- "${lock:?}"
-      continue
-    fi
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      die "the hooks directory's lock $lock is still held after ${timeout}s (${holder:-its holder recorded nothing yet}). Nothing was written. Run this again once that install finishes."
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-  done
-  ah_hooks_lock_dir="$lock"
-  printf 'agent-harbor %s %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$lock/owner.tmp.$$" &&
-    mv -f -- "$lock/owner.tmp.$$" "$lock/owner" || true
+ah_hooks_note() {
+  [ -z "$facet_lock_note" ] || say "$facet_lock_note"
+  facet_lock_note=""
+}
+
+# Finish what an interrupted install left, then prepare this one: from here on
+# AH_H is the stage.
+ah_hooks_stage() {
+  facet_resume "$AH_H" agent-harbor || die "$facet_lock_reason"
+  ah_hooks_note
+  facet_stage "$AH_H" || die "$facet_lock_reason. Nothing was written."
+  AH_H_REAL="$AH_H"
+  AH_H_STAGE="$facet_stage_dir"
+  AH_H="$facet_stage_dir"
+}
+
+# The hooks directory becomes the stage, and the lock is given back.
+ah_hooks_apply() {
+  [ -n "$AH_H_STAGE" ] || return 0
+  AH_H="$AH_H_REAL"
+  AH_H_STAGE=""
+  facet_apply "$AH_H" agent-harbor "cd $(ah_hooks_shell_quote "$AH_TOP") && bash $(ah_hooks_shell_quote "$AH_HOOKS_SELF")" ||
+    die "FAIL: the changes named above are not all in place: $facet_lock_reason"
+  [ -z "$ah_hooks_sweep" ] || ah_hooks_remove_scratch
+  facet_lock_release || die "FAIL: $facet_lock_reason"
 }
 
 # --- Cleanup ---------------------------------------------------------------------
@@ -1079,9 +1093,20 @@ ah_hooks_cleanup() {
     rm -f -- "$temp" 2>/dev/null || true
   done
   [ -z "$ah_hooks_scratch" ] || rm -rf -- "${ah_hooks_scratch:?}"
-  if [ -n "$ah_hooks_lock_dir" ]; then
-    rm -rf -- "${ah_hooks_lock_dir:?}"
-    ah_hooks_lock_dir=""
+  ah_hooks_scratch=""
+  [ -z "$facet_temp" ] || rm -f -- "$facet_temp"
+  if [ -n "$AH_H_STAGE" ]; then
+    AH_H_STAGE=""
+    say "stopped before anything was written into $AH_H_REAL: no change named above was made there."
+  fi
+  # A stage whose journal is open stays: the next install finishes from it.
+  if [ -n "$facet_stage_dir" ] && [ -f "$facet_stage_dir/.facets.journal" ] &&
+    cmp -s "$facet_stage_dir/.facets.journal" "$AH_H/.facets.journal"; then
+    say "stopped in the middle: not every change named above is in place, and $AH_H/.facets.journal is open. To finish: $(sed -n '1s/^# facet-journal v1 agent-harbor //p' "$AH_H/.facets.journal")"
+  fi
+  facet_stage_drop "${AH_H_REAL:-$AH_H}"
+  if [ -n "$facet_lock_dir" ]; then
+    facet_lock_release || say "$facet_lock_reason"
   fi
 }
 
@@ -1359,6 +1384,8 @@ ah_hooks_k1_aside() {
 # Per-event refusals for `.d` $1 (that does exist). Prints the reason.
 ah_hooks_d_refusal() {
   local d="$1" uid
+  # The stage's copy is always this user's: the real directory is judged.
+  [ -z "$AH_H_STAGE" ] || d="$AH_H_REAL${d#"$AH_H_STAGE"}"
   if [ -L "$d" ]; then
     echo "$d is a symbolic link"
     return 0
@@ -1788,7 +1815,7 @@ ah_hooks_is_mktemp_suffix() {
 # writer no longer runs, `.ah-install.<pid>.XXXXXX` scratch directories whose pid
 # no longer runs, and the earlier private locks once nothing holds them.
 ah_hooks_remove_leftovers() {
-  local file name suffix pid rest lock
+  local file name suffix pid
   while IFS= read -r -d '' file; do
     name="${file##*/}"
     suffix="${name##*.ah-wrap.}"
@@ -1799,6 +1826,12 @@ ah_hooks_remove_leftovers() {
     [ -z "$pid" ] || ! ah_hooks_process_exists "$pid" || continue
     rm -f -- "$file" && say "removed $name (a temporary an earlier installer left)."
   done < <(find "$AH_H" -mindepth 1 -maxdepth 1 -type f -name '*.ah-wrap.*' -mmin "+$AH_HOOKS_STALE_WRAP_MINUTES" -print0 2>/dev/null)
+}
+
+# The scratch directories earlier installers left in the hooks directory itself.
+ah_hooks_sweep=""
+ah_hooks_remove_scratch() {
+  local file pid rest
   for file in "$AH_H"/.ah-install.*; do
     [ -d "$file" ] && [ ! -L "$file" ] || continue
     rest="${file##*/.ah-install.}"
@@ -1807,8 +1840,14 @@ ah_hooks_remove_leftovers() {
     ah_hooks_is_mktemp_suffix "${rest#*.}" || continue
     case "$pid" in '' | *[!0-9]*) continue ;; esac
     ! ah_hooks_process_exists "$pid" || continue
+    facet_lock_check || die "FAIL: $facet_lock_reason"
     rm -rf -- "${file:?}" && say "removed ${file##*/} (a scratch directory an earlier installer left)."
   done
+}
+
+# An earlier installer's private locks, outside the hooks directory.
+ah_hooks_remove_private_locks() {
+  local lock pid
   lock="$AH_COMMON/ah-install-git-hooks.lock.d"
   if [ -d "$lock" ] && [ ! -L "$lock" ]; then
     pid="$(cat "$lock/pid" 2>/dev/null || true)"
@@ -2075,6 +2114,9 @@ main() {
       AH_H_MISSING=""
     fi
     ah_hooks_lock
+    ah_hooks_stage
+  elif [ -e "$AH_H/.facets.journal" ] || [ -L "$AH_H/.facets.journal" ]; then
+    fail "an install into $AH_H is running or was interrupted: $AH_H/.facets.journal is open (its writer and the command that finishes it: $(sed -n '1s/^# facet-journal v1 //p' "$AH_H/.facets.journal" 2>/dev/null))."
   fi
   config="$(ah_hooks_config)" || exit 1
   ah_hooks_prek_events ${ah_hooks_prek_args[@]+"${ah_hooks_prek_args[@]}"}
@@ -2103,7 +2145,11 @@ main() {
       ah_hooks_global_failures v0
     fi
     if [ -z "$shared" ] || [ "$ah_launcher_state" = ready ]; then
-      [ -n "$ah_hooks_report" ] || ah_hooks_remove_leftovers
+      if [ -z "$ah_hooks_report" ]; then
+        ah_hooks_remove_leftovers
+        ah_hooks_remove_private_locks
+        ah_hooks_sweep=yes
+      fi
       # Only where one checkout runs H: in a shared one, each work tree's
       # configuration names its own events, and the launcher serves them all,
       # so one configuration's list never removes a launcher.
@@ -2111,6 +2157,7 @@ main() {
       [ -n "$shared" ] || [ -n "$ah_hooks_arg_hook_type" ] || ah_hooks_prune $ah_hooks_events
     fi
   fi
+  ah_hooks_apply
   ah_hooks_registration
   ah_hooks_cleanup
   ah_hooks_install_nested "$@"

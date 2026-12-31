@@ -153,7 +153,18 @@ another owner's facet or file, and it never removes a garbage-collection root,
 its own included. Installs take turns on the shared lock
 `.git/hooks/.facets.lock`; one that waits more than 60 s
 (`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the holder, and a lock left by a
-process that no longer runs is taken over after 10 minutes.
+process that no longer runs is taken over.
+
+An install that was killed halfway leaves `.git/hooks/.facets.journal`. Until it
+is finished, an event whose slot already holds the current dispatcher refuses
+its commit or push. Run
+`scripts/install-git-hooks.sh` again: it finishes the interrupted install
+first. When it says that a file is in neither recorded state, somebody changed
+that file since. Keep a copy of the change, then put the old or the new content
+back: the new one is in the folder `.git/hooks.facet-stage.*` the message names,
+and the journal lists every file with its old and new sha256. An install also stops, and names the file, when a
+file in `.git/hooks` cannot be read. When the journal belongs to another tool, run the
+command it names.
 
 The `platform` submodule has its own `.pre-commit-config.yaml` and its own
 hooks directory; the installer (and the report) runs there too, and its facet

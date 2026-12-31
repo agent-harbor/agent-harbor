@@ -41,6 +41,7 @@ import json
 import os
 import pty
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -73,6 +74,7 @@ OLDER_LAUNCHER_NAME = "agent-harbor-prek-v1"
 LAUNCHER_TEMPLATE = ROOT / "scripts" / "hooks" / f"{LAUNCHER_NAME}.sh"
 OLDER_LAUNCHER_TEMPLATE = ROOT / "scripts" / "hooks" / f"{OLDER_LAUNCHER_NAME}.sh"
 LAUNCHER_LIB = ROOT / "scripts" / "hooks" / "pinned-launcher-lib.sh"
+WRITER_LIB = ROOT / "scripts" / "hooks" / "facet-writer-lib.sh"
 LAUNCHER_ROWS = ROOT / "hook-launchers" / f"{LAUNCHER_NAME}.closures"
 LOG_DIR = (
     Path(os.environ.get("AH_TEST_LOG_DIR") or ROOT / ".result" / "test-logs")
@@ -645,7 +647,8 @@ class HookFixture(unittest.TestCase):
             INSTALLER.read_text(encoding="utf-8"),
         )
         for path in (
-            *VENDORED.values(), LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE, LAUNCHER_LIB
+            *VENDORED.values(), LAUNCHER_TEMPLATE, OLDER_LAUNCHER_TEMPLATE, LAUNCHER_LIB,
+            WRITER_LIB
         ):
             if path.exists():
                 target = checkout / "scripts" / "hooks" / path.name
@@ -2430,6 +2433,497 @@ class LockTests(HookFixture):
                     if ".tmp." in p.name or p.name == ".facets.lock"
                 ]
                 self.assertEqual(leftovers, [], self.log.hint())
+
+
+class JournalTests(HookFixture):
+    """The journal `H/.facets.journal` and the stage beside the hooks directory."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.journal = self.hook(".facets.journal")
+        self.new_hooks()
+
+    def stages(self) -> list[Path]:
+        return sorted(self.hooks.parent.glob(f"{self.hooks.name}.facet-stage.*"))
+
+    def new_hooks(self) -> None:
+        shutil.rmtree(self.hooks, ignore_errors=True)
+        self.hooks.mkdir()
+        self.plant("pre-commit", foreign("pre-commit"))
+
+    def stub_tools(self, body: str, *names: str) -> str:
+        """A PATH on which each tool runs `body` first, with H in $H."""
+        tools = self.tmp / f"tools-{'-'.join(names)}"
+        tools.mkdir(exist_ok=True)
+        path = self.env()["PATH"]
+        for name in names:
+            real = shutil.which(name, path=path)
+            assert real, name
+            write_executable(
+                tools / name,
+                f"#!/bin/sh\nH={shlex.quote(str(self.hooks))}\n{body}\n"
+                f'exec {shlex.quote(real)} "$@"\n',
+            )
+        return f"{tools}:{path}"
+
+    def files(self) -> dict[str, tuple[bytes, int]]:
+        return {
+            str(p.relative_to(self.hooks)): (p.read_bytes(), p.stat().st_mode & 0o777)
+            for p in self.hooks.rglob("*")
+            if p.is_file() and ".facets.lock" not in str(p)
+        }
+
+    def kill_at(self, step: int) -> bool:
+        """Install, killed before its `step`-th change in H once the files are
+        being put in place; whether it got that far."""
+        count = self.tmp / "count"
+        count.write_text(str(step))
+        path = self.stub_tools(
+            'case "$*" in *"$H/.facets.lock"*) ;; *" $H/"*)\n'
+            f"n=$(cat {shlex.quote(str(count))}); echo $((n - 1)) > {shlex.quote(str(count))}\n"
+            '[ "$n" != 0 ] || { kill -9 $PPID; exit 1; } ;; esac',
+            "mv",
+            "rm",
+            "mkdir",
+        )
+        result = self.install_status(PATH=path)
+        killed = int(count.read_text()) < 0
+        self.assertEqual(result.returncode == 0, not killed, self.log.hint())
+        return killed
+
+    def interrupt(self) -> None:
+        """An install killed with its journal open, before its first change."""
+        path = self.stub_tools(
+            '[ ! -e "$H/.facets.journal" ] || { kill -9 $PPID; exit 1; }', "mv"
+        )
+        self.assertNotEqual(self.install_status(PATH=path).returncode, 0)
+        self.assertTrue(self.journal.exists(), self.log.hint())
+
+    def test_an_install_killed_at_any_step_is_finished_by_the_next(self) -> None:
+        self.install()
+        wanted = self.files()
+        self.assertEqual(
+            wanted["pre-commit.d/80-local"][0].decode(), foreign("pre-commit")
+        )
+        self.assertEqual(self.stages(), [], self.log.hint())
+        journals = 0
+        for step in range(40):
+            with self.subTest(step=step):
+                self.new_hooks()
+                if not self.kill_at(step):
+                    break
+                journals += self.journal.exists()
+                self.install(AH_GIT_HOOKS_LOCK_TIMEOUT="5")
+                self.assertEqual(self.files(), wanted, self.log.hint())
+                self.assertEqual(self.stages(), [], self.log.hint())
+        else:
+            self.fail("every step was killed: the count is wrong")
+        self.assertGreaterEqual(journals, 4, self.log.hint())
+
+    def test_another_writer_s_open_journal_stops_the_install(self) -> None:
+        self.journal.write_text(
+            "# facet-journal v1 reprobuild repro hooks ensure\n"
+            f"pre-commit - {'0' * 64}\n"
+        )
+        before = self.files()
+        for arguments in ((), ("--report",)):
+            result = self.install_status(*arguments)
+            self.assertNotEqual(result.returncode, 0, self.log.hint())
+            self.assertIn(str(self.journal), result.stderr, self.log.hint())
+            self.assertIn("repro hooks ensure", result.stderr, self.log.hint())
+            self.assertEqual(self.files(), before, self.log.hint())
+
+    def test_a_file_changed_after_the_interruption_is_kept(self) -> None:
+        self.interrupt()
+        rows = [
+            line.split(" ") for line in self.journal.read_text().splitlines()[1:]
+        ]
+        self.assertIn("pre-commit", [row[0] for row in rows])
+        self.hook("pre-commit").write_text("#!/bin/sh\n# someone's\n")
+        before = self.files()
+        result = self.install_status(AH_GIT_HOOKS_LOCK_TIMEOUT="5")
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn(str(self.hook("pre-commit")), result.stderr, self.log.hint())
+        self.assertEqual(self.files(), before, self.log.hint())
+        self.assertEqual(len(self.stages()), 1, self.log.hint())
+        self.assertIn(
+            str(self.stages()[0] / "pre-commit"), result.stderr, self.log.hint()
+        )
+
+    def test_a_change_made_while_the_install_was_prepared_is_kept(self) -> None:
+        path = self.stub_tools(
+            'case "$*" in *facet-dispatcher-v1.sh*) echo late > "$H/late" ;; esac',
+            "cp",
+        )
+        before = self.files()
+        result = self.install_status(PATH=path)
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("nothing was written", result.stderr, self.log.hint())
+        self.assertEqual(
+            {k: v for k, v in self.files().items() if k != "late"}, before
+        )
+        self.assertEqual(self.hook("late").read_text(), "late\n")
+        self.assertEqual(self.stages(), [], self.log.hint())
+        self.install()
+        self.assertEqual(self.hook("late").read_text(), "late\n")
+
+    def test_an_edit_before_the_journal_is_kept_and_nothing_written(self) -> None:
+        path = self.stub_tools(
+            'case "$*" in *" $H/.facets.journal.tmp."*) echo "# edited" >> "$H/pre-commit" ;; esac',
+            "cp",
+        )
+        result = self.install_status(PATH=path)
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("nothing was written", result.stderr, self.log.hint())
+        edited = foreign("pre-commit") + "# edited\n"
+        self.assertEqual(self.hook("pre-commit").read_text(), edited)
+        self.assertFalse(self.journal.exists(), self.log.hint())
+        self.assertEqual(self.stages(), [], self.log.hint())
+        self.install()
+        self.assertEqual(self.hook("pre-commit.d/80-local").read_text(), edited)
+
+    def test_an_edit_as_the_journal_lands_outlives_the_next_install(self) -> None:
+        for stop in ("", "; kill -9 $PPID; exit 1"):
+            with self.subTest(stop=stop):
+                self.new_hooks()
+                path = self.stub_tools(
+                    'case "$*" in *" $H/.facets.journal") '
+                    f'echo "# edited" >> "$H/pre-commit"{stop} ;; esac',
+                    "mv",
+                )
+                self.assertNotEqual(self.install_status(PATH=path).returncode, 0)
+                self.install_status(AH_GIT_HOOKS_LOCK_TIMEOUT="5")
+                kept = [
+                    p.read_text(errors="replace")
+                    for p in self.hooks.rglob("*")
+                    if p.is_file()
+                ]
+                self.assertIn(
+                    foreign("pre-commit") + "# edited\n", kept, self.log.hint()
+                )
+                for stage in self.stages():
+                    shutil.rmtree(stage)
+
+    def test_an_install_stopped_in_the_middle_names_the_journal(self) -> None:
+        path = self.stub_tools(
+            '[ ! -e "$H/.facets.journal" ] || { kill -TERM $PPID; exit 1; }', "mv"
+        )
+        result = self.install_status(PATH=path)
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn(f"{self.journal} is open", result.stderr, self.log.hint())
+        self.assertIn("To finish: cd ", result.stderr, self.log.hint())
+        self.install()
+        self.assert_real_facet("pre-commit")
+
+    def test_a_change_made_while_files_are_put_in_place_is_kept(self) -> None:
+        # Each edit comes after the file's new content was copied beside it.
+        for name, temporary in (
+            ("pre-commit", "/.pre-commit.tmp."),
+            ("pre-commit.d/80-local", "/.80-local.tmp."),
+        ):
+            with self.subTest(changed=name):
+                self.new_hooks()
+                path = self.stub_tools(
+                    f'[ ! -e "$H/.facets.journal" ] || case "$*" in *{temporary}*) '
+                    f'echo "# edited" >> "$H/{name}" ;; esac',
+                    "cp",
+                )
+                result = self.install_status(PATH=path)
+                self.assertNotEqual(result.returncode, 0, self.log.hint())
+                self.assertIn(
+                    f"{self.hook(name)} is in neither", result.stderr, self.log.hint()
+                )
+                self.assertTrue(
+                    self.hook(name).read_text().endswith("# edited\n"),
+                    self.log.hint(),
+                )
+                self.assertIn(
+                    foreign("pre-commit"), self.hook("pre-commit").read_text()
+                )
+                shutil.rmtree(self.stages()[0])
+
+    def test_a_file_missing_from_the_stage_is_never_removed(self) -> None:
+        self.plant("pre-rebase", foreign("pre-rebase"))
+        self.interrupt()
+        [stage] = self.stages()
+        (stage / "pre-rebase").unlink()
+        (stage / "pre-commit").unlink()
+        # The killed install's temporary is cleaned up, and nothing else.
+        before = {k: v for k, v in self.files().items() if ".tmp." not in k}
+        result = self.install_status()
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("is gone", result.stderr, self.log.hint())
+        self.assertEqual(self.files(), before, self.log.hint())
+
+    def test_after_an_interruption_the_next_commit_names_the_command(self) -> None:
+        self.install()
+        self.commit()
+        self.take_marks()
+        # Something for the next install to write.
+        facet = self.hook("pre-commit.d/50-agent-harbor")
+        facet.write_text(facet.read_text() + "# older\n")
+        self.interrupt()
+        command = self.journal.read_text().splitlines()[0].split(" agent-harbor ", 1)[1]
+        refused = self.commit(expect=1)
+        self.assertIn(command, refused.stderr, self.log.hint())
+        self.assertEqual(self.take_marks(), [], self.log.hint())
+        self.run_ok(["bash", "-c", command], cwd=Path("/"), env=self.env())
+        self.commit()
+        self.assertEqual(len(self.prek_calls()), 2, self.log.hint())
+        self.assertEqual(
+            self.take_marks(), ["prek:pre-commit", "local:pre-commit"], self.log.hint()
+        )
+
+    def test_a_stage_that_loses_files_during_the_apply_removes_nothing(self) -> None:
+        self.plant("pre-rebase", foreign("pre-rebase"))
+        path = self.stub_tools(
+            '[ ! -e "$H/.facets.journal" ] || case "$*" in *".50-agent-harbor.tmp."*) '
+            'rm -f "$H".facet-stage.*/pre-rebase "$H".facet-stage.*/pre-commit ;; esac',
+            "cp",
+        )
+        result = self.install_status(PATH=path)
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn("is gone from", result.stderr, self.log.hint())
+        for event in ("pre-rebase", "pre-commit"):
+            self.assertEqual(self.hook(event).read_text(), foreign(event))
+
+    def test_the_journal_s_command_finishes_the_install_from_anywhere(self) -> None:
+        self.interrupt()
+        line = self.journal.read_text().splitlines()[0]
+        command = line.removeprefix("# facet-journal v1 agent-harbor ")
+        self.assertNotEqual(command, line)
+        self.run_ok(["bash", "-c", command], cwd=Path("/"), env=self.env())
+        self.assertFalse(self.journal.exists(), self.log.hint())
+        self.assert_real_facet("pre-commit")
+        self.assertEqual(
+            self.hook("pre-commit.d/80-local").read_text(), foreign("pre-commit")
+        )
+
+    def test_an_install_stopped_while_it_prepares_says_nothing_was_written(
+        self,
+    ) -> None:
+        before = self.files()
+        path = self.stub_tools(
+            'case "$*" in *facet-dispatcher-v1.sh*) kill -TERM $PPID; exit 1 ;; esac',
+            "cp",
+        )
+        result = self.install_status(PATH=path)
+        self.assertNotEqual(result.returncode, 0, self.log.hint())
+        self.assertIn(
+            f"before anything was written into {self.hooks}:",
+            result.stderr,
+            self.log.hint(),
+        )
+        self.assertEqual(self.files(), before, self.log.hint())
+        self.assertEqual(self.stages(), [], self.log.hint())
+
+
+class WriterLockTests(unittest.TestCase):
+    """The lock's record rules, on scripts/hooks/facet-writer-lib.sh itself."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="facet-writer-"))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.hooks = self.tmp / "hooks"
+        self.hooks.mkdir()
+        self.lock = self.hooks / ".facets.lock"
+
+    def writer(self, body: str, **extra: str) -> list[str]:
+        """Bash with the library sourced and the hooks directory in $1."""
+        return [
+            "env",
+            *(f"{key}={value}" for key, value in extra.items()),
+            "bash",
+            "-c",
+            f'. "$0"; {body}',
+            str(WRITER_LIB),
+            str(self.hooks),
+        ]
+
+    def run_writer(self, body: str, **extra: str) -> str:
+        return subprocess.run(
+            self.writer(body, **extra),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=COMMAND_BOUND_SECONDS,
+            check=False,
+        ).stdout.strip()
+
+    def take(self, seconds: int = 1) -> str:
+        return self.run_writer(
+            f'facet_lock_take "$1" me {seconds} && facet_lock_check && '
+            "facet_lock_release && echo taken || echo refused"
+        )
+
+    def record(self, *fields: str, old: bool = False) -> None:
+        shutil.rmtree(self.lock, ignore_errors=True)
+        self.lock.mkdir()
+        owner = self.lock / "owner"
+        owner.write_text(" ".join(fields) + "\n")
+        if old:
+            then = time.time() - 11 * 60
+            os.utime(owner, (then, then))
+
+    def held(self, **extra: str) -> tuple[subprocess.Popen, list[str]]:
+        """A running holder, and its record."""
+        proc = subprocess.Popen(
+            self.writer(
+                'facet_lock_take "$1" holder 5; echo up; sleep 60', **extra
+            ),
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+
+        def stop() -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            proc.stdout.close()
+
+        self.addCleanup(stop)
+        self.assertEqual(proc.stdout.readline(), "up\n")
+        return proc, (self.lock / "owner").read_text().split()
+
+    def test_a_living_holder_keeps_its_lock_however_old(self) -> None:
+        self.held()
+        then = time.time() - 11 * 60
+        os.utime(self.lock / "owner", (then, then))
+        self.assertEqual(self.take(), "refused")
+
+    def test_a_killed_holder_s_lock_is_taken_at_once(self) -> None:
+        proc, record = self.held()
+        self.assertEqual(len(record), 6)
+        proc.kill()
+        proc.wait()
+        self.assertEqual(self.take(3), "taken")
+        self.assertEqual(list(self.hooks.iterdir()), [])
+
+    def test_a_reused_process_number_is_not_the_holder(self) -> None:
+        _, record = self.held()
+        record[4] = "another-start"
+        self.record(*record)
+        self.assertEqual(self.take(3), "taken")
+
+    def test_a_holder_elsewhere_is_judged_by_age_only(self) -> None:
+        _, (writer, pid, host, namespace, start, nonce) = self.held()
+        for fields in (
+            (writer, "999999", "elsewhere", namespace, start, nonce),
+            (writer, "999999", host, "1", start, nonce),
+        ):
+            with self.subTest(fields=fields[2:4]):
+                self.record(*fields)
+                self.assertEqual(self.take(), "refused")
+                self.record(*fields, old=True)
+                self.assertEqual(self.take(3), "taken")
+
+    def test_a_lock_without_a_record_is_claimed_when_old(self) -> None:
+        self.lock.mkdir()
+        self.assertEqual(self.take(), "refused")
+        then = time.time() - 11 * 60
+        os.utime(self.lock, (then, then))
+        self.assertEqual(self.take(3), "taken")
+
+    def test_a_holder_renews_its_lock(self) -> None:
+        self.held(FACET_LOCK_RENEW_SECONDS="0.2")
+        owner = self.lock / "owner"
+        then = time.time() - 11 * 60
+        os.utime(owner, (then, then))
+        deadline = time.monotonic() + 20
+        while owner.stat().st_mtime < then + 60 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreater(owner.stat().st_mtime, then + 60)
+
+    def test_a_writer_that_lost_its_lock_stops_and_leaves_the_other_s(self) -> None:
+        said = self.run_writer(
+            'facet_lock_take "$1" me 5; l="$1/.facets.lock"; rm "$l"/owner*; '
+            'echo "other 1 h - s 00000000000000aa" > "$l/owner"; '
+            "facet_lock_check || printf 'lost '; facet_lock_release || echo failed"
+        )
+        self.assertEqual(said, "lost failed")
+        self.assertEqual(
+            (self.lock / "owner").read_text(), "other 1 h - s 00000000000000aa\n"
+        )
+
+    def test_a_removal_that_finds_another_record_puts_it_back(self) -> None:
+        said = self.run_writer(
+            'facet_lock_take "$1" me 5; l="$1/.facets.lock"; rm "$l"/owner*; '
+            'echo "other 1 h - s 00000000000000aa" > "$l/owner"; '
+            '_facet_remove "$l" release "$facet_lock_record"; echo "rc $?"; '
+            'kill "$facet_lock_renewer"'
+        )
+        self.assertEqual(said, "rc 2")
+        for name in ("owner", "owner.00000000000000aa"):
+            self.assertEqual(
+                (self.lock / name).read_text(), "other 1 h - s 00000000000000aa\n"
+            )
+
+    def stale(self) -> list[str]:
+        """The lock, left by a holder that was killed; its record."""
+        proc, record = self.held()
+        proc.kill()
+        proc.wait()
+        return record
+
+    def test_a_breaker_at_work_is_left_alone(self) -> None:
+        self.stale()
+        breaker = self.hooks / ".facets.lock.break"
+        proc = subprocess.Popen(
+            self.writer(
+                'mkdir "$1/../other"; facet_lock_take "$1/../other" breaker 5; '
+                'mkdir "$1/.facets.lock.break"; _facet_link "$1/.facets.lock.break"; '
+                "echo up; sleep 60"
+            ),
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(os.killpg, proc.pid, signal.SIGKILL)
+        self.assertEqual(proc.stdout.readline(), "up\n")
+        before = (breaker / "owner").read_text()
+        # However long it is paused.
+        then = time.time() - 11 * 60
+        os.utime(breaker / "owner", (then, then))
+        self.assertEqual(self.take(), "refused")
+        self.assertEqual((breaker / "owner").read_text(), before)
+        # Once it is gone, its breaker is broken and then the lock.
+        proc.kill()
+        self.assertEqual(self.take(5), "taken")
+        self.assertFalse(breaker.exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_waiters_that_judge_one_stale_record_take_turns(self) -> None:
+        for _ in range(3):
+            self.stale()
+            log = self.tmp / "log"
+            log.write_text("")
+            body = (
+                'facet_lock_take "$1" me 30 || exit 1; '
+                f'echo in >> "{log}"; sleep 0.1; echo out >> "{log}"; '
+                "facet_lock_release"
+            )
+            procs = [subprocess.Popen(self.writer(body)) for _ in range(4)]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=COMMAND_BOUND_SECONDS), 0)
+            self.assertEqual(log.read_text().split(), ["in", "out"] * 4)
+
+    def test_only_one_of_many_writers_holds_the_lock(self) -> None:
+        count = self.tmp / "count"
+        count.write_text("0\n")
+        body = (
+            'for _ in 1 2 3 4 5; do facet_lock_take "$1" me 60 || exit 1; '
+            f'n=$(cat "{count}"); sleep 0.01; echo $((n + 1)) > "{count}"; '
+            "facet_lock_release || exit 1; done"
+        )
+        procs = [subprocess.Popen(self.writer(body)) for _ in range(6)]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=COMMAND_BOUND_SECONDS), 0)
+        self.assertEqual(count.read_text(), "30\n")
 
 
 class LayoutConvergenceTests(HookFixture):

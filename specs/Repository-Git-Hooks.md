@@ -462,6 +462,34 @@ error. It never holds another lock while waiting for it, so it cannot deadlock
 with another installer. The wait is bounded, and on timeout the install fails,
 naming the holder. Its earlier private lock is no longer taken.
 
+- **The record.** The lock names its writer, process, host, process namespace,
+  the process's start time and a nonce, so a reused process number is not taken
+  for the holder. A lock whose holder is known to be gone is broken at once.
+  Where that cannot be known (another host, no record), it is broken only after
+  ten minutes without a renewal; a holder renews it every minute. The holder
+  checks that the lock is still its own before every write, and stops when it
+  is not.
+- **The stage.** An install changes a copy of `H`, `<H>.facet-stage.<pid>.<nonce>`,
+  and never `H` itself, so one that stops while it prepares leaves `H` as it
+  was, and says so. When `H` changed meanwhile (an edit, or an installer that
+  does not take the lock), nothing is written and the run fails, asking for
+  another. Every file is looked at again right before it is replaced or
+  removed; one that somebody changed since stops the install and is kept. Not
+  covered: a change by a program that does not take the lock, in the moment
+  between that look and the rename.
+- **The journal.** When a file differs, every one that does is recorded in
+  `H/.facets.journal` with its old and new sha256 before the first is changed.
+  The files are then renamed into place one at a time: those in `<event>.d`
+  first, then the slots, then removals, so adopted content is in its new place
+  before its old one changes. The journal is removed when every file is in its
+  new state.
+- **An interrupted install.** The next install finishes it from the stage
+  before it starts its own work; so does the command the journal names, from
+  any directory. A file in neither recorded state stops it, naming the file. So
+  does another writer's journal, naming that writer and its
+  resume command: nothing is written. `--report` names an open journal and
+  fails.
+
 ### Config hooks
 
 Serves: RGH-REQ1.
@@ -619,6 +647,13 @@ the real prek or python pre-commit also run in
   - The recipe leaves every `core.hooksPath` setting in place.
 - **Config hooks.** A registration in any scope changes nothing, and nothing is
   registered.
+- **The journal.**
+  - An install killed before each single change in `H` is finished by the next
+    install, which leaves the same files and modes as an undisturbed one.
+  - Another writer's open journal stops an install and a report, naming the
+    writer and its command, and no file changes.
+  - A file changed by hand after the interruption, or while an install was
+    prepared or put in place, is kept and the install fails.
 - **The lock.** The shared lock is released after a refusal and after an error.
   Two installers at once leave no file overwritten.
 - **Dev-shell entry** writes nothing and reports every installed event. A
