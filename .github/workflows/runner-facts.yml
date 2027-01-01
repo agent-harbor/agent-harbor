@@ -1,0 +1,42 @@
+# Copyright 2027 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Prints the processors, memory and free disk space of GitHub's own runners.
+# It reads nothing of the repository, holds no permission and uses no action.
+name: Runner facts
+
+on:
+  push:
+    branches: [runner-facts]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Processors, memory and free disk space
+        run: |
+          nproc
+          free -h
+          df -h
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    # tests/windows_ci_same_commit_concurrency_contract.py
+    concurrency:
+      group: "${{ github.workflow }}-windows-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}"
+      cancel-in-progress: true
+    steps:
+      - name: Processors, memory and free disk space
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_ComputerSystem |
+            Select-Object NumberOfLogicalProcessors, TotalPhysicalMemory | Format-List
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free -AutoSize

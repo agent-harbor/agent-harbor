@@ -73,6 +73,7 @@ CONDITION = (
 )
 REF_GROUP = "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
 EXPECTED = {
+    "runner-facts.yml": {"windows"},
     "windows-sandbox-state-hiding.yml": {"state-hiding", "ah-cli-check"},
     "windows-update-tests.yml": {"verdict-parity", "msi-update-e2e"},
     "reproos-provider-windows.yml": {"windows-x64"},
