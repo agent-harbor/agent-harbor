@@ -3620,6 +3620,11 @@ mod key_scope_tests {
         ("enrollment.session-runtime", r#""host""#, r#""guest""#),
         ("network.quic-handshake-timeout", r#""15s""#, r#""20s""#),
         (
+            "sandbox-jobs.workspace-roots",
+            r#"["/srv/user"]"#,
+            r#"["/srv/other"]"#,
+        ),
+        (
             "credentials.account-limits.refresh-enabled",
             "false",
             "true",

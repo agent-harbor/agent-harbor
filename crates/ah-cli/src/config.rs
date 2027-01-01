@@ -2902,9 +2902,8 @@ editor = "vim"
     /// * unset at every layer → `None`, which is the signal that makes
     ///   the resolver fall through to sources 2 and 3;
     /// * a system-scope value is read;
-    /// * a **repo**-scope value narrows the system-wide one — the
-    ///   "settable system-wide or narrowed to a specific workspace/repo"
-    ///   deliverable, stated as a test;
+    /// * a **repo**-scope value does not replace the system-wide one: it
+    ///   counts only where no trusted scope sets the key;
     /// * `AH_AGENT_SESSION_USER` outranks both, and a blank value is not
     ///   mistaken for an explicit pin.
     #[test]
@@ -2926,10 +2925,16 @@ editor = "vim"
             cli_config: None,
         };
 
+        // The policy floor decides the key after the layers are merged, so each value is
+        // read the way every command reads it.
+        let load = |paths: &config_core::paths::Paths| {
+            let resolved = load_all(paths, None).unwrap();
+            config_result_from_resolved(resolved, paths.clone(), None).unwrap().config
+        };
+
         // --- Unset everywhere → None (fall through to sources 2 and 3) -------
         fs::write(&system_path, "ui = \"tui\"\n").unwrap();
-        let resolved = load_all(&paths_system_only(&system_path), None).unwrap();
-        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        let config = load(&paths_system_only(&system_path));
         assert_eq!(
             config.agent_session_user(),
             None,
@@ -2938,11 +2943,10 @@ editor = "vim"
 
         // --- System scope is read --------------------------------------------
         fs::write(&system_path, "agent-session-user = \"fleet-agent\"\n").unwrap();
-        let resolved = load_all(&paths_system_only(&system_path), None).unwrap();
-        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        let config = load(&paths_system_only(&system_path));
         assert_eq!(config.agent_session_user(), Some("fleet-agent"));
 
-        // --- Repo scope narrows the system-wide value ------------------------
+        // --- Repo scope does not replace the system-wide value ---------------
         fs::write(&repo_path, "agent-session-user = \"repo-agent\"\n").unwrap();
         let paths = config_core::paths::Paths {
             system: system_path.clone(),
@@ -2951,8 +2955,7 @@ editor = "vim"
             repo_user: None,
             cli_config: None,
         };
-        let resolved = load_all(&paths, None).unwrap();
-        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        let config = load(&paths);
         assert_eq!(
             config.agent_session_user(),
             Some("fleet-agent"),
@@ -2963,16 +2966,14 @@ editor = "vim"
         unsafe {
             std::env::set_var("AH_AGENT_SESSION_USER", "env-agent");
         }
-        let resolved = load_all(&paths, None).unwrap();
-        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        let config = load(&paths);
         assert_eq!(config.agent_session_user(), Some("env-agent"));
 
         // --- A blank value is not a pin ---------------------------------------
         unsafe {
             std::env::set_var("AH_AGENT_SESSION_USER", "   ");
         }
-        let resolved = load_all(&paths, None).unwrap();
-        let config: Config = serde_json::from_value(resolved.json).unwrap();
+        let config = load(&paths);
         assert_eq!(
             config.agent_session_user(),
             None,
