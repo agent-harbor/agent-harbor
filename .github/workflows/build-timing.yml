@@ -1,0 +1,80 @@
+# Copyright 2027 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Measures how long one release program takes to build on a fresh GitHub
+# runner: how much Nix builds and how much it fetches, then the build itself,
+# with processors, memory and disk every ten minutes. The numbers are in the
+# log; the job keeps and publishes nothing.
+name: Build timing
+
+on:
+  push:
+    branches: [build-timing]
+
+permissions: {}
+
+concurrency:
+  group: build-timing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PROGRAM: ah-fs-snapshots-daemon-portable
+      COMPILED: ah-fs-snapshots-daemon-musl
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@8b7c02d2e9d9f0f03bc440d60c20ca312b393264
+
+      # The program uses none of the `platform` crates, but Cargo reads the
+      # manifest of every crate of the workspace. Empty crates stand in.
+      - name: Write stand-in crates
+        run: |
+          for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do
+            dir="$RUNNER_TEMP/platform/crates/$crate"
+            mkdir -p "$dir/src"
+            printf '[package]\nname = "%s"\nversion = "0.0.1"\nedition = "2021"\n' "$crate" > "$dir/Cargo.toml"
+            : > "$dir/src/lib.rs"
+          done
+
+      # The program contains no web pages. With a page present, Nix does not
+      # build the WebUI first, so the numbers leave it out.
+      - name: Put a stand-in web page in place
+        run: |
+          mkdir -p webui/app/dist/client
+          echo placeholder > webui/app/dist/client/index.html
+          git add --force webui/app/dist/client
+
+      - name: Count what Nix builds and fetches
+        run: |
+          nix build --dry-run --no-link --no-write-lock-file --option accept-flake-config false \
+            --override-input platform "path:$RUNNER_TEMP/platform" ".#$PROGRAM" 2> "$RUNNER_TEMP/plan" ||
+            { cat "$RUNNER_TEMP/plan"; exit 1; }
+          grep -E 'will be (built|fetched)' "$RUNNER_TEMP/plan"
+
+      - name: Build the program
+        run: |
+          facts() {
+            echo "facts: $((SECONDS / 60)) min, load $(cut -d' ' -f1 /proc/loadavg) of $(nproc)," \
+              "memory available $(awk '/^MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo) GiB," \
+              "disk free $(df --output=avail -BG / | tail -n 1 | tr -d ' ')"
+          }
+          facts
+          while sleep 600; do facts; done &
+          sampler=$!
+          status=0
+          nix build --no-link --no-write-lock-file --option accept-flake-config false \
+            --override-input platform "path:$RUNNER_TEMP/platform" ".#$PROGRAM" || status=$?
+          pkill -P "$sampler" || true
+          kill "$sampler" || true
+          facts
+          # Cargo's own time, without the toolchain and the downloads.
+          nix log --no-write-lock-file --option accept-flake-config false \
+            --override-input platform "path:$RUNNER_TEMP/platform" ".#$COMPILED" | grep -E 'Finished' || true
+          exit "$status"
