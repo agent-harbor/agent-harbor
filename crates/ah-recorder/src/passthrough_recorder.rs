@@ -854,8 +854,17 @@ impl SessionSocket {
         let handle = tokio::spawn(async move {
             info!("Session socket accept loop started");
             loop {
-                match listener.accept().await {
-                    Ok(stream) => {
+                match listener.accept_with_peer().await {
+                    Ok((stream, peer)) => {
+                        // Only a process the kernel attests runs outside every
+                        // sandbox may follow or steer the session; any other
+                        // connection is closed here, before a frame.
+                        if let Err(refusal) = ah_core::recorder_control::authorize_following(&peer)
+                        {
+                            debug!(%refusal, "Closed a session socket connection that may not follow");
+                            drop(stream);
+                            continue;
+                        }
                         debug!("New follower connected to session socket");
                         let tx_clone = tx_main.clone();
                         let backlog = backlog_clone.clone();
@@ -1862,6 +1871,10 @@ impl PassthroughRecorder {
         // Validate before creating a socket/file or spawning the child. This is
         // the public library boundary for both the PTY and Windows piped paths.
         crate::validate_terminal_dimensions(config.pty_cols, config.pty_rows)?;
+        // No session starts under a third-party grant in this release
+        // (`ah_config_types::third_party_launch`), checked before anything of
+        // the child exists.
+        ah_config_types::third_party_launch::admit_grant_from_env()?;
 
         // M13 — the structural half of "no code path spawns an agent with
         // the service token".
@@ -5695,6 +5708,79 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    /// A sandboxed process that reaches a headless recorder's session socket
+    /// gets nothing through it: the recorder closes the connection when it
+    /// accepts it, before the backlog. A follower from this unsandboxed
+    /// process gets the backlog (the control). The sandboxed process must have
+    /// connected, and its connection must end while the recorder still serves.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_sandboxed_process_gets_no_output_from_a_headless_session_socket() {
+        use tokio::io::AsyncReadExt as _;
+        let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = tmp_dir.path().join("session.sock");
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
+        let config = PassthroughRecorderConfig::default();
+        let mut session_socket = SessionSocket::start(
+            &socket_path,
+            inject_tx,
+            resize_tx,
+            config.session_socket_max_frames,
+            config.session_socket_max_bytes,
+            config.follower_send_timeout_ms,
+            (80, 24),
+        )
+        .await
+        .expect("Failed to start session socket");
+        session_socket.broadcast_data(b"the session's output".to_vec());
+        let frame = TaskManagerMessage::PtyData(b"the session's output".to_vec())
+            .to_length_prefixed_bytes();
+
+        let mut sandboxed = ah_ipc::peer::sandboxed_peer::spawn(&socket_path, b"")
+            .expect("start the sandboxed process");
+        // The control: a follower from this process gets the backlog.
+        let mut host = tokio::net::UnixStream::connect(&socket_path).await.expect("connect");
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !seen.windows(frame.len()).any(|window| window == frame.as_slice()) {
+            let read = tokio::time::timeout(Duration::from_secs(10), host.read(&mut chunk))
+                .await
+                .expect("the host follower gets the backlog within 10s")
+                .expect("read the backlog");
+            assert!(read > 0, "the recorder closed the host follower");
+            seen.extend_from_slice(&chunk[..read]);
+        }
+        // A refused connection is closed at accept, so the sandboxed process
+        // ends by itself while the recorder still serves; an admitted one
+        // would be kept until the recorder ends.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = sandboxed.read_until_closed();
+            let _ = done_tx.send((read, sandboxed.wait()));
+        });
+        let ended_by_itself = tokio::task::spawn_blocking(move || {
+            done_rx.recv_timeout(std::time::Duration::from_secs(20))
+        })
+        .await
+        .expect("join the wait");
+        drop(host);
+        session_socket.shutdown().await;
+        let (read, ended) =
+            ended_by_itself.expect("the recorder closes a sandboxed connection while it serves");
+        assert_eq!(
+            ended.expect("wait for the sandboxed process"),
+            0,
+            "the sandboxed process must have connected"
+        );
+        let read = read.expect("read what the sandboxed process got");
+        assert!(
+            read.is_empty(),
+            "a sandboxed process got {} bytes from the session socket",
+            read.len()
+        );
     }
 
     /// Test that the external PTY mode properly handles the inject channel.

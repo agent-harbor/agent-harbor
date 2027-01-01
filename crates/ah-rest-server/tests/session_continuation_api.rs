@@ -728,6 +728,173 @@ async fn launching_a_continuation_places_nothing_it_may_not() {
 }
 
 // =============================================================================
+// Native session in place (FSA7b): not available in this release
+// =============================================================================
+
+/// Enroll `executor_id` as an executor that resumes archived and native
+/// sessions.
+async fn enroll_native_executor(db: &ah_local_db::Database, executor_id: &str) {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+    };
+    enroll_executor(db, executor_id, false).await;
+    let feature = FeatureDescriptor {
+        name: canonical::SESSIONS_RESUME.clone(),
+        version: ah_executor_control_proto::SESSION_RESUME_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::from([(
+            ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE.to_string(),
+            json!([
+                ah_executor_control_proto::RESUME_SOURCE_ARCHIVED,
+                ah_executor_control_proto::RESUME_SOURCE_NATIVE
+            ]),
+        )]),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    };
+    ah_local_db::ExecutorFeaturesStore::new(db.pool())
+        .replace_features_for_org(
+            executor_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+            std::slice::from_ref(&feature),
+        )
+        .await
+        .expect("the executor's advertised features");
+}
+
+fn native_resume_body(continuation: &str) -> Value {
+    json!({
+        "executor": "native-executor",
+        "agent": "claude-code",
+        "native_session_id": "11111111-2222-4333-8444-555555555555",
+        "prompt": "go on",
+        "continuation_id": continuation,
+    })
+}
+
+/// `POST /native-sessions/resume` is refused in this release with a sentence
+/// for the person, on a hub whose connected executor resumes native sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_resume_is_refused_in_this_release() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    enroll_native_executor(&harness.db, "native-executor").await;
+    let body = native_resume_body(&uuid::Uuid::new_v4().to_string());
+    let (status, response) = harness
+        .post(
+            "/api/v1/native-sessions/resume",
+            &Auth::ApiKey(OWNER_KEY),
+            &body,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a native resume was not refused: {response}"
+    );
+    assert_eq!(
+        response["detail"],
+        ah_rest_api_contract::NATIVE_SESSION_RESUME_UNAVAILABLE,
+        "{response}"
+    );
+}
+
+/// The refused resume leaves nothing behind: no session, no launch parameters
+/// and no placement on the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_native_resume_records_and_places_nothing() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    enroll_native_executor(&harness.db, "native-executor").await;
+    let rows = async || -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM sessions),              (SELECT COUNT(*) FROM task_launch_params),              (SELECT COUNT(*) FROM hosted_executor_assignments)",
+        )
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count the sessions, launch parameters and placements")
+    };
+    let before = rows().await;
+    let continuation = uuid::Uuid::new_v4().to_string();
+    let (status, response) = harness
+        .post(
+            "/api/v1/native-sessions/resume",
+            &Auth::ApiKey(OWNER_KEY),
+            &native_resume_body(&continuation),
+        )
+        .await;
+    assert_eq!(
+        rows().await,
+        before,
+        "the refused resume left something behind: {status} {response}"
+    );
+    let read = harness
+        .get(
+            &format!("/api/v1/sessions/{continuation}"),
+            &Auth::ApiKey(OWNER_KEY),
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::NOT_FOUND, "no such session");
+}
+
+/// The refusal comes before anything is read from the request or asked of the
+/// server: a hosted server, a hub without enrolled executors and a request the
+/// route would find malformed all answer the same sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_server_refuses_a_native_resume_alike() {
+    let hosted = spawn_server(DeploymentMode::MultiTenant).await;
+    let single = spawn_server(DeploymentMode::SingleUser).await;
+    let plain = native_resume_body(&uuid::Uuid::new_v4().to_string());
+    let mut malformed = plain.clone();
+    malformed["native_session_id"] = json!("not-a-uuid");
+    for (label, harness, auth, body) in [
+        ("hosted", &hosted, jwt(ORG_A), &plain),
+        ("no executors", &single, Auth::ApiKey(OWNER_KEY), &plain),
+        ("malformed", &single, Auth::ApiKey(OWNER_KEY), &malformed),
+    ] {
+        let (status, response) = harness.post("/api/v1/native-sessions/resume", &auth, body).await;
+        assert_eq!(
+            (status, response["detail"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(ah_rest_api_contract::NATIVE_SESSION_RESUME_UNAVAILABLE)
+            ),
+            "{label}: another answer than the refusal: {response}"
+        );
+    }
+}
+
+/// `POST …/continuations/launch`, which resumes a recorded session, still
+/// places its continuation on the same executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archived_continuation_is_still_placed() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    enroll_native_executor(&harness.db, "native-executor").await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let (source, _) = import(&harness, &owner, "native-still-placed", true).await;
+    let continuation = uuid::Uuid::new_v4().to_string();
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{source}/continuations/launch"),
+            &owner,
+            &json!({"executor": "native-executor", "agent": "claude-code",
+                    "prompt": "go on", "continuation_id": continuation}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "the archived continuation was not placed: {response}"
+    );
+    assert_eq!(response["session_id"], continuation.as_str(), "{response}");
+    assert_eq!(response["continues_from"], source.as_str(), "{response}");
+    let (placed,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM hosted_executor_assignments WHERE session_id = ?")
+            .bind(&continuation)
+            .fetch_one(harness.db.pool())
+            .await
+            .expect("count the placement");
+    assert_eq!(placed, 1, "one placement for the continuation");
+}
+
+// =============================================================================
 // Enabled-Practices EP2: the continuation's assembled prompt (a single-user hub on SQLite)
 // =============================================================================
 
@@ -1122,6 +1289,529 @@ async fn a_continuation_of_a_session_with_a_dropped_restriction_is_refused() {
                 !response.to_string().contains("enrolled executor: the executor's launch"),
                 "{label}: the server's own defaults are accepted: {status} {response}"
             ),
+        }
+    }
+}
+
+/// `POST …/continuations/launch` refuses a source that records no limit
+/// itself when its task has one, or when its own sandbox cannot be read: the
+/// executor's resume carries neither. The same source in a task without
+/// limits goes on to placement, which finds no executor here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_in_a_task_with_a_limit_is_refused() {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let body = json!({"executor": "byo-executor-a", "agent": "claude-code", "prompt": "go on"});
+    let tenant = ah_local_db::TenantContext::default();
+    let hidden = json!({"sandbox": {"mode": "static", "blacklist-paths": ["/srv/hidden"]}});
+    for (task, sibling, source, limit) in [
+        (
+            "limited",
+            hidden,
+            json!({}),
+            Some("sandbox.blacklist-paths"),
+        ),
+        (
+            "unreadable",
+            json!({}),
+            json!({"sandbox": 7}),
+            Some("cannot be read"),
+        ),
+        ("plain", json!({}), json!({}), None),
+    ] {
+        ah_local_db::TaskStore::for_database(harness.db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(task.to_string())),
+                prompt: "a task".to_string(),
+                workspace_path: Some("/home/u/project".to_string()),
+                created_by_user_id: None,
+            })
+            .await
+            .expect("the task");
+        let (sibling_id, _) = import(&harness, &owner, &format!("{task}-sibling"), true).await;
+        let (source_id, _) = import(&harness, &owner, &format!("{task}-source"), true).await;
+        for (id, config) in [(&sibling_id, sibling), (&source_id, source)] {
+            sqlx::query("UPDATE sessions SET task_id = ?, runtime_config = ? WHERE id = ?")
+                .bind(task)
+                .bind(config.to_string())
+                .bind(id)
+                .execute(harness.db.pool())
+                .await
+                .expect("put the session in the task");
+        }
+        let (status, response) = harness
+            .post(
+                &format!("/api/v1/sessions/{source_id}/continuations/launch"),
+                &owner,
+                &body,
+            )
+            .await;
+        let text = response.to_string();
+        match limit {
+            Some(limit) => {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{task}: {text}");
+                assert!(
+                    text.contains(limit) && text.contains("limit of its task"),
+                    "{task}: the refusal names the limit: {text}"
+                );
+            }
+            None => assert!(
+                !text.contains("limit of its task"),
+                "{task}: a source without a limit is not refused for one: {status} {text}"
+            ),
+        }
+    }
+}
+
+/// Record `id`, a session Agent Harbor ran in a task of its own, whose sibling
+/// in that task records `config`.
+async fn recorded_session(harness: &Harness, id: &str, config: &Value) {
+    let tenant = ah_local_db::TenantContext::default();
+    let task = format!("task-of-{id}");
+    ah_local_db::TaskStore::for_database(harness.db.as_ref(), &tenant)
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(ah_local_db::TaskId(task.clone())),
+            prompt: "a task".to_string(),
+            workspace_path: Some("/home/u/project".to_string()),
+            created_by_user_id: None,
+        })
+        .await
+        .expect("the task");
+    for (session, config) in [
+        (id.to_string(), &json!({})),
+        (format!("sibling-of-{id}"), config),
+    ] {
+        ah_local_db::test_insert_minimal_session_row(
+            harness.db.pool(),
+            &session,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("the recorded session");
+        sqlx::query("UPDATE sessions SET task_id = ?, runtime_config = ? WHERE id = ?")
+            .bind(&task)
+            .bind(config.to_string())
+            .bind(&session)
+            .execute(harness.db.pool())
+            .await
+            .expect("put the session in the task");
+    }
+}
+
+/// Import a fork of the recorded session `parent` as `ah session import
+/// --upload` registers one; returns its session id, once the server holds its
+/// link to `parent`.
+async fn import_fork(harness: &Harness, parent: &str) -> String {
+    let native = format!("native bytes of a fork of {parent}\n");
+    let body = json!({
+        "agent": "claude-code",
+        "native_session_id": format!("fork-of-{parent}"),
+        "parent_native_session_id": format!("native-{parent}"),
+        "parent_relation": "fork",
+        "parent_session_id": parent,
+        "cwd": "/home/u/project",
+        "converter_version": 1,
+        "native_len": native.len(),
+        "native_sha256": hex::encode(Sha256::digest(native.as_bytes())),
+        "device_id": ah_device_id::DeviceId::random().as_str(),
+    });
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let (status, response) = harness.post("/api/v1/sessions/import", &owner, &body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let fork = response["session_id"].as_str().expect("session_id").to_string();
+    let (parents,): (Option<String>,) =
+        sqlx::query_as("SELECT parent_session_ids FROM sessions WHERE id = ?")
+            .bind(&fork)
+            .fetch_one(harness.db.pool())
+            .await
+            .expect("the imported fork");
+    assert_eq!(
+        ah_local_db::SpawnParentage::decode(parents.as_deref()).ids(),
+        [parent],
+        "the import links the fork to its recorded parent"
+    );
+    fork
+}
+
+/// Register a continuation of `source` that ran on a person's machine, as `ah
+/// session resume <id> --agent` does; returns its session id.
+async fn register_continuation(harness: &Harness, source: &str) -> String {
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{source}/continuations"),
+            &Auth::ApiKey(OWNER_KEY),
+            &continuation_body(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response["session_id"].as_str().expect("session_id").to_string()
+}
+
+/// Launch a continuation of `source` on an enrolled executor that takes it.
+async fn continue_on_executor(harness: &Harness, source: &str) -> (StatusCode, String) {
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{source}/continuations/launch"),
+            &Auth::ApiKey(OWNER_KEY),
+            &json!({"executor": "import-executor", "agent": "claude-code", "prompt": "go on"}),
+        )
+        .await;
+    (status, response.to_string())
+}
+
+/// A single-user hub with an executor that resumes archived sessions.
+async fn hub_with_executor() -> Harness {
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    enroll_executor(&harness.db, "import-executor", false).await;
+    harness
+}
+
+fn hidden_path() -> Value {
+    json!({"sandbox": {"mode": "static", "blacklist-paths": ["/srv/hidden"]}})
+}
+
+/// An imported fork records no limit itself; its continuation is refused each
+/// limit of the task of the session it was forked from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_an_imported_fork_is_refused_its_parents_limits() {
+    let harness = hub_with_executor().await;
+    for (parent, config, limit) in [
+        ("hiding", hidden_path(), "sandbox.blacklist-paths"),
+        ("listed", json!({"allowed_tools": ["Read"]}), "allowedTools"),
+    ] {
+        recorded_session(&harness, parent, &config).await;
+        let fork = import_fork(&harness, parent).await;
+        let (status, text) = continue_on_executor(&harness, &fork).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST
+                && text.contains(limit)
+                && text.contains("limit of its task"),
+            "a fork of {parent} is not refused {limit}: {status} {text}"
+        );
+    }
+}
+
+/// A limit counts from any session above the imported one: here its parent
+/// has none and was spawned by a session whose task has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_an_imported_fork_is_refused_a_limit_further_above() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "above", &hidden_path()).await;
+    recorded_session(&harness, "between", &json!({})).await;
+    sqlx::query("UPDATE sessions SET parent_session_ids = ? WHERE id = ?")
+        .bind(json!(["above"]).to_string())
+        .bind("between")
+        .execute(harness.db.pool())
+        .await
+        .expect("link the parent to its own");
+    let fork = import_fork(&harness, "between").await;
+    let (status, text) = continue_on_executor(&harness, &fork).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST && text.contains("sandbox.blacklist-paths"),
+        "the limit further above is lost unsaid: {status} {text}"
+    );
+}
+
+/// A continuation of an imported fork that ran already is a session of its
+/// own; continuing that one is held to the same limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_a_continued_imported_fork_is_refused_its_parents_limits() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "hiding", &hidden_path()).await;
+    let fork = import_fork(&harness, "hiding").await;
+    let continued = register_continuation(&harness, &fork).await;
+    let (status, text) = continue_on_executor(&harness, &continued).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST && text.contains("sandbox.blacklist-paths"),
+        "the limit behind the continued fork is lost unsaid: {status} {text}"
+    );
+}
+
+/// An imported fork of a session without limits is placed as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_an_imported_fork_without_limits_above_is_placed() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "plain", &json!({})).await;
+    let fork = import_fork(&harness, "plain").await;
+    let (status, text) = continue_on_executor(&harness, &fork).await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "a fork without limits above it was not placed: {text}"
+    );
+}
+
+/// What a parent held that the server cannot read any more is not known: the
+/// continuation is refused, whether the parent's row is gone or its sandbox
+/// cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_an_imported_fork_is_refused_when_its_parent_cannot_be_read() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "gone", &json!({})).await;
+    recorded_session(&harness, "garbled", &json!({"sandbox": 7})).await;
+    let forks = [
+        (
+            "gone",
+            import_fork(&harness, "gone").await,
+            "which was deleted",
+        ),
+        (
+            "garbled",
+            import_fork(&harness, "garbled").await,
+            "cannot be read",
+        ),
+    ];
+    let deleted = sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind("gone")
+        .execute(harness.db.pool())
+        .await
+        .expect("delete the parent");
+    assert_eq!(deleted.rows_affected(), 1, "the parent was stored");
+    for (parent, fork, words) in forks {
+        let (status, text) = continue_on_executor(&harness, &fork).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST && text.contains(words),
+            "the {parent} parent counts as one without limits: {status} {text}"
+        );
+    }
+}
+
+/// A continuation that ran on a person's machine is registered without a task
+/// and without a limit. Continuing it on an executor is refused the limit of
+/// the task of the session it continues, as continuing that session is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_a_registered_continuation_is_refused_its_sources_limits() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "hiding", &hidden_path()).await;
+    let continued = register_continuation(&harness, "hiding").await;
+    let again = register_continuation(&harness, &continued).await;
+    for source in [continued, again] {
+        let (status, text) = continue_on_executor(&harness, &source).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST
+                && text.contains("sandbox.blacklist-paths")
+                && text.contains("limit of its task"),
+            "the limit of the continued session is lost unsaid: {status} {text}"
+        );
+    }
+}
+
+/// A registered continuation of a session without limits is placed as before,
+/// also once the session it continues was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_of_a_registered_continuation_without_limits_is_placed() {
+    let harness = hub_with_executor().await;
+    recorded_session(&harness, "plain", &json!({})).await;
+    let continued = register_continuation(&harness, "plain").await;
+    for state in ["stored", "deleted"] {
+        let (status, text) = continue_on_executor(&harness, &continued).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a continuation without limits behind it was not placed, its source {state}: {text}"
+        );
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind("plain")
+            .execute(harness.db.pool())
+            .await
+            .expect("delete the continued session");
+    }
+}
+
+/// A person's branch of `session`, from a snapshot the server does not hold:
+/// what the branch is refused for comes before its snapshot is looked up.
+async fn branch(harness: &Harness, session: &str) -> (StatusCode, String) {
+    let (status, response) = harness
+        .post(
+            &format!("/api/v1/sessions/{session}/branch"),
+            &Auth::ApiKey(OWNER_KEY),
+            &json!({"snapshotId": "no-such-snapshot", "injectedMessage": "go on"}),
+        )
+        .await;
+    (status, response.to_string())
+}
+
+/// A branch of a registered continuation is refused the limit of the task of
+/// the session it continues. One without such a limit gets as far as its
+/// snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_of_a_registered_continuation_is_refused_its_sources_limits() {
+    let harness = spawn_server(DeploymentMode::SingleUser).await;
+    recorded_session(&harness, "hiding", &hidden_path()).await;
+    recorded_session(&harness, "plain", &json!({})).await;
+    let continued = register_continuation(&harness, "hiding").await;
+    let (status, text) = branch(&harness, &continued).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST
+            && text.contains("sandbox.blacklist-paths")
+            && text.contains("limit of its task"),
+        "a branch loses the limit of the continued session: {status} {text}"
+    );
+    let continued = register_continuation(&harness, "plain").await;
+    let (status, text) = branch(&harness, &continued).await;
+    assert!(
+        !status.is_success() && !text.contains("limit of its task"),
+        "a branch without a limit behind it is refused for one: {status} {text}"
+    );
+}
+
+/// A branch of an imported fork is refused the limit of the task of the
+/// session it was forked from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_of_an_imported_fork_is_refused_its_parents_limits() {
+    let harness = spawn_server(DeploymentMode::SingleUser).await;
+    recorded_session(&harness, "hiding", &hidden_path()).await;
+    let fork = import_fork(&harness, "hiding").await;
+    let (status, text) = branch(&harness, &fork).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST && text.contains("sandbox.blacklist-paths"),
+        "a branch of an imported fork loses the limit above it: {status} {text}"
+    );
+}
+
+/// An executor isn't told to limit the network of a session, so the
+/// continuation of a session with a third-party Extension is not placed on one
+/// (`specs/Extensions.md` § "Network egress for third-party Extensions"): not
+/// when its task has it, not when a role of the task has, not when the prompt it
+/// inherits has, and not when nobody can tell: neither from a request that is
+/// lost, nor for an Extension that is gone and that a session without network had,
+/// nor for one of the prompt that no request and no configuration names. The same
+/// continuations with first-party Extensions are placed, and so is one whose
+/// source had ours, which are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_with_a_third_party_extension_is_not_placed_on_an_executor() {
+    let store = TempDir::new().expect("the Extension store");
+    for name in ["own", "vendor"] {
+        let dir = store.path().join("extensions").join(name);
+        std::fs::create_dir_all(&dir).expect("the Extension's directory");
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                 [[skills]]\npath = \"SKILL.md\"\n"
+            ),
+        )
+        .expect("the manifest");
+        std::fs::write(dir.join("SKILL.md"), "a skill").expect("the skill");
+    }
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(store.path().join("extensions/own"))
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&store.path().join("extensions/own"))
+    .expect("record a signed install");
+    ah_extensions::provenance::ExtensionProvenance::local_unsigned()
+        .write_to_store_dir(&store.path().join("extensions/vendor"))
+        .expect("record an unsigned install");
+    // SAFETY: nextest runs each test in a process of its own, and the server,
+    // the only other reader, starts below.
+    unsafe {
+        std::env::set_var("AH_HOME", store.path());
+    }
+
+    let harness = spawn_server_placing(DeploymentMode::SingleUser, true).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    enroll_executor(&harness.db, "third-party-executor", true).await;
+    const VENDOR: Option<&str> = Some("[\"vendor\"] are third-party");
+    // (case, the stored request, the Extension in the source's prompt, why not)
+    for (name, stored, prompted, refused) in [
+        ("task", json!({"with": ["vendor"]}), None, VENDOR),
+        (
+            "role",
+            json!({"with": ["own"], "roles": {"reviewer": {"with": ["vendor"]}}}),
+            None,
+            VENDOR,
+        ),
+        ("gone", json!({"with": ["not-installed"]}), None, None),
+        (
+            "gone-without-network",
+            json!({"with": ["not-installed"]}),
+            None,
+            Some("{\"not-installed\"} are not installed on this server"),
+        ),
+        (
+            "unreadable",
+            json!({"unreadable": "lost"}),
+            None,
+            Some("the stored request cannot be read"),
+        ),
+        ("own", json!({"with": ["own"]}), None, None),
+        ("prompt", Value::Null, Some("vendor"), VENDOR),
+        (
+            "nobody-names",
+            Value::Null,
+            Some("own"),
+            Some("[\"own\"] are third-party"),
+        ),
+        ("own-prompt", json!({"with": ["own"]}), Some("own"), None),
+    ] {
+        let (source, _) = import(&harness, &owner, &format!("native-{name}"), true).await;
+        sqlx::query("UPDATE sessions SET runtime_config = ? WHERE id = ?")
+            .bind(
+                json!({
+                    "extensions_request": stored,
+                    "sandbox": (name == "gone-without-network").then(|| json!({"allow-network": false})),
+                })
+                .to_string(),
+            )
+            .bind(&source)
+            .execute(harness.db.pool())
+            .await
+            .expect("give the source its task's request");
+        if let Some(extension) = prompted {
+            let mut snapshot: Value =
+                serde_json::from_str(&recorded_snapshot_json("a prompt")).expect("the snapshot");
+            // Of the task's own set: nobody limits that on an executor either.
+            let version =
+                json!({ "name": extension, "version": "1.0.0", "content_hash": "blake3:0" });
+            snapshot["task_extensions"] = json!([version]);
+            ah_local_db::PromptSnapshotStore::for_database(harness.db.as_ref())
+                .record(&ah_local_db::StoredPromptSnapshot {
+                    session_id: source.clone(),
+                    org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                    role: "implementation".to_string(),
+                    system_sha256: ah_prompt_assembly::sha256_hex("a prompt"),
+                    snapshot: snapshot.to_string(),
+                    created_at: chrono::Utc::now().timestamp_millis(),
+                })
+                .await
+                .expect("record the source's prompt");
+        }
+        let continuation = uuid::Uuid::new_v4().to_string();
+        let (status, response) = harness
+            .post(
+                &format!("/api/v1/sessions/{source}/continuations/launch"),
+                &owner,
+                &json!({"executor": "third-party-executor", "agent": "claude-code",
+                        "prompt": "go on", "continuation_id": continuation}),
+            )
+            .await;
+        let placed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hosted_executor_assignments WHERE session_id = ?",
+        )
+        .bind(&continuation)
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count the placements");
+        match refused {
+            Some(why) => {
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{name}: {response}"
+                );
+                let detail = response["detail"].as_str().unwrap_or_default();
+                assert!(detail.contains(why), "{name}: {response}");
+                assert_eq!(placed, 0, "{name}: nothing is placed");
+            }
+            None => {
+                assert_eq!(status, StatusCode::ACCEPTED, "{name}: {response}");
+                assert_eq!(placed, 1, "{name}: the continuation is placed");
+            }
         }
     }
 }

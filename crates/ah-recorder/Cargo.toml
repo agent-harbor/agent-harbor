@@ -39,6 +39,10 @@ ah-analytics = { workspace = true, features = ["otel"] }
 # died after the measurement (`src/safety_prompt_gate.rs`).
 ah-command-trace-client = { workspace = true }
 ah-command-trace-proto = { workspace = true }
+# A recorder starts no command under a third-party grant
+# (`third_party_launch`). The span verification (`src/event_fusion.rs`)
+# configures its exporter from a `[telemetry.otel]` table.
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 # The recorder's telemetry shield runs the shared credential detectors over
 # command argv, cwd and environment names (`src/telemetry.rs`).
@@ -98,10 +102,6 @@ vt100 = { workspace = true }
 # does talk to the trace stack, and only to re-ask it (see the dependency
 # comment above).
 ah-command-trace-server = { workspace = true }
-# The span verification (`src/event_fusion.rs`) inspects what an in-process
-# OTLP collector received, and configures its exporter from a
-# `[telemetry.otel]` table.
-ah-config-types = { workspace = true }
 # `benches/annotation_cost.rs` measures the clickable-identifier annotation
 # stage on this crate's vt100 model against a full-size fixture registry
 # (specs/Clickable-Identifiers.md § "Measurements").

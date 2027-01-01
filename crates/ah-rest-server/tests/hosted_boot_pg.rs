@@ -4353,7 +4353,8 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
         .expect("viewer organization-session workspace snapshot");
     assert_eq!(
         viewer_org_snapshot_forbidden.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN,
+        "a viewer's snapshot is refused before the route"
     );
 
     log.record(format!(

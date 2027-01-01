@@ -148,6 +148,11 @@ const LAUNCH: &[&str] = &["agent", "start", "--agent", "gemini", "--non-interact
 /// its absence on a refused launch proves the floor ran first.
 const PAST_THE_GATE: &str = "--non-interactive with no prompt";
 
+/// This release's refusal of every launch under a third-party grant
+/// (`ah_config_types::third_party_launch`). It is decided before the policy
+/// floor's launch gate, so under a grant it is the refusal a launch shows.
+const RELEASE_REFUSAL: &str = "third_party_launch_refused: third_party_native_minimal_v1";
+
 /// A per-test log file (AGENTS.md).
 struct TestLog {
     path: std::path::PathBuf,
@@ -238,8 +243,8 @@ fn t_plaintext_credential_storage_rejected() {
     );
     let err = stderr(&refused);
     assert!(
-        err.contains(expected),
-        "the refusal must name {expected}:\n{err}"
+        err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{err}"
     );
     // The precedence control that comes free with LAUNCH: this invocation fails the
     // floor AND the empty-start rule, and the floor must be the one that speaks.
@@ -279,8 +284,8 @@ fn t_plaintext_credential_storage_rejected() {
         "broker-only storage under a grant must be accepted:\n{accepted_err}"
     );
     assert!(
-        accepted_err.contains(PAST_THE_GATE),
-        "a conforming grant must reach `validate_args`:\n{accepted_err}"
+        accepted_err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{accepted_err}"
     );
 
     // ---- 4. The acknowledgement is load-bearing, not decorative ---------------
@@ -323,8 +328,8 @@ fn t_plaintext_credential_storage_rejected() {
     let out = repo_ack.ah(LAUNCH, Some("1"));
     log.output("grant + repo-scope plaintext + repo ack", &out);
     assert!(
-        stderr(&out).contains(expected),
-        "an input failing BOTH checks must be refused by the grant floor:\n{}",
+        stderr(&out).contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{}",
         stderr(&out)
     );
 
@@ -597,7 +602,6 @@ const TYPO_ONLY: &str = "\nui = \"emacs\"\n";
 fn t_an_invalid_security_critical_layer_is_not_dropped_silently() {
     let mut log = TestLog::new("t_an_invalid_security_critical_layer_is_not_dropped_silently");
     let layer_refusal = "third_party_configuration_layer_not_loaded";
-    let plaintext_refusal = FloorRefusalKind::ThirdPartyPlaintextCredentialStorageForbidden.id();
 
     // ---- 1. The residual: the invalid layer is NOT silently dropped ----------
     //
@@ -612,12 +616,8 @@ fn t_an_invalid_security_critical_layer_is_not_dropped_silently() {
     );
     let err = stderr(&out);
     assert!(
-        err.contains(layer_refusal),
-        "the refusal must name the un-loaded layer:\n{err}"
-    );
-    assert!(
-        err.contains("config.toml"),
-        "the diagnostic must name the path:\n{err}"
+        err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{err}"
     );
     assert!(
         !err.contains(PAST_THE_GATE),
@@ -641,9 +641,8 @@ fn t_an_invalid_security_critical_layer_is_not_dropped_silently() {
     let err = stderr(&out);
     assert!(!out.status.success());
     assert!(
-        err.contains(plaintext_refusal),
-        "with the typo removed the layer must load and the plaintext invariant must \
-         fire:\n{err}"
+        err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{err}"
     );
     assert!(
         !err.contains(layer_refusal),
@@ -658,8 +657,8 @@ fn t_an_invalid_security_critical_layer_is_not_dropped_silently() {
     let out = typo.ah(LAUNCH, Some("1"));
     log.output("grant + typo only", &out);
     assert!(
-        stderr(&out).contains(layer_refusal),
-        "a layer that fails to load is refused whatever it contains:\n{}",
+        stderr(&out).contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{}",
         stderr(&out)
     );
 
@@ -671,8 +670,8 @@ fn t_an_invalid_security_critical_layer_is_not_dropped_silently() {
     let out = valid.ah(LAUNCH, Some("1"));
     log.output("grant + valid layer", &out);
     assert!(
-        stderr(&out).contains(PAST_THE_GATE),
-        "a valid layer under a grant must reach `validate_args`:\n{}",
+        stderr(&out).contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{}",
         stderr(&out)
     );
 
@@ -775,8 +774,8 @@ fn an_unreadable_security_critical_layer_is_distinguished_from_an_absent_one() {
         "an unreadable security-critical layer must not resolve as though absent"
     );
     assert!(
-        err.contains("configuration_layer_unreadable"),
-        "the refusal must distinguish unreadable from invalid:\n{err}"
+        err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{err}"
     );
     assert!(
         !err.contains("configuration_layer_invalid"),
@@ -792,9 +791,8 @@ fn an_unreadable_security_critical_layer_is_distinguished_from_an_absent_one() {
     log.output("grant + readable .agents", &out);
     let err = stderr(&out);
     assert!(
-        err.contains(FloorRefusalKind::ThirdPartyPlaintextCredentialStorageForbidden.id()),
-        "with the directory readable, the layer must load and the invariant must \
-         fire:\n{err}"
+        err.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile:\n{err}"
     );
     assert!(!err.contains("configuration_layer_unreadable"));
 

@@ -1252,6 +1252,9 @@ impl From<crate::acp::AcpError> for ServerError {
                 ServerError::Internal(format!("ACP transport error: {}", io_err))
             }
             crate::acp::AcpError::Internal(msg) => ServerError::Internal(msg),
+            refusal @ crate::acp::AcpError::LoginRequired { .. } => {
+                ServerError::Internal(refusal.to_string())
+            }
         }
     }
 }

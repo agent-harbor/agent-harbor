@@ -289,6 +289,7 @@ impl AgentStartArgs {
             resume_session_file: None,
             resume_recover_cwd: None,
             seed_dir: None,
+            secret_shield_off: None,
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,

@@ -12,9 +12,8 @@
 //! The agent enumeration system supports multiple data sources:
 //!
 //! 1. **LocalAgentCatalog**: Discovers agents by querying locally installed agent software
-//!    - Interacts with installed CLI tools to determine available models and capabilities
-//!    - May query third-party servers associated with agent software for model lists
-//!    - Checks actual software availability similar to `ah health` command
+//!    - Lists the agents whose executables are installed, each with its own default model
+//!    - Starts no program: neither an agent nor its `--version`
 //!
 //! 2. **RemoteAgentCatalog**: Fetches agent metadata from REST API endpoints
 //!    - Retrieves agent capabilities and configurations from remote servers
@@ -23,17 +22,16 @@
 //!
 //! ## Agent Availability and Health Checking
 //!
-//! Similar to the `ah health` command, the AgentEnumerator checks actual software
-//! availability by:
-//! - Verifying agent executables are installed and accessible
-//! - Testing basic functionality (e.g., version commands)
-//! - Querying supported models from local installations or remote endpoints
-//! - Filtering out unavailable agents from the catalog
+//! The local catalog looks for each agent's executable and leaves out the agents
+//! that have none. It does not run the executable, so an installed agent that
+//! cannot start here (a script whose interpreter is missing) is listed and fails
+//! when it is launched.
 //!
 //! ## Model Discovery
 //!
 //! Model lists for agents can be obtained through multiple mechanisms:
-//! - **Local Querying**: Direct interaction with installed agent software
+//! - **Local Querying**: An ACP probe (`ah agent models`, an access point), never
+//!   of the agents a catalog lists
 //! - **Third-party APIs**: Querying servers associated with agent vendors
 //! - **Configuration**: Static model lists from configuration files
 //! - **REST API**: Dynamic model lists from remote Agent Harbor servers
@@ -50,7 +48,7 @@
 //!
 //! ### Local Mode
 //! - Uses `LocalAgentCatalog` to discover actually installed agent software
-//! - Creates `AgentBinary` objects for found executables, caching paths and versions
+//! - Creates `AgentBinary` objects for found executables, caching their paths
 //! - Applies experimental feature filtering based on client configuration
 //! - Only shows agents that are both available locally AND enabled by experimental flags
 //! - `AgentBinary` objects guarantee paths have been verified and avoid repeated PATH searches
@@ -83,7 +81,7 @@
 //! - `CursorCli`: Cursor CLI agent
 //! - `Goose`: Block's Goose agent
 
-use crate::acp_probing::{ModelInfo, probe_agent_models};
+use crate::acp_probing::ModelInfo;
 use ah_domain_types::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentMetadata,
     AgentSoftware, AgentSoftwareBuild, ExperimentalFeature,
@@ -397,8 +395,8 @@ impl RemoteAgentCatalog {
     ///
     /// Note: Claude and Codex are NOT separate "ACP agents" - they are single agents
     /// that happen to support the ACP protocol when the wrapper binaries are installed.
-    /// The `acp_stdio_launch_command` field indicates ACP capability, and background
-    /// model discovery will probe via ACP to get the actual model list.
+    /// The `acp_stdio_launch_command` field indicates ACP capability;
+    /// a catalog refresh starts no agent to ask for its models.
     pub fn default_catalog() -> ah_domain_types::AgentCatalog {
         // Check for ACP wrapper binaries to set acp_stdio_launch_command on main agents
         let claude_acp_cmd = if which::which("claude-code-acp").is_ok() {
@@ -427,8 +425,7 @@ impl RemoteAgentCatalog {
         let codex_capabilities = claude_capabilities.clone();
 
         // Create per-model entries so each model appears as a distinct choice in the
-        // agent selector. The display names match what build_local_catalog() produces
-        // via discover_models(), ensuring a consistent UI before and after ACP probing.
+        // agent selector.
         let agents = Self::sort_agent_metadata(vec![
             // Claude Fable
             ah_domain_types::AgentMetadata {
@@ -851,8 +848,8 @@ impl LocalAgentCatalog {
             _ => {} // Non-experimental agents don't need feature flag check
         }
 
-        // Try to create an AgentBinary for this software
-        if let Some(binary) = crate::agent_binary::AgentBinary::from_agent_type(software) {
+        // Look for the executable; nothing is started
+        if let Some(binary) = crate::agent_binary::AgentBinary::locate(software) {
             // Store the discovered binary to avoid future path searches
             let mut binaries = self.discovered_binaries.write().await;
             binaries.insert(*software, binary.clone());
@@ -888,32 +885,15 @@ impl LocalAgentCatalog {
         binaries.values().cloned().collect()
     }
 
-    /// Discover models for an agent via ACP probing or static defaults
+    /// The models the catalog lists for an installed agent, and its ACP launch
+    /// command when it has one.
     ///
-    /// For agents with `acp_stdio_launch_command` set, this will probe the agent
-    /// via the ACP protocol to get the actual list of supported models. Otherwise,
-    /// it returns static default models.
-    ///
-    /// Returns a list of ModelInfo and an optional AcpLaunchCommand (may be updated
-    /// if discovered during probing).
+    /// Building the catalog starts no agent: each installed agent is listed
+    /// with its own default model (`specs/ACP.md` § Model Discovery & Routing).
     async fn discover_models(
         &self,
         software: &AgentSoftware,
     ) -> (Vec<ModelInfo>, Option<AcpLaunchCommand>) {
-        // First, check if this agent has an ACP launch command we can use for probing
-        let acp_cmd = self.get_acp_launch_command(software);
-
-        if let Some(cmd) = acp_cmd {
-            // Probe via ACP protocol to get actual models
-            let prefix = software.cli_arg();
-            if let Ok((models, _agent_name)) = probe_agent_models(&cmd, prefix).await {
-                if !models.is_empty() {
-                    return (models, Some(cmd));
-                }
-            }
-            // Fall through to static defaults if probe fails
-        }
-
         // Provider discovery supplies explicit choices; the offline fallback
         // offers only the agent's own default, never a model Agent Harbor picked.
         let model = "default".to_string();
@@ -977,9 +957,9 @@ impl LocalAgentCatalog {
 
     /// Build catalog from available local agents
     ///
-    /// This discovers available agent software and probes for models via ACP when
-    /// the agent supports it. Claude and Codex are single agents that may support
-    /// ACP when their wrapper binaries (claude-code-acp, codex-acp) are installed.
+    /// This looks for the executables of the known agents and starts none of
+    /// them. Claude and Codex are single agents that may support ACP when their
+    /// wrapper binaries (claude-code-acp, codex-acp) are installed.
     async fn build_local_catalog(&self) -> AgentCatalogResult<AgentCatalog> {
         let mut agents = Vec::new();
 
@@ -1000,8 +980,8 @@ impl LocalAgentCatalog {
         .iter()
         {
             if let Some(_agent_binary) = self.check_agent_availability(software).await {
-                // AgentBinary is now cached and available - we can use it if needed in the future
-                // discover_models() will probe via ACP if the agent supports it
+                // AgentBinary is now cached and available; discover_models()
+                // lists the agent without starting it.
                 let (models, launch_cmd) = self.discover_models(software).await;
 
                 // Create separate AgentMetadata for each model
@@ -1018,8 +998,8 @@ impl LocalAgentCatalog {
 
         // Note: We no longer add separate ACP wrapper entries for Claude and Codex.
         // Instead, Claude and Codex entries have acp_stdio_launch_command set when
-        // their ACP wrappers are available, and discover_models() probes via ACP
-        // to get the actual model list.
+        // their ACP wrappers are available; the model list itself comes from a
+        // probe the user asks for, never from building this catalog.
 
         Ok(AgentCatalog {
             agents: RemoteAgentCatalog::sort_agent_metadata(agents),
@@ -1437,6 +1417,132 @@ impl AgentsEnumerator for MockAgentsEnumerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refreshing the local catalog (what a dashboard does when it opens and
+    /// again while it stays open) starts no program: an agent's stand-in, and
+    /// that of an ACP wrapper, records every run whatever its arguments, and
+    /// no refresh leaves a record. Each stand-in is still listed, with its own
+    /// default model. `PATH`, the home and the agents' overrides are the
+    /// test's own, so no agent of the host is in reach.
+    ///
+    /// Mutants: let `discover_models` probe over ACP and `opencode acp` is
+    /// recorded; resolve the binary with `from_agent_type` and
+    /// `claude --version` is.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn refreshing_the_catalog_starts_no_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runs = dir.path().join("runs");
+        let bin = dir.path().join("bin");
+        let home = dir.path().join("home");
+        for folder in [&bin, &home] {
+            std::fs::create_dir(folder).expect("create a folder");
+        }
+        for name in [
+            "claude",
+            "claude-code-acp",
+            "codex",
+            "codex-acp",
+            "opencode",
+            "goose",
+            "grok",
+            "mcode",
+        ] {
+            let stand_in = bin.join(name);
+            std::fs::write(
+                &stand_in,
+                format!(
+                    "#!/bin/sh\necho \"{name} $*\" >> '{}'\necho 2.1.0\n",
+                    runs.display()
+                ),
+            )
+            .expect("write a stand-in");
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod a stand-in");
+        }
+
+        let changes = [
+            ("PATH", Some(bin.as_os_str())),
+            ("HOME", Some(home.as_os_str())),
+            ("_AH_TEST_HOME", Some(home.as_os_str())),
+            ("AH_CLAUDE_BINARY", None),
+            ("AH_CODEX_BINARY", None),
+            ("AH_MCODE_BINARY", None),
+            ("AH_AGY_BINARY", None),
+        ];
+        let saved = changes.map(|(name, _)| (name, std::env::var_os(name)));
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            for (name, value) in changes {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        let catalog = LocalAgentCatalog::new(LocalAgentCatalogConfig {
+            executable_paths: vec![],
+            health_check_timeout: Duration::from_secs(5),
+            query_third_party_apis: false,
+            cache_ttl: Duration::from_secs(300),
+            experimental_features: vec![ExperimentalFeature::Goose],
+        });
+        let first = AgentsEnumerator::refresh(&catalog).await;
+        let again = AgentsEnumerator::refresh(&catalog).await;
+        let recorded = std::fs::read_to_string(&runs).unwrap_or_default();
+        // The control: a stand-in that is run does leave a record.
+        let control = std::process::Command::new("/bin/sh")
+            .arg(bin.join("opencode"))
+            .arg("control")
+            .stdout(std::process::Stdio::null())
+            .status();
+        // SAFETY: as above.
+        unsafe {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        assert_eq!(recorded, "", "refreshing the catalog started a program");
+        for built in [first, again] {
+            let mut listed: Vec<_> = built
+                .expect("the catalog builds")
+                .agents
+                .into_iter()
+                .map(|agent| {
+                    (
+                        agent.agent.software.cli_arg().to_string(),
+                        agent.default_model,
+                    )
+                })
+                .collect();
+            listed.sort();
+            let expected = [
+                AgentSoftware::Claude,
+                AgentSoftware::Codex,
+                AgentSoftware::Goose,
+                AgentSoftware::Grok,
+                AgentSoftware::MinimaxCode,
+                AgentSoftware::Opencode,
+            ];
+            let mut expected = expected
+                .map(|software| (software.cli_arg().to_string(), "default".to_string()))
+                .to_vec();
+            expected.sort();
+            assert_eq!(listed, expected, "vacuity: each stand-in is listed");
+        }
+        assert!(control.expect("run a stand-in").success());
+        assert_eq!(
+            std::fs::read_to_string(&runs).expect("vacuity: a run is recorded"),
+            "opencode control\n"
+        );
+    }
 
     /// MiniMax Code campaign M15: the default catalog lists MiniMax Code with
     /// the models 0.7.6 offers over ACP, `MiniMax-M3` the default, and `mcode

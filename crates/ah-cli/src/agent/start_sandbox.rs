@@ -164,11 +164,14 @@ impl AgentStartArgs {
     /// [`crate::sandbox_selection::SandboxSelectionRefused`] (exit code 2).
     pub fn lower_sandbox(&mut self) -> anyhow::Result<()> {
         if let Some(resolved) = self.resolved_sandbox.as_ref().filter(|r| r.sandboxed()) {
-            self.sandbox_settings = crate::sandbox_selection::lower_to_sandbox_config(
+            let launch_path = crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart;
+            let settings = crate::sandbox_selection::lower_to_sandbox_config(
                 &resolved.spec,
-                &crate::sandbox_selection::sensitive_data_paths(),
-                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
+                &resolved.own_state,
+                launch_path,
             )?;
+            crate::sandbox_selection::refuse_unapplied_path_lists(resolved, launch_path)?;
+            self.sandbox_settings = settings;
         }
         Ok(())
     }
@@ -250,6 +253,7 @@ impl AgentStartArgs {
             self.mount_ro.clone(),
         ]
         .concat();
+        launch_places::refuse_whole_tree(&working_dir, &granted)?;
         launch_places::refuse_credential_folders(&[&working_dir, &current], &granted)?;
 
         // Inside a path-preserving branch view the launch grants the branch's
@@ -280,6 +284,50 @@ impl AgentStartArgs {
         // or copied from the working directory.
         let root = ah_core::repository_isolation::workspace_root(&working_dir);
         launch_places::refuse_copy(&root.unwrap_or(working_dir))
+    }
+
+    /// Refuse a launch in the local sandbox that is given a folder which it is
+    /// also told to hide (`launch_places::refuse_hidden_grants`). It needs
+    /// `directory_exposure`, so it runs after [`Self::check_launch_places`].
+    ///
+    /// # Errors
+    ///
+    /// When the launch is refused, naming both paths.
+    pub(super) fn refuse_hidden_grants(&self) -> anyhow::Result<()> {
+        use crate::credentials::sandbox_hiding::launch_places::{
+            hidden_by_the_person, refuse_hidden_grants,
+        };
+
+        if !self.sandboxed_locally() {
+            return Ok(());
+        }
+        let working_dir = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("Failed to get current directory")?,
+        };
+        let root = ah_core::repository_isolation::workspace_root(&working_dir);
+        let root = root.unwrap_or_else(|_| working_dir.clone());
+        let exposure = &self.directory_exposure;
+        let sources = exposure.read_write.iter().chain(&exposure.read_only);
+        let own: Vec<&std::path::Path> =
+            [&working_dir, &root].into_iter().chain(sources).map(PathBuf::as_path).collect();
+        // The writable paths have their links resolved; the links' names count too.
+        let links = self.granted_paths.get().map(|granted| granted.links()).unwrap_or_default();
+        refuse_hidden_grants(
+            &[
+                links.iter().map(|(name, _)| name.to_path_buf()).collect(),
+                self.sandbox_rw_paths(),
+                self.sandbox_overlay_paths(),
+                self.mount_ro.clone(),
+            ]
+            .concat(),
+            &hidden_by_the_person(
+                &self.sandbox_blacklist(),
+                &exposure.hidden,
+                "`--data-source`",
+            ),
+            &own,
+        )
     }
 
     /// The Linux `local` lowering of this launch's spec, as its backend

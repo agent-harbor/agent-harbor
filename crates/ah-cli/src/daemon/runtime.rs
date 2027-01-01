@@ -2173,18 +2173,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
-        if !rest_host.is_loopback() && !rest_auth_configured {
-            bail!(
-                "refusing to bind unauthenticated daemon REST to non-loopback host {rest_host}; \
-                 set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
-            );
-        }
+        // The rule the standalone `ah-rest-server` applies too
+        // (`ah_rest_server::auth::bind_policy`).
+        ah_rest_server::auth::bind_policy::refuse_unauthenticated_non_loopback(
+            "daemon REST",
+            rest_host,
+            rest_auth_configured,
+            "set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1",
+        )?;
 
         // M7: a hub that serves the bootstrap redemption sends the token and
         // the owner key it mints over this listener; off loopback that must
         // not be clear text unless the operator says so.
         if rest_tls_dir.is_none()
-            && !rest_host.is_loopback()
+            && !ah_rest_server::auth::bind_policy::is_loopback_bind(rest_host)
             && bootstrap_state.is_some()
             && !rest_allow_plain_http
         {

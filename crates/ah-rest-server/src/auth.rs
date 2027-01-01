@@ -42,6 +42,8 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod bind_policy;
+pub mod listener_auth;
 pub mod named_api_keys;
 
 pub use named_api_keys::{NamedApiKeyError, NamedApiKeys};

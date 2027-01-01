@@ -349,6 +349,16 @@ impl AcpServerArgs {
         let idle_timeout =
             self.idle_timeout.unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
         let transport = self.resolve_transport()?;
+        // The sessions of this connection run where it ends.
+        let upstream = match &transport {
+            ResolvedTransport::WebSocket(url) | ResolvedTransport::RestBridge(url) => {
+                Some(url.as_str())
+            }
+            ResolvedTransport::Unix(_) => self.remote_server.as_deref(),
+        };
+        if let Some(url) = upstream {
+            crate::shield_refusal::check_a_launch_on_a_server(url, false, None, None)?;
+        }
         match transport {
             ResolvedTransport::WebSocket(url) => forward_websocket(&url).await,
             #[cfg(unix)]
@@ -1214,6 +1224,76 @@ mod tests {
 
         bridge.abort();
     }
+
+    /// The bridge creates a server's session without the sandbox of a
+    /// `session/new`, so a profile the server does not support is refused,
+    /// naming it and saying that nothing was started. Controls: the two
+    /// supported names, and none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_bridged_session_new_under_an_unsupported_sandbox_profile_is_refused() {
+        let request = |sandbox: Value| {
+            build_create_task(json!({ "prompt": "hi", "_meta": { "sandbox": sandbox } }))
+        };
+        let why = match request(json!({ "profile": "default-tight" })) {
+            Err(why) => why,
+            Ok(made) => panic!("the bridge under the profile default-tight: {made:?}"),
+        };
+        for needle in ["sandbox.profile \"default-tight\"", "nothing was started"] {
+            assert!(why.contains(needle), "{needle:?} is missing: {why}");
+        }
+        for sandbox in [
+            json!({ "profile": "local" }),
+            json!({ "profile": "disabled" }),
+            json!({}),
+        ] {
+            let made = request(sandbox.clone());
+            assert!(made.is_ok(), "{sandbox} was refused: {made:?}");
+        }
+    }
+
+    /// The bridge's request carries no sandbox, so a `session/new` that sets
+    /// anything in `_meta.sandbox` beside the profile is refused, naming each
+    /// setting and saying that nothing was started. Controls: settings that ask
+    /// for nothing, a supported profile, and no sandbox.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_bridged_session_new_whose_sandbox_would_be_dropped_is_refused() {
+        let request = |sandbox: Value| {
+            build_create_task(json!({ "prompt": "hi", "_meta": { "sandbox": sandbox } }))
+        };
+        for (sandbox, names) in [
+            (
+                json!({ "blacklist-paths": ["/srv/a"] }),
+                vec!["sandbox.blacklist-paths"],
+            ),
+            (
+                json!({ "overlay-paths": ["/srv/a"] }),
+                vec!["sandbox.overlay-paths"],
+            ),
+            (
+                json!({ "profile": "local", "allow-network": false, "mode": "static" }),
+                vec!["sandbox.allow-network", "sandbox.mode"],
+            ),
+            (json!("static"), vec!["sandbox"]),
+        ] {
+            let why = match request(sandbox.clone()) {
+                Err(why) => why,
+                Ok(made) => panic!("the bridge drops {sandbox}: {made:?}"),
+            };
+            for needle in names.into_iter().chain(["nothing was started"]) {
+                assert!(why.contains(needle), "{needle:?} is missing: {why}");
+            }
+        }
+        for sandbox in [
+            json!({ "profile": "local", "blacklist-paths": [], "mode": null, "limits": {} }),
+            json!({}),
+            Value::Null,
+        ] {
+            let made = request(sandbox.clone());
+            assert!(made.is_ok(), "{sandbox} was refused: {made:?}");
+        }
+    }
 }
 
 async fn forward_websocket(url: &str) -> Result<()> {
@@ -2021,6 +2101,35 @@ fn is_terminal_status_event(event: &SessionEvent) -> bool {
     matches!(event, SessionEvent::Status(status) if status.status.is_terminal())
 }
 
+/// Why a `session/new` is refused whose `_meta.sandbox` sets anything beside
+/// `profile`: [`build_create_task`]'s request carries none of it, so the agent
+/// would run without what was asked for. A setting that is `null` or an empty
+/// list or object asks for nothing.
+fn unsent_sandbox_settings(params: &Value) -> Option<String> {
+    let unset = |value: &Value| match value {
+        Value::Null => true,
+        Value::Array(entries) => entries.is_empty(),
+        Value::Object(entries) => entries.is_empty(),
+        _ => false,
+    };
+    let sandbox = params.pointer("/_meta/sandbox").filter(|sandbox| !unset(sandbox))?;
+    let what = match sandbox.as_object() {
+        Some(settings) => settings
+            .iter()
+            .filter(|(key, value)| key.as_str() != "profile" && !unset(value))
+            .map(|(key, _)| format!("sandbox.{key}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => "sandbox".to_string(),
+    };
+    (!what.is_empty()).then(|| {
+        format!(
+            "`ah acp` does not hand on {what} of a session/new to the server; nothing was \
+             started. Leave it out, or start the agent with `ah agent start` and its sandbox flags"
+        )
+    })
+}
+
 fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
     let prompt = params
         .get("prompt")
@@ -2028,6 +2137,15 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "prompt/message is required".to_string())?;
+    // The request below carries no sandbox, so the server cannot refuse the
+    // name of a profile it does not support: that is done here.
+    if let Some(why) = ah_core::agent_executor::acp_sandbox_profile_refusal(&params) {
+        return Err(why);
+    }
+
+    if let Some(why) = unsent_sandbox_settings(&params) {
+        return Err(why);
+    }
 
     let repo_meta = params
         .get("_meta")

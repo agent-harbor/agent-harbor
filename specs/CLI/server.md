@@ -701,6 +701,9 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               written to the state directory.
 
 OPTIONS (ACP access-point)
+  Terminal commands of this session run without a sandbox, with your
+  rights: every session says so when it starts (ACP.md § Sandboxing).
+
   --acp-uds <PATH>            Unix-domain socket for ACP clients
                               (default: platform-specific).
   --acp-agent-cmd <CMD>       Launch an external ACP-capable agent
@@ -2786,6 +2789,10 @@ OPTIONS
                                  posture that hides); refused otherwise. An absolute
                                  path without . or .. components. The REST server
                                  passes a task's `blacklist-paths` here.
+  --overlay <PATH>...           Give a path a copy-on-write overlay in the Linux
+                                 sandbox. Needs --sandbox-mode static; refused
+                                 otherwise (☐ Proposed). The REST server passes a
+                                 task's `overlay-paths` here.
   --mount-ro <PATH>...          Bind a path read-only onto itself in the Linux sandbox
                                  (needs --sandbox); below a --blacklist path it stays
                                  readable. An absolute path. The REST server passes a
@@ -2833,7 +2840,7 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
 
 3. **Workspace Preparation**: Creates an isolated working copy according to `--working-copy` mode:
    - `cow-overlay`: Copy-on-write overlay preserving original repo paths
-   - `worktree`: Isolated directory with bind mounts for path preservation
+   - `worktree`: Separate checkout of the same repository, sharing its Git data, with bind mounts for path preservation
    - `in-place`: Direct execution on current working copy (no isolation)
    - `auto`: Selects optimal mode for the chosen provider
 

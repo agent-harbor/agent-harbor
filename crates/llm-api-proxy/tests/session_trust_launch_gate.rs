@@ -342,10 +342,12 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
         "a single-uid launch under a third-party grant MUST be refused; stdout={} stderr={stderr}",
         String::from_utf8_lossy(&out.stdout)
     );
+    // This release starts no session under a third-party grant: the refusal is
+    // `third_party_launch_refused`, naming the profile the grant needs.
     assert!(
-        stderr.contains("broker_colocated_with_agent"),
-        "the refusal must be the co-location one, named by its id so an operator can \
-         grep it; got: {stderr}"
+        stderr.contains("third_party_launch_refused: third_party_native_minimal_v1"),
+        "the refusal must be this release's third-party refusal, named by its id so an \
+         operator can grep it; got: {stderr}"
     );
     // It must NOT be M16's trust-class refusal: this class is the one the grant wants.
     assert!(
@@ -373,10 +375,11 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
     ];
     #[cfg(not(unix))]
     let remedy = ["VM or container executor", "not an isolation boundary"];
+    // No other way to run the launch is offered.
     for fragment in remedy {
         assert!(
-            stderr.contains(fragment),
-            "the refusal must name the remedy ({fragment}): {stderr}"
+            !stderr.contains(fragment),
+            "the refusal offers no remedy ({fragment}): {stderr}"
         );
     }
 
@@ -408,7 +411,7 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
     let out_no_marker = launch("third-party-no-store", dir_no_marker.path(), None);
     let stderr_no_marker = String::from_utf8_lossy(&out_no_marker.stderr);
     assert!(
-        stderr_no_marker.contains("broker_colocated_with_agent"),
+        stderr_no_marker.contains("third_party_launch_refused: third_party_native_minimal_v1"),
         "the refusal is keyed on the trust CLASS, not on AH_THIRD_PARTY_GRANT, so \
          removing the marker must not reach a co-located launch: {stderr_no_marker}"
     );

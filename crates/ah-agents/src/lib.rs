@@ -39,7 +39,8 @@
 //! - Filesystem isolation with configurable RW paths and overlays
 //! - Resource limits via cgroups v2
 //!
-//! On non-Linux platforms, sandbox configuration is logged but not enforced.
+//! On other platforms, and for a command on a remote host, a sandbox configuration is
+//! refused: the command is not run.
 //!
 //! ## Example: Sandboxed Terminal Execution
 //!

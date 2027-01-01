@@ -473,6 +473,8 @@ impl AgentProcessPool {
         cwd: Option<&Path>,
         session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
+        // Asked for every session, also one that joins an adapter that runs.
+        crate::shield_refusal::refuse_an_agent_without_the_proxy(cwd, "the access point")?;
         let prefix = &agent.prefix;
         let pool = &self.shared;
         let _spawning = pool.spawn_lock.lock().await;
@@ -7238,6 +7240,35 @@ fn access_point_workspace_cleanup(
     })
 }
 
+/// The provider an access-point session's working copy of `folder` is made
+/// with, or the session's refusal: its agent is a launch's, bound to no
+/// interpose branch ([`crate::launch_copy`]).
+fn access_point_provider(
+    asked: FsSnapshotsType,
+    configured: Option<(FsSnapshotsType, &'static str)>,
+    folder: &Path,
+) -> Result<FsSnapshotsType> {
+    use crate::launch_copy::{LaunchCopy, Start, provider_for_launch};
+    if crate::launch_copy::is_in_daemon_branch_view(folder) {
+        return Err(crate::launch_copy::branch_view_refusal(folder));
+    }
+    let settled = provider_for_launch(
+        &LaunchCopy {
+            asked,
+            configured,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
+            start: Start::Folder,
+        },
+        std::env::consts::OS,
+        || crate::agent::workspace::detect_best_cow_provider(folder),
+        ah_fs_snapshots::fskit_unavailable_reason,
+    )?;
+    if let Some(notice) = settled.notice {
+        warn!(folder = %folder.display(), "{notice}");
+    }
+    Ok(settled.provider)
+}
+
 fn require_access_point_workspace(
     result: Result<ah_fs_snapshots::PreparedWorkspace>,
     source: &Path,
@@ -7290,6 +7321,27 @@ async fn rollback_registered_access_point_session(
     }
 }
 
+/// What a client is told when its session starts (`specs/ACP.md`
+/// § Sandboxing & the “Illusion”).
+const TERMINAL_COMMANDS_NOTICE: &str =
+    "Terminal commands of this session run without a sandbox, with your rights.";
+
+/// [`TERMINAL_COMMANDS_NOTICE`] as an agent message of the session `session_id`.
+fn terminal_commands_notice(session_id: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": TERMINAL_COMMANDS_NOTICE},
+            }
+        }
+    })
+    .to_string()
+}
+
 /// Create a new agent session and register it for multi-client access
 #[allow(clippy::too_many_arguments)]
 async fn create_new_session(
@@ -7323,8 +7375,27 @@ async fn create_new_session(
         .map(PathBuf::from);
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
+        let provider = match access_point_provider(
+            fs_snapshots,
+            crate::launch_copy::configured_provider(),
+            &cwd_path,
+        ) {
+            Ok(provider) => provider,
+            Err(error) => {
+                if let Err(send_error) = send_session_failure(
+                    &mut client_writer,
+                    session_msg.get("id").cloned(),
+                    &format!("{error:#}"),
+                )
+                .await
+                {
+                    warn!(error = %send_error, "could not report a failed session/new to the client");
+                }
+                return Err(error);
+            }
+        };
         let prepared = require_access_point_workspace(
-            prepare_workspace_with_fallback(&cwd_path, fs_snapshots, None, None).await,
+            prepare_workspace_with_fallback(&cwd_path, provider, None, None).await,
             &cwd_path,
         )?;
         workspace_dir = Some(prepared.exec_path.clone());
@@ -7532,6 +7603,12 @@ async fn create_new_session(
                 .await;
         return combine_access_point_failure_and_cleanup(error, cleanup);
     }
+
+    // To this client through its subscription, and to every later one with
+    // the session's history.
+    let notice = terminal_commands_notice(&new_session_id);
+    session_entry.add_to_backlog(notice.clone()).await;
+    let _ = session_entry.agent_broadcast.send(notice);
 
     // Bridge client messages to agent
     let client_to_agent =
@@ -8004,6 +8081,39 @@ mod tests {
         args: AgentAccessPointArgs,
     }
 
+    /// The access point starts no session on an interpose branch, whether its
+    /// flag, the configuration or the client's folder leads to one.
+    #[test]
+    fn an_access_point_session_on_an_interpose_branch_is_refused() {
+        let folder = Path::new("/work/project");
+        let interpose = FsSnapshotsType::AgentHarborFsInterpose;
+        let setting = "the variable AH_FS_SNAPSHOTS";
+        let view = Path::new("/rt/branch-view/branches/7c0a");
+        for (asked, configured, folder, reason) in [
+            (interpose, None, folder, "was named"),
+            (
+                FsSnapshotsType::Auto,
+                Some((interpose, setting)),
+                folder,
+                setting,
+            ),
+            (
+                FsSnapshotsType::Git,
+                None,
+                view,
+                "keeps an interpose branch",
+            ),
+        ] {
+            let error =
+                access_point_provider(asked, configured, folder).expect_err(reason).to_string();
+            assert!(error.contains(reason), "says {reason:?}: {error}");
+        }
+        for asked in [FsSnapshotsType::Git, FsSnapshotsType::Disable] {
+            let settled = access_point_provider(asked, Some((interpose, setting)), folder);
+            assert_eq!(settled.expect("goes on"), asked);
+        }
+    }
+
     /// The operator's account pin (`specs/ACP.md` § "An operator's account
     /// pin"): `ah agent access-point --account` is taken as given, absent by
     /// default, and refused with `--no-access-point-loop`, which starts no
@@ -8304,6 +8414,51 @@ mod tests {
             .await
             .get(&adapter.key)
             .is_some_and(|pooled| Arc::ptr_eq(pooled, adapter))
+    }
+
+    /// An adapter runs without the proxy that masks: a session that asks for one
+    /// is refused while secret shielding is on, and no adapter is started.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_session_of_the_access_point_is_refused_while_secret_shielding_is_on() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _profile = crate::test_env::TestUserProfile::enter();
+        std::env::remove_var(config_core::shield_refusal::MODE_VARIABLE);
+        let checkout = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(checkout.path().join(".git")).expect("checkout");
+        std::fs::create_dir_all(checkout.path().join(".agents")).expect("settings");
+        let settings = checkout.path().join(".agents/config.toml");
+        let agent = AgentDescriptor {
+            cmd: AcpLaunchCommand {
+                binary: PathBuf::from("/nonexistent/adapter"),
+                args: Vec::new(),
+            },
+            prefix: "adapter".to_string(),
+            agent_name: None,
+            models: Vec::new(),
+        };
+        let pool = AgentProcessPool::new(Duration::from_secs(600), None, None);
+        let registry = SessionRegistry::new(Duration::from_secs(600));
+        for (mode, refused) in [
+            ("no file", false),
+            ("on", true),
+            ("strict", true),
+            ("off", false),
+        ] {
+            if mode != "no file" {
+                let text = format!("[secret-shielding]\nmode = \"{mode}\"\n");
+                std::fs::write(&settings, text).expect("write");
+            }
+            let cwd = Some(checkout.path());
+            let session = pool.get_or_spawn(&agent, &json!({}), &registry, cwd, "session").await;
+            let error = format!("{:#}", session.err().expect("no such adapter"));
+            assert_eq!(
+                error.contains("refusing to launch"),
+                refused,
+                "the access point, {mode}: {error}"
+            );
+            assert!(pool.shared.processes.read().await.is_empty(), "{mode}");
+        }
     }
 
     /// The idle window starts in full when the *last* session leaves

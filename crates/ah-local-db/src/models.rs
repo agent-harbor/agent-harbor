@@ -2597,7 +2597,9 @@ impl SessionStore {
                 started_at = excluded.started_at,
                 ended_at = excluded.ended_at,
                 agent_config = excluded.agent_config,
-                runtime_config = excluded.runtime_config,
+                -- What the launch recorded (its sandbox, its tool list): an
+                -- upsert that carries none keeps the row's.
+                runtime_config = COALESCE(excluded.runtime_config, sessions.runtime_config),
                 parent_session_ids = excluded.parent_session_ids,
                 continues_from = excluded.continues_from,
                 forked_from_session_id = excluded.forked_from_session_id,
@@ -4876,6 +4878,32 @@ impl<'a> FsSnapshotStore<'a> {
             .await?;
         transaction.commit().await?;
         row.as_ref().map(Self::map_row).transpose()
+    }
+
+    /// The sessions of the current tenant with a record whose `ref` is this,
+    /// whatever its provider.
+    pub async fn sessions_of_ref(&self, ref_: &str) -> crate::Result<Vec<String>> {
+        let mut transaction = self.database.begin_tenant_tx(self.tenant.org_id().as_str()).await?;
+        let org_id = if crate::db_time::conn_is_postgres(transaction.as_mut()) {
+            "CAST(? AS UUID)"
+        } else {
+            "?"
+        };
+        let sql = portable_conn(
+            transaction.as_mut(),
+            &format!(
+                "SELECT DISTINCT session_id FROM fs_snapshots WHERE ref = ? AND org_id = {org_id}"
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(ref_)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(transaction.as_mut())
+            .await?;
+        transaction.commit().await?;
+        rows.iter()
+            .map(|row| Ok(sqlx::Row::try_get::<String, _>(row, "session_id")?))
+            .collect()
     }
 
     /// Every record of the current tenant whose `provider` is this, oldest
@@ -9946,6 +9974,35 @@ mod tests {
             .expect("a no-op for another tenant");
         let row = session_store.get("runtime-only").await.unwrap().expect("session exists");
         assert_eq!(row.runtime_config.as_deref(), Some(config));
+    }
+
+    /// A second write of a session's row that carries no runtime
+    /// configuration keeps the stored one; one that carries its own
+    /// replaces it.
+    #[tokio::test]
+    async fn an_insert_without_a_runtime_config_keeps_the_stored_one() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let stored = r#"{"sandbox":{"mode":"static"},"allowed_tools":["Read"]}"#;
+        let named = r#"{"sandbox":{"mode":"dynamic"}}"#;
+        for (written, workspace, kept) in [
+            (Some(stored), "/first", stored),
+            (None, "/second", stored),
+            (Some(named), "/third", named),
+        ] {
+            let mut record = SessionRecord::new("written-twice", "queued", "2026-12-31T00:00:00Z");
+            record.runtime_config = written.map(str::to_string);
+            record.workspace_path = Some(workspace.to_string());
+            session_store.insert(&record).await.expect("write the row");
+            let row = session_store.get("written-twice").await.unwrap().expect("session exists");
+            assert_eq!(row.workspace_path.as_deref(), Some(workspace));
+            assert_eq!(
+                row.runtime_config.as_deref(),
+                Some(kept),
+                "the runtime configuration after {workspace}"
+            );
+        }
     }
 
     /// The acknowledged model replaces only the `default` launch placeholder.

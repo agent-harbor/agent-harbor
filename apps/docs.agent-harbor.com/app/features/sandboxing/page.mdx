@@ -87,6 +87,10 @@ Agents see only their own session processes:
 - No cross-tenant visibility
 - Debugging is supported within the sandbox
 
+Output of a sandboxed program can still contain escape sequences for your own terminal.
+
+A sandboxed program cannot put input into a terminal or control a Linux virtual console, also in a bound branch view (`ah branch exec`, `ah branch enter`, `ah session run`): there, `setterm` fails for the settings it makes through the console.
+
 ## Network Isolation
 
 Network access is controlled per-session:

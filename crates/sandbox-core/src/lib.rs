@@ -105,6 +105,8 @@ pub struct Sandbox {
     own_workspace_root: Option<std::path::PathBuf>,
     /// See [`Sandbox::with_own_copy_origin`].
     own_copy_origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// See [`Sandbox::with_host_view_hidden`].
+    host_view_hidden: Vec<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
     nested_sandboxes: bool,
     /// See [`Sandbox::with_namespace_creation_denied`].
@@ -181,6 +183,7 @@ impl Sandbox {
             own_snapshot_copy: None,
             own_workspace_root: None,
             own_copy_origin: None,
+            host_view_hidden: Vec::new(),
             nested_sandboxes: false,
             deny_namespace_creation: false,
             home_layer: None,
@@ -228,6 +231,7 @@ impl Sandbox {
             own_snapshot_copy: None,
             own_workspace_root: None,
             own_copy_origin: None,
+            host_view_hidden: Vec::new(),
             nested_sandboxes: false,
             deny_namespace_creation: false,
             home_layer: None,
@@ -492,6 +496,13 @@ impl Sandbox {
         self
     }
 
+    /// Name the hidden paths that only the host view leaves out (see
+    /// [`process::ProcessManager::with_host_view_hidden`]).
+    pub fn with_host_view_hidden(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.host_view_hidden = paths;
+        self
+    }
+
     pub fn with_filesystem(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
         self.filesystem_config = Some(config.clone());
         self.filesystem_manager = Some(sandbox_fs::FilesystemManager::with_config(config));
@@ -742,6 +753,7 @@ impl Sandbox {
             .with_own_snapshot_copy(self.own_snapshot_copy.clone())
             .with_own_workspace_root(self.own_workspace_root.clone())
             .with_own_copy_origin(self.own_copy_origin.clone())
+            .with_host_view_hidden(self.host_view_hidden.clone())
             .with_home_layer(self.home_layer.clone());
         if let Some(placement) = nested {
             process_manager = process_manager.with_nested_cgroup_delegation(placement);

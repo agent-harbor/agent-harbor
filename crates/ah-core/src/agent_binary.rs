@@ -19,9 +19,14 @@ pub struct AgentBinary {
 }
 
 impl AgentBinary {
-    /// Attempts to locate and create an AgentBinary for the given agent type
-    /// Returns None if the binary is not found in PATH or version detection fails
-    pub fn from_agent_type(agent_type: &AgentSoftware) -> Option<Self> {
+    /// Locate the agent's binary without starting it: its version is
+    /// `unknown`, and a script whose interpreter is missing is still found.
+    /// Returns `None` when no executable of that name is installed.
+    ///
+    /// A list of installed agents is built from this
+    /// ([`crate::agent_catalog::LocalAgentCatalog`]): showing what is
+    /// installed runs none of it.
+    pub fn locate(agent_type: &AgentSoftware) -> Option<Self> {
         let (binary_name, override_env_var) = match agent_type {
             AgentSoftware::Codex => ("codex", Some("AH_CODEX_BINARY")),
             AgentSoftware::Claude => ("claude", Some("AH_CLAUDE_BINARY")),
@@ -45,7 +50,19 @@ impl AgentBinary {
             | AgentSoftware::Cursor => return None,
         };
 
-        let path = resolve_agent_binary_path(binary_name, override_env_var)?;
+        Some(AgentBinary {
+            path: resolve_agent_binary_path(binary_name, override_env_var)?,
+            agent_type: *agent_type,
+            version: "unknown".to_string(),
+        })
+    }
+
+    /// Attempts to locate and create an AgentBinary for the given agent type
+    /// Returns None if the binary is not found in PATH or version detection fails
+    ///
+    /// Runs `claude --version` for Claude; [`Self::locate`] starts nothing.
+    pub fn from_agent_type(agent_type: &AgentSoftware) -> Option<Self> {
+        let located = Self::locate(agent_type)?;
 
         // Get version (agent-specific logic)
         //
@@ -56,16 +73,18 @@ impl AgentBinary {
         // ("Interpreter not found" / "No such file or directory for the shebang").
         //
         // We treat exit 127 or a spawn error as "binary not actually runnable" and
-        // return `None` so the agent does NOT appear in the catalog.  Any other
+        // return `None` so the agent does not count as available.  Any other
         // non-zero exit (e.g. the binary ran but printed an error) is tolerated because
         // the binary is at least executable.
         let version = match agent_type {
-            AgentSoftware::Claude => probe_runnable_version(&path, AGENT_VERSION_PROBE_TIMEOUT)?,
-            _ => "unknown".to_string(), // Other agents don't have version detection yet
+            AgentSoftware::Claude => {
+                probe_runnable_version(&located.path, AGENT_VERSION_PROBE_TIMEOUT)?
+            }
+            _ => located.version, // Other agents don't have version detection yet
         };
 
         Some(AgentBinary {
-            path,
+            path: located.path,
             agent_type: *agent_type,
             version,
         })
@@ -98,7 +117,7 @@ impl AgentBinary {
     }
 }
 
-/// How long `<agent> --version` may take while the catalog is built. A native
+/// How long `<agent> --version` may take when an agent is resolved. A native
 /// binary answers in milliseconds and a Node-based CLI in a second or two on a
 /// cold cache.
 const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -109,14 +128,14 @@ const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// The probe is bounded by `timeout`: one that does not answer is killed, with
 /// its process group, and reaped
 /// ([`ah_proc_contain::bounded_output::output_within`]), and the binary — which
-/// does start — is listed with version `unknown` and a warning naming it,
-/// instead of hanging the catalog.
+/// does start — is reported with version `unknown` and a warning naming it,
+/// instead of hanging the caller.
 fn probe_runnable_version(binary: &Path, timeout: std::time::Duration) -> Option<String> {
     use ah_proc_contain::bounded_output::{BoundedOutputError, output_within};
 
     let mut command = std::process::Command::new(binary);
-    // Run while a server builds its agent catalog, the probe is the server's
-    // child: it gets none of the server's secrets (`crate::server_secrets`).
+    // Run while a server chooses an agent, the probe is the server's child: it
+    // gets none of the server's secrets (`crate::server_secrets`).
     crate::server_secrets::scrub_std(&mut command);
     command.arg("--version");
     match output_within(command, timeout) {
@@ -292,7 +311,7 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
-    /// The catalog's `--version` probe is a real child that reports its
+    /// The `--version` probe is a real child that reports its
     /// environment: none of the server's secrets planted here reaches it, a
     /// name that is not one does.
     #[serial_test::serial(env)]

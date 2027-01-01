@@ -182,6 +182,17 @@ pub fn authorize_steering(peer: &PeerProcess) -> Result<(), Refusal> {
     require_unsandboxed(peer, "steer a session")
 }
 
+/// Decide whether `peer`, connected to a recorder's follower session socket,
+/// may use it at all: follow the output, take the backlog or send a frame.
+/// The same rule as [`authorize_steering`]: only a process the kernel attests
+/// runs outside every sandbox. The recorder closes any other connection when
+/// it accepts it. A recording nested in a sandboxed session only probes that
+/// the socket is served (`ah_recorder::passthrough_recorder::session_socket_is_served`),
+/// and a connection closed at accept still answers that probe.
+pub fn authorize_following(peer: &PeerProcess) -> Result<(), Refusal> {
+    require_unsandboxed(peer, "follow a session")
+}
+
 fn require_unsandboxed(peer: &PeerProcess, what: &str) -> Result<(), Refusal> {
     match peer.sandbox_attestation() {
         SandboxAttestation::Unsandboxed => Ok(()),
@@ -247,6 +258,24 @@ mod tests {
             "a peer the kernel did not describe is never authorised"
         );
         assert!(!format!("{owner:?}").contains(&hex::encode(owner.as_bytes())));
+    }
+
+    /// Only a process the kernel attests unsandboxed may follow a session; a
+    /// peer the kernel did not describe may not (this process may: the
+    /// control).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn only_an_attested_unsandboxed_process_may_follow() {
+        let (peer, _client, _server) = own_process_peer().await;
+        assert!(
+            authorize_following(&peer).is_ok(),
+            "this process is unsandboxed"
+        );
+        assert!(
+            authorize_following(&PeerProcess::unknown()).is_err(),
+            "a peer the kernel did not describe never follows"
+        );
     }
 
     /// A connection that a process under a Seatbelt profile left to its child

@@ -40,8 +40,10 @@ use ah_rest_server::executor::TaskExecutor;
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 
 /// Write a skill-only Extension into `dir`, its manifest naming it `name` and
-/// its skill carrying `marker-<name>`.
+/// its skill carrying `marker-<name>`, with the record that a known publisher
+/// signed it: a task that is refused is refused for the name it gives.
 fn write_extension(dir: &Path, name: &str) {
+    use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("extension.toml"),
@@ -56,6 +58,11 @@ fn write_extension(dir: &Path, name: &str) {
         format!("---\nname: {name}\n---\n# {name}\n\nmarker-{name}\n"),
     )
     .unwrap();
+    let extension = ah_extensions::load_extension(dir).expect("the Extension loads");
+    let identity = extension.version_identity().to_string();
+    ExtensionProvenance::known_publisher(InstallSource::Marketplace, "us", identity)
+        .write_to_store_dir(dir)
+        .expect("record the publisher");
 }
 
 /// Every file under `root` whose contents contain `needle`.

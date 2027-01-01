@@ -668,6 +668,18 @@ When an operator or Show HN reader clicks any pane (or presses `i` on a locked p
   - `GET /api/v1/replay/canvas/{bundle_id}/manifest`
   - `GET /api/v1/replay/canvas/{bundle_id}/chunks/{*path}` (supporting `Range` headers and `Cache-Control: immutable`)
   - `POST /api/v1/replay/canvas/build` (asynchronous job indexing selected session IDs / campaign ID from local `{recordings_dir}`).
+  - **Who reads a bundle** (approval: pending): its status, manifest and chunks are served only to
+    the caller that built it, and only while that caller may address every session the bundle
+    includes, by the rule of the session routes (`/api/v1/sessions/{id}/...`): the selected team for
+    a team's session, organization authority for an organization-level one. The rule is asked at
+    every read, so a right lost after the build, or a deleted session, closes the bundle. A bundle
+    whose record names no builder or no sessions, as one written before builders were recorded, is
+    read by nobody. On a multi-tenant server a caller that names no user (an SDK token) reads no
+    bundle. Every refusal is the `404 Not Found` an unknown bundle gets.
+  - **What a build takes** (approval: pending): only sessions its caller may address by that same
+    rule. A named session the caller may not address is answered as an unknown session; with no
+    session named, the build takes those the caller may address. A bundle id is built once: a second
+    build of an id is `409 Conflict`, so no build writes into, or is served from, an earlier one.
 
 ### 7.2 CLI Surface (`ah replay canvas`)
 

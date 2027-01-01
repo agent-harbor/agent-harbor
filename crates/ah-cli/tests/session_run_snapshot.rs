@@ -28,20 +28,16 @@
 //! in its provider metadata, no dataset), and `ah session run` enters the
 //! same path-preserving view.
 //!
-//! A direct AgentHarborFS interpose launch (`--fs-snapshots
-//! agentharborfs-interpose`) runs its agent in a host-visible branch
-//! directory (the interpose daemon's branch view). It records that directory
-//! as the session's workspace path, with the provider `agentharborfs` and
-//! the transport `interpose` in its provider metadata, and `ah session run`
-//! runs the command directly in it, in the caller's own namespaces.
+//! A direct AgentHarborFS interpose launch is refused
+//! (`interpose_launch_refusal.rs`), so there is no case for it here.
 //!
 //! On macOS a direct AgentHarborFS FSKit launch (`--fs-snapshots
 //! agentharborfs-fskit`, and the bare `agentharborfs`, which takes FSKit
 //! there) is not bound either: off Linux there is no mount namespace to bind
-//! in, so its agent runs in its branch directory on the FSKit mount. It is
-//! recorded as the interpose launch is, with the transport `fskit`, and
-//! `ah session run` runs the command in that directory. The interpose case
-//! runs on macOS too.
+//! in, so its agent runs in its branch directory on the FSKit mount. It
+//! records that directory as the session's workspace path, with the provider
+//! `agentharborfs` and the transport `fskit` in its provider metadata, and
+//! `ah session run` runs the command in that directory.
 //!
 //! Every launch records its opt-in to continuous snapshots
 //! (`continuousSnapshots`): `on` for a launch whose `--fs-snapshots` names a
@@ -51,9 +47,7 @@
 //!
 //! Milestone M2 of `milestones/2026-11-17-TUI-Workspace-Tools.milestones.org`
 //! (operator's decisions of 2026-11-29; for an AgentHarborFS kernel-transport
-//! launch the operator's decision of 2026-11-30, option A; for an interpose
-//! launch the manager's decision of 2026-11-29, option C, which option A
-//! keeps for it).
+//! launch the operator's decision of 2026-11-30, option A).
 //!
 //! ## What runs
 //!
@@ -82,11 +76,8 @@
 //! test filesystem (`ah_cli::test_config::get_btrfs_test_mount_point`), which
 //! the same snapshot daemon serves, and fails without it. The AgentHarborFS
 //! kernel-transport case asks the same daemon for its FUSE mount and has it
-//! unmount the mount that appeared for the launch at the end; the interpose
-//! case starts a test-owned `ah-fs-snapshots-daemon` on a private socket
-//! (`common/interpose_branches.rs`), whose supervisor serves the branch and
-//! reclaims its runtime directory when the test stops it. Both fail, never
-//! skip, when the daemon or the shim is missing. The FSKit case (macOS)
+//! unmount the mount that appeared for the launch at the end. Both fail,
+//! never skip, when the daemon is missing. The FSKit case (macOS)
 //! mounts its own AgentHarborFS FSKit volume under its temporary root
 //! (`ah system mount-fskit-image`, as `just create-test-filesystems` does for
 //! the shared one), pins the launch to it, and unmounts it at the end; it
@@ -692,28 +683,6 @@ fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_path_preserving_view(
     );
 }
 
-/// A direct AgentHarborFS interpose launch (`--fs-snapshots
-/// agentharborfs-interpose`) runs its agent in the interpose daemon's
-/// host-visible branch view. It records that directory the same way
-/// (provider `agentharborfs`, transport `interpose`), and `ah session run`
-/// runs the command there.
-///
-/// @tag tui-workspace-tools
-/// @tag e2e
-/// @tag agentharborfs
-/// @spec specs/CLI/session.md#ah-session-run
-/// @spec specs/CLI/README.md#session-workspace-recording
-#[test]
-#[serial_test::file_serial(agentharborfs_interpose_session_run)]
-fn e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory() {
-    agentharborfs_session_runs_in_its_branch_directory(
-        "e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dir",
-        Provider::AgentHarborFsInterpose,
-        "agentharborfs-interpose",
-        "interpose",
-    );
-}
-
 /// A direct AgentHarborFS FSKit launch on macOS (`--fs-snapshots
 /// agentharborfs-fskit`, on a test-owned FSKit mount) runs its agent in its
 /// branch directory on the FSKit mount, which nothing binds over the source
@@ -767,11 +736,11 @@ fn e2e_a_bare_agentharborfs_launch_on_macos_records_its_fskit_transport() {
     );
 }
 
-/// The unbound AgentHarborFS case (interpose; FSKit on macOS), launched with
+/// The unbound AgentHarborFS case (FSKit on macOS), launched with
 /// `--fs-snapshots <selector>`: the record holds the agent's working
 /// directory, and `ah session run` prints it, sees the agent's file, runs
-/// with the caller's own identity (on Linux in the caller's own user and
-/// mount namespaces), and forwards the exit status.
+/// with the caller's own identity, and forwards the exit status.
+#[cfg(target_os = "macos")]
 fn agentharborfs_session_runs_in_its_branch_directory(
     name: &str,
     provider: Provider,
@@ -852,11 +821,7 @@ fn agentharborfs_session_runs_in_its_branch_directory(
 
     let elsewhere = fixture.root.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).expect("create the caller's directory");
-    // Who the command runs as: on Linux its user and mount namespaces; macOS
-    // has none, so its user id.
-    #[cfg(target_os = "linux")]
-    let identity_probe = "readlink /proc/self/ns/user; readlink /proc/self/ns/mnt";
-    #[cfg(target_os = "macos")]
+    // Who the command runs as: macOS has no namespaces, so its user id.
     let identity_probe = "id -u";
     let probe = format!("pwd; cat {AGENT_FILE}; {identity_probe}");
     let ran = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", &probe]);
@@ -882,22 +847,6 @@ fn agentharborfs_session_runs_in_its_branch_directory(
         fixture.log_path.display(),
         describe(&ran)
     );
-    #[cfg(target_os = "linux")]
-    {
-        let own = |kind: &str| {
-            std::fs::read_link(format!("/proc/self/ns/{kind}"))
-                .map(|link| link.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        assert_eq!(
-            (lines.get(2).copied(), lines.get(3).copied()),
-            (Some(own("user").as_str()), Some(own("mnt").as_str())),
-            "the command runs in the caller's own user and mount namespaces, so `sudo` works \
-             there (see {}):\n{}",
-            fixture.log_path.display(),
-            describe(&ran)
-        );
-    }
     #[cfg(target_os = "macos")]
     {
         // SAFETY: getuid() has no preconditions and cannot fail.
@@ -960,9 +909,6 @@ enum Provider {
     /// checkout's snapshot daemon.
     #[cfg(target_os = "linux")]
     AgentHarborFs,
-    /// AgentHarborFS through process interposition, served by a test-owned
-    /// snapshot daemon's supervisor.
-    AgentHarborFsInterpose,
     /// AgentHarborFS through FSKit (macOS), on a test-owned FSKit mount the
     /// launch is pinned to (`AGENTHARBORFS_FSKIT_MOUNT_POINT`).
     #[cfg(target_os = "macos")]
@@ -979,7 +925,6 @@ impl Provider {
             Self::Btrfs => "btrfs",
             #[cfg(target_os = "linux")]
             Self::AgentHarborFs => "agentharborfs",
-            Self::AgentHarborFsInterpose => "agentharborfs-interpose",
             #[cfg(target_os = "macos")]
             Self::AgentHarborFsFskit => "agentharborfs-fskit",
         }
@@ -991,7 +936,6 @@ impl Provider {
             Self::Zfs | Self::Btrfs => false,
             #[cfg(target_os = "linux")]
             Self::AgentHarborFs => true,
-            Self::AgentHarborFsInterpose => true,
             #[cfg(target_os = "macos")]
             Self::AgentHarborFsFskit => true,
         }
@@ -1020,14 +964,11 @@ struct Fixture {
     /// Where the stand-in and the test exchange files, outside the dataset.
     control: PathBuf,
     /// The snapshot daemon every `ah` of the test is pointed at
-    /// (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`): the interpose case's own, on Linux
-    /// the checkout's test daemon; `None` for an FSKit launch, which mounts
-    /// and branches in-process with no snapshot daemon, so the variable is
-    /// removed and no `ah` of the test reaches a host daemon.
+    /// (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`): on Linux the checkout's test daemon;
+    /// `None` for an FSKit launch, which mounts and branches in-process with no
+    /// snapshot daemon, so the variable is removed and no `ah` of the test
+    /// reaches a host daemon.
     socket: Option<String>,
-    /// The interpose case's test-owned snapshot daemon; stopped on drop,
-    /// after the launch, which reclaims the branch's runtime directory.
-    interpose_daemon: Option<interpose_branches::SnapshotsDaemon>,
     /// The AgentHarborFS FUSE mounts present before the launch: the mount the
     /// launch's branch is on is unmounted on drop only when it is not one of
     /// them (the daemon mounted it for this launch).
@@ -1058,12 +999,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, provider: Provider) -> Self {
-        let interpose_daemon = (provider == Provider::AgentHarborFsInterpose)
-            .then(|| interpose_branches::SnapshotsDaemon::start("session-run"));
-        let socket = match &interpose_daemon {
-            Some(daemon) => Some(daemon.socket().to_string_lossy().into_owned()),
-            None => default_snapshots_socket(),
-        };
+        let socket = default_snapshots_socket();
         #[cfg(target_os = "linux")]
         let host_snapshots =
             (provider == Provider::Zfs).then(host_zfs_isolation::HostBranchSnapshots::capture);
@@ -1143,7 +1079,6 @@ impl Fixture {
             agent_dir,
             control,
             socket,
-            interpose_daemon,
             #[cfg(target_os = "linux")]
             fuse_mounts_before: agentharborfs_fuse_mounts(),
             #[cfg(target_os = "linux")]
@@ -1175,7 +1110,7 @@ impl Fixture {
     /// daemon mounted it for this launch.
     fn note_agentharborfs_mount(&mut self, dir: &Path) {
         // Only the Linux FUSE mount can have been made for the launch; an
-        // FSKit mount is the test's own, and interpose makes no mount.
+        // FSKit mount is the test's own.
         #[cfg(target_os = "linux")]
         {
             let text = dir.to_string_lossy();
@@ -1528,10 +1463,6 @@ impl Fixture {
             let (name, shim) = interpose_branches::shim_env();
             invocation.env(name, shim);
         }
-        if let Some(daemon) = &self.interpose_daemon {
-            let (name, hint) = daemon.runtime_hint_env();
-            invocation.env(name, hint);
-        }
         invocation
     }
 
@@ -1737,15 +1668,14 @@ fn fixture_root_base() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// The snapshot daemon a fixture without its own (every case but interpose)
-/// points `ah` at: on Linux the checkout's test daemon, which serves the
-/// ZFS, Btrfs and AgentHarborFS FUSE cases.
+/// The snapshot daemon a fixture points `ah` at: on Linux the checkout's test
+/// daemon, which serves the ZFS, Btrfs and AgentHarborFS FUSE cases.
 #[cfg(target_os = "linux")]
 fn default_snapshots_socket() -> Option<String> {
     Some(host_zfs_isolation::isolated_snapshots_socket())
 }
 
-/// On macOS the only case without its own daemon is FSKit, which needs none.
+/// On macOS the only case is FSKit, which needs none.
 #[cfg(target_os = "macos")]
 fn default_snapshots_socket() -> Option<String> {
     None

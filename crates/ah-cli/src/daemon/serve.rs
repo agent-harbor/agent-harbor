@@ -463,7 +463,8 @@ pub(super) fn configured_manager(
 ) -> HostManagerSettings {
     manager_from_host_config(
         crate::config::load_host_config(),
-        &ah_core::agent_selection::agent_cli_is_installed,
+        // Looks for the executable and starts nothing.
+        &|agent| ah_core::agent_binary::AgentBinary::locate(&agent).is_some(),
         flags,
     )
 }
@@ -751,6 +752,50 @@ mod manager_config_tests {
     use super::*;
     use ah_domain_types::AgentSoftware;
     use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    /// A daemon that starts finds its Manager agent without starting it: the
+    /// configured agent's executable, a stand-in that records every start, is
+    /// found and leaves no record. Control: run, it leaves one.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_manager_agent_is_found_without_starting_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("started");
+        let claude = dir.path().join("claude");
+        std::fs::write(
+            &claude,
+            format!("#!/bin/sh\necho started >> '{}'\n", marker.display()),
+        )
+        .expect("write the stand-in");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod the stand-in");
+        // SAFETY: serialized with the other tests that touch the environment.
+        unsafe {
+            std::env::set_var("AH_HOME", dir.path());
+            std::env::set_var("AH_CLAUDE_BINARY", &claude);
+            std::env::set_var(
+                crate::manager_session_agent::MANAGER_AGENT_ENV_VAR,
+                "claude",
+            );
+        }
+
+        let settings =
+            configured_manager(&crate::manager_session_agent::ManagerForkFlags::default());
+        assert!(!marker.exists(), "resolving the Manager agent started it");
+        assert_eq!(
+            settings.agent.expect("vacuity: the stand-in is found").agent,
+            AgentSoftware::Claude
+        );
+        let status = std::process::Command::new(&claude).status().expect("run the stand-in");
+        assert!(
+            status.success() && marker.exists(),
+            "vacuity: a start is recorded"
+        );
+    }
 
     /// [`manager_from_host_config`] over the host's layers, with the user
     /// layer at a file holding `user` (`$AH_HOME/config.toml`, which outranks

@@ -396,6 +396,13 @@ pub(crate) fn check_resume_cwd(
 ) -> Result<(), PullRpcError> {
     let executor = context.executor;
     (context.check_cwd)(&cwd.to_string_lossy())?;
+    // The resumed agent is started here directly, bound to no branch.
+    if crate::launch_copy::is_in_daemon_branch_view(cwd) {
+        return Err(refusal(
+            RESUME_SOURCE_UNUSABLE_CODE,
+            crate::launch_copy::branch_view_refusal(cwd).to_string(),
+        ));
+    }
     if !cwd.is_dir() {
         return Err(refusal(
             RESUME_SOURCE_UNUSABLE_CODE,
@@ -575,6 +582,25 @@ mod tests {
         let error =
             resume_agent_here(&context, request("goose", "go", "c", "s")).await.unwrap_err();
         assert!(error.message.contains("exec-test"), "{error:?}");
+    }
+
+    /// Neither an archived nor a native session is resumed in the daemon's
+    /// view of an interpose branch, which both check here.
+    #[test]
+    fn a_resume_in_the_daemons_branch_view_is_refused() {
+        let check_cwd = |_: &str| Ok(());
+        let runs_as_daemon = |_: &Path| Ok(true);
+        let context = context(&check_cwd, &runs_as_daemon);
+        let view = Path::new("/rt/branch-view/branches/7c0a");
+        let error = check_resume_cwd(&context, view, "session s", "name another")
+            .expect_err("the resume is refused");
+        assert_eq!(error.code, RESUME_SOURCE_UNUSABLE_CODE, "{error:?}");
+        assert!(
+            error.message.contains("keeps an interpose branch"),
+            "the refusal names the folder's branch: {error:?}"
+        );
+        let elsewhere = tempfile::tempdir().expect("an ordinary folder");
+        assert!(check_resume_cwd(&context, elsewhere.path(), "session s", "").is_ok());
     }
 
     /// A per-test log file under `target/test-logs/ah-cli`; its path is

@@ -474,10 +474,13 @@ impl crate::resume_machinery::ResumeLauncher for BridgeLauncher {
         &self,
         session_id: &str,
     ) -> RunningAgentResult<crate::dependencies::ResumeTaskReservation> {
-        self.controller
-            .reserve_resumed_task(session_id)
-            .await
-            .map_err(|error| RunningAgentError::Transport(error.to_string()))
+        self.controller.reserve_resumed_task(session_id).await.map_err(|error| {
+            // Refused before anything was launched or copied.
+            match error.downcast_ref::<crate::executor::SessionControlRefused>() {
+                Some(refused) => RunningAgentError::not_supported(refused.to_string()),
+                None => RunningAgentError::Transport(error.to_string()),
+            }
+        })
     }
 
     async fn launch(
@@ -1661,7 +1664,24 @@ impl RestSessionResumer {
         // Reserve before publishing a generation or mutating session status.
         // The production reservation spans the complete recipe and prevents a
         // duplicate request from creating a competing durable attempt marker.
-        let reservation = machinery.reserve(session_id).await?;
+        let reservation = match machinery.reserve(session_id).await {
+            // The session itself may not run again: no recipe of it is under
+            // way, so its status goes back to what it was.
+            Err(error @ RunningAgentError::NotSupported(_)) => {
+                let mut restored = internal;
+                restored.session.status = previous_status;
+                if let Err(restore) = self.session_store.update_session(session_id, &restored).await
+                {
+                    tracing::warn!(
+                        %session_id,
+                        %restore,
+                        "the status of a session whose resume was refused could not be restored"
+                    );
+                }
+                return Err(error);
+            }
+            reserved => reserved?,
+        };
         let resume_generation = match open_resume_generation(&history)? {
             Some(generation) => generation,
             None => {
@@ -3004,6 +3024,19 @@ pub async fn resume_session_continuation(
         )
         .await);
     }
+    if let Some(why) =
+        crate::handlers::tasks::sandbox_profile_problem(current.session.sandbox.as_ref())
+    {
+        return Err(ServerError::BadRequest(why));
+    }
+    // The relaunch runs under the stored sandbox: refused here, before the
+    // session is marked as resuming.
+    if let Some(why) = crate::handlers::tasks::path_lists_problem(
+        current.session.sandbox.as_ref(),
+        std::slice::from_ref(&current.session.agent),
+    ) {
+        return Err(ServerError::BadRequest(why));
+    }
     let org_id = current
         .session
         .org_id
@@ -3024,10 +3057,11 @@ pub async fn resume_session_continuation(
 
     // Drive the resume seam directly (no queued message): reconstruct history,
     // fork, adapter check, launch, and adopt under the same session id.
-    resumer
-        .resume(session_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to resume session: {e}")))?;
+    resumer.resume(session_id).await.map_err(|error| match error {
+        // The session may not run again: nothing was started.
+        RunningAgentError::NotSupported(reason) => ServerError::Conflict(reason),
+        error => ServerError::Internal(format!("failed to resume session: {error}")),
+    })?;
     Ok(true)
 }
 
@@ -6556,6 +6590,101 @@ mod tests {
         }
     }
 
+    /// A controller that lets no session run again.
+    struct RefusingController;
+
+    #[async_trait]
+    impl TaskController for RefusingController {
+        fn resume_materialization(&self) -> ResumeMaterialization {
+            ResumeMaterialization::LocalFilesystemFork
+        }
+
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn reserve_resumed_task(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<crate::dependencies::ResumeTaskReservation> {
+            Err(crate::executor::SessionControlRefused {
+                session_id: session_id.to_string(),
+                verb: "resumed",
+                reason: "it would leave out gamma".to_string(),
+            }
+            .into())
+        }
+    }
+
+    /// A relaunch the controller refuses for the session itself is
+    /// `NotSupported`, so its messages are rejected, not uncertain.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_refused_relaunch_is_not_a_transport_failure() {
+        match BridgeLauncher::new(Arc::new(RefusingController)).reserve("s-refused").await {
+            Ok(_) => panic!("the refused relaunch was reserved"),
+            Err(RunningAgentError::NotSupported(reason)) => {
+                assert!(reason.contains("it would leave out gamma"), "{reason}");
+            }
+            Err(other) => panic!("not the refusal: {other:?}"),
+        }
+    }
+
+    /// The status of a session whose relaunch is refused goes back to what it
+    /// was, and no resume of it is recorded.
+    ///
+    /// Falsifying mutation: returning the refusal without writing the status
+    /// back.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_refused_relaunch_leaves_the_status_as_it_was() {
+        let db = Arc::new(Database::open_in_memory().await.expect("a database"));
+        let store = Arc::new(DatabaseSessionStore::new(db));
+        let session_id = store
+            .create_session(&resume_test_request())
+            .await
+            .expect("create a session")
+            .pop()
+            .expect("its id");
+        let mut session =
+            store.get_session(&session_id).await.expect("read it").expect("the session");
+        session.session.status = SessionStatus::Stopped;
+        store.update_session(&session_id, &session).await.expect("stop it");
+
+        let resumed = resume_session_continuation(
+            store.clone(),
+            Some(Arc::new(RefusingController)),
+            &session_id,
+            SessionStatus::Stopped,
+        )
+        .await;
+        match resumed {
+            Ok(_) => panic!("the refused relaunch went ahead"),
+            Err(ServerError::Conflict(reason)) => {
+                assert!(reason.contains("it would leave out gamma"), "{reason}");
+            }
+            Err(other) => panic!("not the refusal: {other:?}"),
+        }
+        let status = store
+            .get_session(&session_id)
+            .await
+            .expect("read it")
+            .expect("the session")
+            .session
+            .status;
+        assert_eq!(
+            status,
+            SessionStatus::Stopped,
+            "the refused relaunch moved the session"
+        );
+        let events = store.get_session_events(&session_id).await.expect("its events");
+        assert_eq!(
+            open_resume_generation(&events).expect("its attempts"),
+            None,
+            "the refused relaunch was recorded as begun"
+        );
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn production_resume_launcher_hands_exact_config_to_runtime_controller() {
@@ -7066,6 +7195,95 @@ mod tests {
         );
         assert_eq!(history.iter().filter(|event| **event == first).count(), 1);
         assert_eq!(history.iter().filter(|event| **event == second).count(), 1);
+    }
+
+    /// A dormant session whose stored sandbox hides or overlays a place its
+    /// relaunch would not apply is not resumed: the refusal names the setting,
+    /// and the session keeps its status. Control: without the list the same
+    /// session is resumed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resume_whose_launch_would_not_apply_a_path_list_is_refused() {
+        for key in ["blacklist-paths", "overlay-paths", ""] {
+            let db = Arc::new(Database::open_in_memory().await.expect("open database"));
+            let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db));
+            let session_id = store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create session")
+                .pop()
+                .expect("session id");
+            let mut sandbox = serde_json::json!({ "mode": "dynamic" });
+            if !key.is_empty() {
+                sandbox[key] = serde_json::json!(["/srv/place"]);
+            }
+            let mut session = store.get_session(&session_id).await.unwrap().unwrap();
+            session.session.status = SessionStatus::Stopped;
+            session.session.sandbox = Some(serde_json::from_value(sandbox).expect("a sandbox"));
+            store.update_session(&session_id, &session).await.unwrap();
+
+            let resumed = resume_session_continuation(
+                store.clone(),
+                Some(Arc::new(DeliveryRecordingController::default()) as Arc<dyn TaskController>),
+                &session_id,
+                SessionStatus::Stopped,
+            )
+            .await;
+            if key.is_empty() {
+                assert!(matches!(resumed, Ok(true)), "the control: {resumed:?}");
+                continue;
+            }
+            assert!(
+                matches!(&resumed, Err(ServerError::BadRequest(why))
+                    if why.contains(&format!("sandbox.{key} names \"/srv/place\""))),
+                "{key}: the resume was not refused: {resumed:?}"
+            );
+            let after = store.get_session(&session_id).await.unwrap().unwrap();
+            assert_eq!(after.session.status, SessionStatus::Stopped, "{key}");
+        }
+    }
+
+    /// A session stored with a sandbox profile the server does not support is
+    /// not resumed: the refusal names the profile, and the session keeps its
+    /// status. Control: under `local` the same session is resumed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resume_under_an_unsupported_sandbox_profile_is_refused() {
+        for (name, supported) in [("default-tight", false), ("local", true)] {
+            let db = Arc::new(Database::open_in_memory().await.expect("open database"));
+            let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db));
+            let session_id = store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create session")
+                .pop()
+                .expect("session id");
+            let mut session = store.get_session(&session_id).await.unwrap().unwrap();
+            session.session.status = SessionStatus::Stopped;
+            session.session.sandbox = Some(
+                serde_json::from_value(serde_json::json!({ "profile": name })).expect("a sandbox"),
+            );
+            store.update_session(&session_id, &session).await.unwrap();
+
+            let resumed = resume_session_continuation(
+                store.clone(),
+                Some(Arc::new(DeliveryRecordingController::default()) as Arc<dyn TaskController>),
+                &session_id,
+                SessionStatus::Stopped,
+            )
+            .await;
+            if supported {
+                assert!(matches!(resumed, Ok(true)), "the control: {resumed:?}");
+                continue;
+            }
+            assert!(
+                matches!(&resumed, Err(ServerError::BadRequest(why))
+                    if why.contains(&format!("sandbox.profile {name:?} is not supported"))),
+                "the resume under the profile {name} was not refused: {resumed:?}"
+            );
+            let after = store.get_session(&session_id).await.unwrap().unwrap();
+            assert_eq!(after.session.status, SessionStatus::Stopped);
+        }
     }
 
     /// NI-OD5 review: a REST resume (`resume_session_continuation`) of a

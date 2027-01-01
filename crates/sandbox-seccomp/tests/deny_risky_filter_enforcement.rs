@@ -41,6 +41,14 @@
 //! the same way: it denies the same namespace calls, and `ptrace`, which the
 //! deny-risky program denies, stays allowed under it.
 //!
+//! The terminal rules hold under every program sandbox-core installs: the
+//! deny-risky one, the namespace-creation one and the terminal program
+//! ([`sandbox_seccomp::build_terminal_injection_seccomp_program`], on every
+//! other launch). Each is probed in-process, and with a real program
+//! (`fixtures/terminal_ioctl_probe.py`) and its child, through the 64-bit and,
+//! on x86_64, the i386 entry point; the same program run unfiltered is the
+//! control, in which no call answers the filter's `EPERM`.
+//!
 //! Each test writes its full output to a unique log under
 //! `target/test-logs/sandbox-seccomp/` and prints only the log path on
 //! failure.
@@ -121,6 +129,8 @@ enum Filter {
     DenyRisky,
     /// [`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`].
     NamespaceCreation,
+    /// [`sandbox_seccomp::build_terminal_injection_seccomp_program`].
+    TerminalInjection,
 }
 
 /// `struct clone_args` up to `CLONE_ARGS_SIZE_VER0` (64 bytes), declared here
@@ -184,11 +194,6 @@ fn ioctl_request(request: libc::Ioctl) -> u64 {
 /// Outcome of one probe: `0` when the call succeeded, otherwise its errno.
 type Outcome = i32;
 
-/// The deny-risky program, compiled to the instructions `prctl` installs.
-fn deny_risky_program() -> Vec<libc::sock_filter> {
-    filter_program(Filter::DenyRisky)
-}
-
 /// `filter`'s program, compiled to the instructions `prctl` installs.
 fn filter_program(filter: Filter) -> Vec<libc::sock_filter> {
     match filter {
@@ -196,6 +201,7 @@ fn filter_program(filter: Filter) -> Vec<libc::sock_filter> {
         Filter::NamespaceCreation => {
             sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
         }
+        Filter::TerminalInjection => sandbox_seccomp::build_terminal_injection_seccomp_program(),
     }
     .unwrap_or_else(|e| panic!("the {filter:?} program builds: {e}"))
     .instructions()
@@ -432,6 +438,30 @@ fn assert_outcomes_under(
 ) {
     let probes: Vec<Probe> = cases.iter().map(|(_, probe, _)| *probe).collect();
     let unfiltered = run_probes(None, setup, &probes);
+    // Under an inherited `ah` filter (inside an `ah` launch, which holds the
+    // terminal rules) the terminal requests already answer `EPERM`: nothing
+    // is proven here. Only terminal cases may be the reason; a namespace,
+    // socket or ptrace case that already answers as the filter would keeps
+    // the test red below (another
+    // runtime's seccomp profile is no reason to pass).
+    let already: Vec<&Probe> = cases
+        .iter()
+        .zip(&unfiltered)
+        .filter(|((_, _, expected), native)| expected.is_some_and(|errno| **native == errno))
+        .map(|((_, probe, _), _)| probe)
+        .collect();
+    if under_a_filter()
+        && !already.is_empty()
+        && already.iter().all(|probe| matches!(probe, Probe::Ioctl { .. }))
+    {
+        not_proven_here(
+            log,
+            "NOT PROVEN HERE: this test runs under an inherited seccomp filter (Seccomp: 2 in \
+             /proc/self/status) whose terminal rules already answer EPERM; run it outside any \
+             sandbox",
+        );
+        return;
+    }
     let filtered = run_probes(Some(filter), setup, &probes);
     log.note(format!("under the {filter:?} program"));
     let mut failures = Vec::new();
@@ -471,61 +501,91 @@ fn assert_outcomes_under(
     );
 }
 
+/// The terminal cases: `TIOCSTI` and `TIOCLINUX` denied with `EPERM` on the
+/// caller's own controlling terminal, also when the request carries bits
+/// above the 32 the kernel reads; `TIOCGWINSZ` allowed.
+fn terminal_cases() -> Vec<(&'static str, Probe, Option<Outcome>)> {
+    let tiocsti = ioctl_request(libc::TIOCSTI);
+    let tioclinux = ioctl_request(libc::TIOCLINUX);
+    // TIOCLINUX subcode 3 is TIOCL_PASTESEL, the paste of CVE-2023-28100.
+    let paste = ProbeArg::Byte(3);
+    vec![
+        (
+            "TIOCSTI",
+            Probe::Ioctl {
+                request: tiocsti,
+                arg: ProbeArg::Byte(b'x'),
+            },
+            Some(libc::EPERM),
+        ),
+        (
+            "TIOCSTI with an upper bit set",
+            Probe::Ioctl {
+                request: tiocsti | UPPER_BIT,
+                arg: ProbeArg::Byte(b'x'),
+            },
+            Some(libc::EPERM),
+        ),
+        (
+            "TIOCLINUX",
+            Probe::Ioctl {
+                request: tioclinux,
+                arg: paste,
+            },
+            Some(libc::EPERM),
+        ),
+        (
+            "TIOCLINUX with an upper bit set",
+            Probe::Ioctl {
+                request: tioclinux | UPPER_BIT,
+                arg: paste,
+            },
+            Some(libc::EPERM),
+        ),
+        (
+            "TIOCGWINSZ (allowed)",
+            Probe::Ioctl {
+                request: ioctl_request(libc::TIOCGWINSZ),
+                arg: ProbeArg::WinSize,
+            },
+            None,
+        ),
+    ]
+}
+
 /// `TIOCSTI` and `TIOCLINUX` are denied with `EPERM` on the caller's own
 /// controlling terminal, also when the request carries bits above the 32
 /// the kernel reads; ordinary terminal ioctls keep working.
 #[test]
 fn deny_risky_filter_blocks_terminal_input_injection() {
     let mut log = TestLog::new("deny_risky_filter_blocks_terminal_input_injection");
-    let tiocsti = ioctl_request(libc::TIOCSTI);
-    let tioclinux = ioctl_request(libc::TIOCLINUX);
-    // TIOCLINUX subcode 3 is TIOCL_PASTESEL, the paste of CVE-2023-28100.
-    let paste = ProbeArg::Byte(3);
-    assert_filtered_outcomes(
+    assert_filtered_outcomes(&mut log, ChildSetup::Plain, &terminal_cases());
+}
+
+/// The namespace-creation program holds the terminal rules: a sandbox with
+/// `containers = false` cannot inject terminal input either.
+#[test]
+fn namespace_creation_filter_blocks_terminal_input_injection() {
+    let mut log = TestLog::new("namespace_creation_filter_blocks_terminal_input_injection");
+    assert_outcomes_under(
         &mut log,
+        Filter::NamespaceCreation,
         ChildSetup::Plain,
-        &[
-            (
-                "TIOCSTI",
-                Probe::Ioctl {
-                    request: tiocsti,
-                    arg: ProbeArg::Byte(b'x'),
-                },
-                Some(libc::EPERM),
-            ),
-            (
-                "TIOCSTI with an upper bit set",
-                Probe::Ioctl {
-                    request: tiocsti | UPPER_BIT,
-                    arg: ProbeArg::Byte(b'x'),
-                },
-                Some(libc::EPERM),
-            ),
-            (
-                "TIOCLINUX",
-                Probe::Ioctl {
-                    request: tioclinux,
-                    arg: paste,
-                },
-                Some(libc::EPERM),
-            ),
-            (
-                "TIOCLINUX with an upper bit set",
-                Probe::Ioctl {
-                    request: tioclinux | UPPER_BIT,
-                    arg: paste,
-                },
-                Some(libc::EPERM),
-            ),
-            (
-                "TIOCGWINSZ (allowed)",
-                Probe::Ioctl {
-                    request: ioctl_request(libc::TIOCGWINSZ),
-                    arg: ProbeArg::WinSize,
-                },
-                None,
-            ),
-        ],
+        &terminal_cases(),
+    );
+}
+
+/// The terminal program, which every launch without one of the two other
+/// programs installs (a sandbox with `containers = true`), holds the
+/// terminal rules.
+#[test]
+fn terminal_filter_blocks_terminal_input_injection() {
+    let mut log = TestLog::new("terminal_filter_blocks_terminal_input_injection");
+    assert_outcomes_under(
+        &mut log,
+        Filter::TerminalInjection,
+        ChildSetup::Plain,
+        &terminal_cases(),
     );
 }
 
@@ -816,6 +876,23 @@ fn run_program(
     argv: &[std::ffi::CString],
     extra_env: &[(&str, &str)],
 ) -> String {
+    run_program_under(
+        log,
+        label,
+        filtered.then_some(Filter::DenyRisky),
+        argv,
+        extra_env,
+    )
+}
+
+/// [`run_program`] under `filter`, or unfiltered for `None`.
+fn run_program_under(
+    log: &mut TestLog,
+    label: &str,
+    filter: Option<Filter>,
+    argv: &[std::ffi::CString],
+    extra_env: &[(&str, &str)],
+) -> String {
     use std::ffi::CString;
 
     // Everything that allocates happens here, before forking: the child of a
@@ -830,11 +907,12 @@ fn run_program(
     let mut envp: Vec<*const libc::c_char> = env_owned.iter().map(|e| e.as_ptr()).collect();
     envp.push(std::ptr::null());
 
-    let program = deny_risky_program();
+    let program = filter_program(filter.unwrap_or(Filter::DenyRisky));
     let fprog = libc::sock_fprog {
         len: u16::try_from(program.len()).expect("program length fits"),
         filter: program.as_ptr().cast_mut(),
     };
+    let filtered = filter.is_some();
     let stderr = log.file.try_clone().expect("clone log descriptor");
 
     let mut pipe_fds = [0; 2];
@@ -877,7 +955,7 @@ fn run_program(
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     log.note(format!(
         "{label} ({}), wait status {status:#x}:\n{stdout}",
-        if filtered { "filtered" } else { "unfiltered" }
+        filter.map_or_else(|| "unfiltered".to_string(), |f| format!("{f:?} program"))
     ));
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
@@ -901,6 +979,222 @@ fn assert_reported(log: &TestLog, label: &str, stdout: &str, lines: &[&str]) {
             log.hint()
         );
     }
+}
+
+/// The probe shared with the sandbox-core and ah-cli launch tests; see its
+/// docstring.
+const TERMINAL_IOCTL_PROBE: &str = include_str!("fixtures/terminal_ioctl_probe.py");
+
+/// What [`TERMINAL_IOCTL_PROBE`] reports, label by label: the line for each
+/// call of the probe and of its child.
+fn probe_report(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim_end().split_once('='))
+        .map(|(label, outcome)| (label.to_string(), outcome.to_string()))
+        .collect()
+}
+
+/// The calls of [`TERMINAL_IOCTL_PROBE`] that the terminal rules refuse,
+/// through the 64-bit entry point, for the probe and its child.
+const REFUSED_64_BIT: &[&str] = &[
+    "tiocsti",
+    "tiocsti_high",
+    "tioclinux",
+    "tioclinux_high",
+    "child_tiocsti",
+    "child_tiocsti_high",
+    "child_tioclinux",
+    "child_tioclinux_high",
+];
+
+/// The same requests through the i386 and x32 entry points (x86_64 only).
+const REFUSED_32_BIT: &[&str] = &[
+    "i386_tiocsti",
+    "i386_tioclinux",
+    "x32_tiocsti",
+    "x32_tioclinux",
+    "child_i386_tiocsti",
+    "child_i386_tioclinux",
+    "child_x32_tiocsti",
+    "child_x32_tioclinux",
+];
+
+/// Ordinary calls through the i386 and x32 entry points (x86_64 only): under
+/// the terminal program, which holds those architectures, they get the same
+/// answer as unfiltered (`x32_getpid` is `ENOSYS` on a kernel without the
+/// x32 ABI); the other two programs hold the native architecture alone and
+/// kill them.
+const ORDINARY_32_BIT: &[&str] = &[
+    "i386_getpid",
+    "x32_getpid",
+    "child_i386_getpid",
+    "child_x32_getpid",
+];
+
+/// Why the unfiltered control cannot tell the filter's refusal apart, when
+/// that is because this test process already runs under a seccomp filter
+/// (inside an `ah` launch every process has the terminal rules, so the
+/// control answers `EPERM` itself). `None` when the control is usable or
+/// unusable for another reason, which the test reports.
+fn inherited_filter(control: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let refused_already = ["tiocsti", "tioclinux"]
+        .iter()
+        .any(|label| control.get(*label).map(String::as_str) == Some("EPERM"));
+    (refused_already && under_a_filter()).then(|| {
+        "NOT PROVEN HERE: this test runs under an inherited seccomp filter (Seccomp: 2 in \
+         /proc/self/status), so its unfiltered control already answers EPERM; run it outside \
+         any sandbox"
+            .to_string()
+    })
+}
+
+/// Whether this test process already runs under a seccomp filter
+/// (`Seccomp: 2` in `/proc/self/status`).
+fn under_a_filter() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|line| line.strip_prefix("Seccomp:")).map(str::trim) == Some("2")
+}
+
+/// A test that cannot prove its point here ends without failing, and says so
+/// in its log and on stderr (this crate has no skip tracker).
+fn not_proven_here(log: &mut TestLog, reason: &str) {
+    log.note(reason);
+    let _ = writeln!(std::io::stderr().lock(), "{reason}");
+}
+
+/// Whether a 32-bit call's outcome under `filter` is a refusal: the filter's
+/// `EPERM`; under a native-only program also the kill by `SIGSYS`
+/// (libseccomp's bad-architecture action).
+fn refused_32_bit(filter: Filter, outcome: &str) -> bool {
+    outcome == "EPERM" || (filter != Filter::TerminalInjection && outcome == "killed-SIGSYS")
+}
+
+/// A real program and its child cannot inject terminal input under any of
+/// the three programs sandbox-core installs, through the 64-bit entry point
+/// (the request with its upper half set included) or the i386 and x32 ones,
+/// while `TIOCGWINSZ` keeps working; under the terminal program, which holds
+/// the 32-bit architectures, the 32-bit requests answer `EPERM` and an
+/// ordinary 32-bit call gets its unfiltered answer instead of being killed.
+/// Control: the same program unfiltered gets no `EPERM` and is not killed,
+/// so neither a kernel that refuses `TIOCSTI` by itself
+/// (`dev.tty.legacy_tiocsti` = 0 answers `EIO`) nor one that cannot make the
+/// call makes this pass. The 32-bit calls are named not proven where the
+/// machine is not x86_64 (on aarch64, 32-bit ARM).
+#[test]
+fn every_program_refuses_a_real_programs_terminal_calls_and_its_childs() {
+    let mut log =
+        TestLog::new("every_program_refuses_a_real_programs_terminal_calls_and_its_childs");
+    let argv = [
+        required_host_tool(&log, "python3"),
+        std::ffi::CString::new("-c").unwrap(),
+        std::ffi::CString::new(TERMINAL_IOCTL_PROBE).expect("probe has no NUL"),
+    ];
+    let i386 = cfg!(target_arch = "x86_64");
+    if !i386 {
+        log.note("NOT PROVEN HERE: the 32-bit entry points (not an x86_64 machine)");
+    }
+
+    let unfiltered = probe_report(&run_program_under(
+        &mut log,
+        "terminal probe",
+        None,
+        &argv,
+        &[],
+    ));
+    if let Some(reason) = inherited_filter(&unfiltered) {
+        not_proven_here(&mut log, &reason);
+        return;
+    }
+    // The i386 calls only where the kernel makes them (ia32 emulation): the
+    // unfiltered i386 `getpid` answered. x32 is always probed: the filter
+    // answers before the kernel, which without the x32 ABI says ENOSYS.
+    let i386_here = i386 && unfiltered.get("i386_getpid").map(String::as_str) == Some("ok");
+    if i386 && !i386_here {
+        log.note("NOT PROVEN HERE: the i386 entry point (this kernel has no ia32 emulation)");
+    }
+    let keep = |label: &&str| i386 && (i386_here || !label.contains("i386"));
+    let refused_32_labels: Vec<&str> = REFUSED_32_BIT.iter().copied().filter(keep).collect();
+    let ordinary_32_labels: Vec<&str> = ORDINARY_32_BIT.iter().copied().filter(keep).collect();
+    let mut failures = Vec::new();
+    for label in REFUSED_64_BIT.iter().chain(&refused_32_labels) {
+        match unfiltered.get(*label).map(String::as_str) {
+            None => failures.push(format!("unfiltered: no {label} line")),
+            Some(outcome) if outcome == "EPERM" || outcome.starts_with("killed-") => {
+                failures.push(format!(
+                    "unfiltered: {label}={outcome}, so the filter's refusal cannot be told apart"
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    for label in ["winsize", "child_winsize"] {
+        if unfiltered.get(label).map(String::as_str) != Some("ok") {
+            failures.push(format!("unfiltered: {label} is not ok"));
+        }
+    }
+    if i386 {
+        for label in &ordinary_32_labels {
+            match unfiltered.get(*label).map(String::as_str) {
+                None => failures.push(format!("unfiltered: no {label} line")),
+                Some(outcome) if outcome == "EPERM" || outcome.starts_with("killed-") => failures
+                    .push(format!(
+                        "unfiltered: {label}={outcome}, not an ordinary answer"
+                    )),
+                Some(_) => {}
+            }
+        }
+    }
+
+    for filter in [
+        Filter::DenyRisky,
+        Filter::NamespaceCreation,
+        Filter::TerminalInjection,
+    ] {
+        let filtered = probe_report(&run_program_under(
+            &mut log,
+            "terminal probe",
+            Some(filter),
+            &argv,
+            &[],
+        ));
+        for label in REFUSED_64_BIT {
+            let outcome = filtered.get(*label).map(String::as_str);
+            if outcome != Some("EPERM") {
+                failures.push(format!("{filter:?}: {label}={outcome:?}, not EPERM"));
+            }
+        }
+        if i386 {
+            for label in &refused_32_labels {
+                let outcome = filtered.get(*label).map(String::as_str);
+                if !outcome.is_some_and(|o| refused_32_bit(filter, o)) {
+                    failures.push(format!("{filter:?}: {label}={outcome:?}, not refused"));
+                }
+            }
+            if filter == Filter::TerminalInjection {
+                for label in &ordinary_32_labels {
+                    let (got, before) = (filtered.get(*label), unfiltered.get(*label));
+                    if got != before {
+                        failures.push(format!(
+                            "{filter:?}: {label}={got:?}, unfiltered {before:?}: an ordinary \
+                             32-bit call must get the same answer"
+                        ));
+                    }
+                }
+            }
+        }
+        for label in ["winsize", "child_winsize"] {
+            if filtered.get(label).map(String::as_str) != Some("ok") {
+                failures.push(format!("{filter:?}: {label} is not ok"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{}; {}",
+        failures.join("; "),
+        log.hint()
+    );
 }
 
 /// Under the filter, a real program's namespace creation through `clone` and

@@ -1684,6 +1684,9 @@ def run_custom_script(
         cache_dir = _bench_cache_dir(work_dir, project_name=repo_dir.name)
         cache_dir.mkdir(parents=True, exist_ok=True)
         cmd += ["--overlay", str(cache_dir)]
+        if platform.system() == "Linux":
+            # Only the static mode of the Linux sandbox applies an overlay.
+            cmd += ["--mode", "static"]
 
     cmd += ["--"]
     cmd += ["bash", str(script_abs)]

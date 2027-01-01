@@ -2466,3 +2466,58 @@ fn an_untrusted_profile_passes_the_trusted_override_policy_on() {
         resolve(&select("own"), vec![own, theirs]).expect_err("and that of the user's own");
     assert_eq!(widened_keys(errors), ["sandbox-profiles.own.overrides"]);
 }
+
+/// Keys the sandbox resolution reads, as wholes and in part.
+const READ: &[&str] = &[
+    "sandbox",
+    "sandbox.debug",
+    "sandbox.limits.pids-max",
+    "sandbox-profiles",
+    "sandbox-profiles.team.network",
+    "sandbox-profile",
+];
+
+/// Keys it does not read, those that only look alike included.
+const NOT_READ: &[&str] = &[
+    "editor",
+    "sudo",
+    "sandbox.sudo",
+    "sandboxes",
+    "network.sandbox",
+];
+
+/// A pin counts on a key the resolution reads, below one and on the whole
+/// table.
+#[test]
+fn only_a_pin_on_what_the_resolution_reads_counts() {
+    for (keys, counts) in [(READ, true), (NOT_READ, false)] {
+        for key in keys {
+            let pin = BindingSource::Pin { key: (*key).into() };
+            assert_eq!(pin.counts(), counts, "a pin on {key}");
+        }
+    }
+}
+
+/// An administrator's layer counts when one of its keys is read.
+#[test]
+fn only_a_layer_that_sets_what_the_resolution_reads_counts() {
+    let layer = |keys: &[&str]| BindingSource::Administrator {
+        scope: "managed".into(),
+        origin: None,
+        keys: keys.iter().map(ToString::to_string).collect(),
+    };
+    assert!(!layer(NOT_READ).counts(), "a layer without such a key");
+    for key in READ {
+        assert!(layer(&["editor", key]).counts(), "a layer that sets {key}");
+    }
+}
+
+/// What a source that could not be read is about is unknown.
+#[test]
+fn an_unreadable_source_always_counts() {
+    let source = BindingSource::Unreadable {
+        scope: "user".into(),
+        origin: "config.toml".into(),
+    };
+    assert!(source.counts(), "an unreadable source counts");
+}

@@ -26,6 +26,9 @@
 //!   although the check before provisioning assumed it would not (the
 //!   starting point resolved differently in between), provisioning refuses
 //!   the launch before the launcher runs.
+//! - `a_path_list_is_refused_a_delegated_vm_launch_before_the_launcher_runs`:
+//!   that guest is handed no sandbox settings either, so a task that hides or
+//!   overlays a place is refused there by the setting's name.
 //!
 //! # Mocks
 //!
@@ -81,7 +84,8 @@ const REPO_URL: &str = "https://example.test/m7f-s2-image-handoff.git";
 const COMMIT: &str = "m7f-s2-image-handoff-commit";
 
 /// A connector manifest declaring `patterns` (none, or department patterns
-/// the registry knows), read-only, with no MCP server or credential.
+/// the registry knows), read-only, with no MCP server or credential, recorded as
+/// signed by a known publisher: a server starts no task with another.
 fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
     let dir = store.join(name);
     std::fs::create_dir_all(&dir).expect("create the connector directory");
@@ -105,6 +109,16 @@ fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
         format!("---\nname: {name}\n---\n# {name}\n"),
     )
     .expect("write the connector skill");
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)
+    .expect("the record of a signed install");
 }
 
 /// The cloud VM image stand-in (see the header's "Mocks").
@@ -268,11 +282,25 @@ async fn start(
     starting_point: &str,
     connector: &str,
 ) -> Started {
+    start_request(
+        db,
+        launcher,
+        &image_task(workspace, starting_point, connector),
+    )
+    .await
+}
+
+/// [`start`] for the task `request`.
+async fn start_request(
+    db: &Arc<Database>,
+    launcher: Arc<RecordingImageLauncher>,
+    request: &CreateTaskRequest,
+) -> Started {
     let sessions = Arc::new(DatabaseSessionStore::new(Arc::clone(db)));
     let executor = TaskExecutor::new(Arc::clone(db), Arc::clone(&sessions), None)
         .with_provider_native_image_launcher(launcher);
     let session_id = sessions
-        .create_session(&image_task(workspace, starting_point, connector))
+        .create_session(request)
         .await
         .expect("create the session")
         .pop()
@@ -397,6 +425,61 @@ fn a_pattern_declaring_connector_is_refused_a_delegated_vm_launch_before_the_lau
             1,
             "a connector without patterns reaches the image launcher"
         );
+    });
+}
+
+/// The launch request of a cloud VM image carries no sandbox settings, so a
+/// task whose sandbox hides or overlays a place is refused by the setting's
+/// name, in the static mode too, before the launcher runs. Control: the same
+/// task without the list reaches the launcher.
+#[test]
+fn a_path_list_is_refused_a_delegated_vm_launch_before_the_launcher_runs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    install_connector(&home.join("extensions"), "ledger-plain", &[]);
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    with_store(&home, async {
+        let mut log = failure_log::FailureLog::new(
+            "connector_shield_image_handoff",
+            "a_path_list_is_refused_a_delegated_vm_launch_before_the_launcher_runs",
+        );
+        let db = Arc::new(Database::open_in_memory().await.expect("database"));
+        let image = record_cloud_image(&db).await;
+        for key in ["blacklist-paths", "overlay-paths", ""] {
+            let mut sandbox = serde_json::json!({ "mode": "static" });
+            if !key.is_empty() {
+                sandbox[key] = serde_json::json!(["/srv/place"]);
+            }
+            let mut request = image_task(&workspace, &image, "ledger-plain");
+            request.sandbox = Some(serde_json::from_value(sandbox).expect("a sandbox"));
+            let launcher = RecordingImageLauncher::new(0);
+            let started = start_request(&db, Arc::clone(&launcher), &request).await;
+            log.record(format_args!(
+                "{key:?}: {:?} {:?} {:?}",
+                started.outcome, started.status, started.errors
+            ));
+            let refused = !key.is_empty();
+            let why = started.outcome.err().unwrap_or_default();
+            assert_eq!(
+                why.contains(&format!("sandbox.{key} names \"/srv/place\"")),
+                refused,
+                "{key:?} on a cloud VM image: {why:?}"
+            );
+            assert_eq!(
+                launcher.launched.load(Ordering::SeqCst),
+                usize::from(!refused),
+                "{key:?}: only the task without a list reaches the launcher"
+            );
+            if refused {
+                assert_eq!(started.status, SessionStatus::Failed, "{key}");
+                assert!(
+                    started.errors.iter().any(|error| error.contains(key)),
+                    "{key}: the session's own record says why: {:?}",
+                    started.errors
+                );
+            }
+        }
     });
 }
 

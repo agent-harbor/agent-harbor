@@ -1737,11 +1737,14 @@ impl SandboxRunArgs {
             &[ah_domain_types::sandbox::SandboxKind::Local],
             "ah sandbox runs only the local kind until SBP-M11",
         )?;
-        crate::sandbox_selection::admit_sandbox(
+        let launch_path = crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox;
+        let admitted = crate::sandbox_selection::admit_sandbox(
             &resolved.spec,
-            &crate::sandbox_selection::sensitive_data_paths(),
-            crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox,
-        )
+            &resolved.own_state,
+            launch_path,
+        )?;
+        crate::sandbox_selection::refuse_unapplied_path_lists(resolved, launch_path)?;
+        Ok(admitted)
     }
 
     /// Execute the sandbox run command with merged configuration.
@@ -1800,6 +1803,25 @@ impl SandboxRunArgs {
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        // On Windows the workspace provider applies the hidden and overlaid
+        // places, and only AgentHarborFS does: the same rule as in the
+        // admission above, now with the provider this launch names.
+        #[cfg(target_os = "windows")]
+        if let Some((key, why)) = ah_config_types::sandbox::path_lists_refusal(
+            ah_config_types::sandbox::PathListLauncher::WindowsAgentHarborFs(matches!(
+                fs_snapshots,
+                FsSnapshotsType::AgentHarborFs
+                    | FsSnapshotsType::AgentHarborFsFuse
+                    | FsSnapshotsType::AgentHarborFsInterpose
+            )),
+            &effective_config.blacklist_paths,
+            &effective_config.overlay_paths,
+        ) {
+            return Err(
+                crate::sandbox_selection::conflicting_settings(&resolved.spec, key, why).into(),
+            );
+        }
 
         // A nested sandbox starts by creating a user namespace, which
         // `containers = false` denies the workload (Local-Sandboxing-on-Linux
@@ -2150,8 +2172,14 @@ impl SandboxRunArgs {
             // A link in a credential folder is refused for its name too.
             let links: Vec<PathBuf> =
                 granted_paths.links().iter().map(|(name, _)| name.to_path_buf()).collect();
-            crate::credentials::sandbox_hiding::launch_places::refuse_credential_folders(
-                &[],
+            // `/` is refused by the name it was given, not by the one it led to.
+            use crate::credentials::sandbox_hiding::launch_places;
+            launch_places::refuse_whole_tree(&launch_path, &links)?;
+            launch_places::refuse_credential_folders(&[], &links)?;
+            launch_places::refuse_grants_that_the_command_hides(
+                &launch_path,
+                native_source.as_deref().unwrap_or(&workspace_path),
+                &effective_config,
                 &links,
             )?;
         }
@@ -2163,6 +2191,16 @@ impl SandboxRunArgs {
             &self.overrides.paths_named_by_the_user(),
             fs_snapshots,
         )?;
+        // Off Linux no mount shows a named interpose branch, so without the
+        // library the command is refused before the branch is made. (Windows
+        // decides below: its device map can show one.)
+        if cfg!(target_os = "macos") {
+            crate::launch_copy::refuse_without_library(
+                fs_snapshots != FsSnapshotsType::AgentHarborFsInterpose,
+                find_agentharborfs_interpose_shim().as_deref(),
+                &workspace_path,
+            )?;
+        }
         let prepared = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
@@ -2360,6 +2398,30 @@ impl SandboxRunArgs {
                 env_vars.push(("AH_FS_SNAPSHOTS_DAEMON_SOCKET".to_string(), socket));
             }
         }
+
+        // On macOS no mount shows an interpose branch (an FSKit branch is one),
+        // so the command needs the library, and is bound with it below under
+        // the selector that names interpose, whatever chose the transport.
+        // Linux decides below, where the branch view is bound.
+        #[cfg(target_os = "macos")]
+        let fs_snapshots = {
+            let transport = (provider_kind == SnapshotProviderKind::AgentHarborFs).then(|| {
+                crate::run_sessions::agentharborfs_transport(
+                    fs_snapshots,
+                    &cleanup_token,
+                    std::env::consts::OS,
+                )
+            });
+            if let Err(error) = crate::launch_copy::refuse_without_library(
+                transport != Some("interpose"),
+                find_agentharborfs_interpose_shim().as_deref(),
+                &workspace_path,
+            ) {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(Err(error), cleanup);
+            }
+            crate::launch_copy::selector_made_through(fs_snapshots, transport)
+        };
 
         // When using agentharborfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
@@ -2618,6 +2680,24 @@ impl SandboxRunArgs {
                         None,
                     )
                 };
+            // The branch view bound over the workspace keeps the command's
+            // writes in the branch with or without the interpose library. An
+            // interpose session without that bind has only the library.
+            let library_only = provider_kind == SnapshotProviderKind::AgentHarborFs
+                && agentharborfs_overlay_config.is_none()
+                && crate::run_sessions::agentharborfs_transport(
+                    fs_snapshots,
+                    &cleanup_token,
+                    std::env::consts::OS,
+                ) == "interpose";
+            if let Err(error) = crate::launch_copy::refuse_without_library(
+                !library_only,
+                find_agentharborfs_interpose_shim().as_deref(),
+                &workspace_path,
+            ) {
+                let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                return combine_sandbox_execution_and_workspace_cleanup(Err(error), cleanup);
+            }
             // The repository root this launch itself grants for its working
             // directory in place (`live_git_binds`), named to the sandbox:
             // inside a copy it counts as the session's own only as sandbox-core
@@ -5767,6 +5847,21 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     create_sandbox_beside_state_root(args, None)
 }
 
+/// Say on standard error that the named `overlay` is left out because a link
+/// leads it into `hidden`: the "CLI user interface output" escape hatch of
+/// `specs/Logging-Guidelines.md`.
+#[cfg(target_os = "linux")]
+fn say_an_overlay_is_left_out(overlay: &Path, hidden: &Path) {
+    let notice = format!(
+        "warning: the overlay {} is left out: it leads into {}, which this sandbox hides. \
+         `--mount-rw` shows it, writable.\n",
+        overlay.display(),
+        hidden.display()
+    );
+    // A closed standard error does not end the launch.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), notice.as_bytes());
+}
+
 /// [`create_sandbox`] for a launcher whose environment no longer names
 /// `agent_harbor_state_root`, the managed state root of its launch.
 #[cfg(target_os = "linux")]
@@ -5872,7 +5967,7 @@ fn create_sandbox_beside_state_root(
     // runtime starts with (Local-Sandboxing-on-Linux §9), on every launch
     // path built here. The mechanism is sandbox-core's namespace-creation
     // seccomp filter: the session sandbox's deny-risky filter's namespace
-    // rules alone, installed on the workload right before its `execve`, so
+    // and terminal rules, installed on the workload right before its `execve`, so
     // the sandbox's own setup still creates its namespaces. The whole
     // deny-risky filter would also deny `ptrace` (which `debug = true`
     // grants), `mount`, `io_uring`, `keyctl` and socket families that
@@ -5880,8 +5975,9 @@ fn create_sandbox_beside_state_root(
     // sandbox's user namespace was the alternative; it leaves `unshare` of
     // the other namespace types to the missing capabilities instead of
     // denying it, and fails with `ENOSPC` rather than `EPERM`. With
-    // `containers = true` nothing is installed and a rootless runtime
-    // creates its user namespace as on the host (§23).
+    // `containers = true` only the terminal rules are installed, as on every
+    // launch (§10), and a rootless runtime creates its user namespace as on
+    // the host (§23).
     sandbox = sandbox.with_namespace_creation_denied(!args.allow_containers);
 
     if args.allow_containers || args.allow_kvm {
@@ -5917,6 +6013,14 @@ fn create_sandbox_beside_state_root(
     }
 
     for path in args.overlay {
+        // The sandbox itself would leave it out too, with a line in the log.
+        let hidden = [args.blacklist, args.data_source_hidden]
+            .into_iter()
+            .find_map(|hidden| sandbox_core::process::led_into(path, hidden));
+        if let Some(hidden) = hidden.filter(|_| args.static_mode) {
+            say_an_overlay_is_left_out(path, hidden);
+            continue;
+        }
         fs_config.overlay_paths.push(path.to_string_lossy().to_string());
     }
 
@@ -5931,6 +6035,12 @@ fn create_sandbox_beside_state_root(
         .iter()
         .chain(args.host_view_hidden)
         .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let host_view_alone = args
+        .host_view_hidden
+        .iter()
+        .filter(|path| !args.data_source_hidden.contains(path))
+        .cloned()
         .collect();
     for path in args.data_source_read_only {
         let path = path.to_string_lossy().to_string();
@@ -5968,6 +6078,20 @@ fn create_sandbox_beside_state_root(
                 &daemon_dir,
                 |k| std::env::var(k).ok(),
             ) {
+                // A cover carries these binds too, so one in a hidden place, or
+                // outside the host view, is not shared: nobody named it.
+                if crate::credentials::sandbox_hiding::tool_cache_is_hidden(
+                    &dir,
+                    &[
+                        args.data_source_hidden,
+                        args.host_view_hidden,
+                        args.blacklist,
+                    ],
+                    args.agent_harbor_daemon_dir,
+                    agent_harbor_state_root,
+                ) {
+                    continue;
+                }
                 let dir_str = dir.to_string_lossy().to_string();
                 if !fs_config.bind_mounts.iter().any(|(_, target)| *target == dir_str) {
                     fs_config.bind_mounts.push((dir_str.clone(), dir_str));
@@ -6024,13 +6148,14 @@ fn create_sandbox_beside_state_root(
                 sandbox_core::policy::default_tool_cache_dirs(&home, |k| std::env::var(k).ok())
             {
                 // The sandbox carries its overlays through what it hides, so a
-                // cache folder in a hidden place gets none. The launched
+                // cache folder in a hidden place gets none, nor does one in a
+                // folder that the person hid: nobody named it. The launched
                 // agent's own home needs none: it is a writable mount. An
                 // overlay around a hidden place is mounted before the place is
                 // covered, so it may stay.
                 if crate::credentials::sandbox_hiding::tool_cache_is_hidden(
                     &dir,
-                    &[args.data_source_hidden],
+                    &[args.data_source_hidden, args.blacklist],
                     args.agent_harbor_daemon_dir,
                     agent_harbor_state_root,
                 ) {
@@ -6046,6 +6171,7 @@ fn create_sandbox_beside_state_root(
 
     sandbox = sandbox
         .with_filesystem(fs_config)
+        .with_host_view_hidden(host_view_alone)
         .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)

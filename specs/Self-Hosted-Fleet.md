@@ -1997,7 +1997,10 @@ server starts, like its own secrets, and handed only to a launch that shields se
 answers `shield`, and the values go on the same one-shot descriptor as the passphrase and the token.
 Before 2026-11-17 they stayed in the server's environment for `ah`, so every child inherited them: the
 plugin host, the server's Git and the tools it runs, found by an end-to-end dispatch test's exec trace. A person running `ah agent start` with them in their
-own environment is unchanged: `ah` reads its environment first, then what it was handed.
+own environment is unchanged: `ah` reads its environment first, then what it was handed. A launch that
+runs itself again (in a control group of its own, in the view of its branch, or on the next account)
+hands the second run everything it was handed and the shield's variables it took out of its own
+environment, on a descriptor of the same kind and never in the second run's environment.
 
 Left to the child by name, because `ah` needs it and it opens nothing of the server's:
 `AH_CHAT_HISTORY_KEY_FILE` (a path: `ah` hides it from the sandbox). However the shield's values reach

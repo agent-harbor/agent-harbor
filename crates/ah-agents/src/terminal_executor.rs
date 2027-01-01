@@ -188,6 +188,16 @@ fn terminal_command_argv(command: &str, args: &[String]) -> (String, Vec<String>
     }
 }
 
+/// Why a terminal command cannot get the sandbox its configuration asks for:
+/// on the platform `os`, or because it runs on a `remote` host. `None` where
+/// `ah sandbox` wraps it.
+fn terminal_sandbox_unavailable(os: &str, remote: bool) -> Option<String> {
+    if remote {
+        return Some("a command on a remote host runs outside this host's sandbox".into());
+    }
+    (os != "linux").then(|| format!("terminal commands cannot be confined on {os} yet"))
+}
+
 /// Configuration for the terminal command executor.
 #[derive(Debug, Clone)]
 pub struct TerminalExecConfig {
@@ -196,7 +206,8 @@ pub struct TerminalExecConfig {
     pub session_socket_dir: PathBuf,
 
     /// Sandbox configuration (None = no sandbox enforcement).
-    /// When provided, terminal commands are executed with the specified sandbox constraints.
+    /// When provided, terminal commands are executed with the specified sandbox constraints,
+    /// and refused where that is not possible (any platform but Linux, a remote host).
     pub sandbox_config: Option<SandboxConfig>,
 
     /// Default working directory for terminal commands.
@@ -635,8 +646,7 @@ impl TerminalCommandExecutor {
     /// This approach ensures proper namespace isolation while maintaining PTY support
     /// through PassthroughRecorder.
     ///
-    /// On non-Linux platforms or when sandbox_config is None, returns the original
-    /// command and arguments unchanged.
+    /// When sandbox_config is None, returns the original command and arguments unchanged.
     ///
     /// # Arguments
     ///
@@ -759,10 +769,8 @@ impl TerminalCommandExecutor {
         (ah_binary, sandbox_args)
     }
 
-    /// Non-Linux fallback: returns original command unchanged.
-    ///
-    /// Sandbox enforcement is not yet supported on non-Linux platforms.
-    /// When sandbox_config is provided, a warning is logged.
+    /// Returns the original command unchanged: [`Self::create_terminal`] has
+    /// refused one that asks for a sandbox, which only Linux applies.
     #[cfg(not(target_os = "linux"))]
     fn build_sandboxed_command(
         &self,
@@ -770,13 +778,6 @@ impl TerminalCommandExecutor {
         args: &[String],
         _cwd: Option<&Path>,
     ) -> (String, Vec<String>) {
-        if self.config.sandbox_config.is_some() {
-            warn!(
-                command = %command,
-                "Sandbox configuration provided but sandboxing is not supported on this platform. \
-                 Command will execute without sandbox enforcement."
-            );
-        }
         (command.to_string(), args.to_vec())
     }
 
@@ -819,6 +820,7 @@ impl TerminalCommandExecutor {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The configuration asks for a sandbox that cannot be applied here
     /// - The session socket directory doesn't exist and can't be created
     /// - The PassthroughRecorder fails to start
     /// - The session socket file can't be created
@@ -857,6 +859,16 @@ impl TerminalCommandExecutor {
         // no redirect has been set the resolution falls back to the env var, so
         // the historical behavior is preserved byte-for-byte.
         let remote_cmd_socket: Option<PathBuf> = self.resolved_remote_socket();
+
+        // Refused before anything is started: a caller that configured a
+        // sandbox would otherwise believe that the command is confined.
+        if self.config.sandbox_config.is_some() {
+            if let Some(why) =
+                terminal_sandbox_unavailable(std::env::consts::OS, remote_cmd_socket.is_some())
+            {
+                anyhow::bail!("sandbox_field_not_enforced: {why}, so the command was not run");
+            }
+        }
 
         // A local default cwd is meaningful only to this client process. Do
         // not send it to a remote command-exec daemon: the daemon owns the
@@ -2801,6 +2813,34 @@ mod tests {
         executor.release(&execution_id).await.expect("terminal cleanup must succeed");
     }
 
+    /// A command sent to a remote host leaves the sandbox its configuration asks
+    /// for, so it is refused before anything connects or is registered.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sandboxed_terminal_on_a_remote_host_is_refused() {
+        let temp = tempfile::tempdir().expect("socket directory");
+        let mut executor = TerminalCommandExecutor::new(TerminalExecConfig {
+            session_socket_dir: temp.path().to_path_buf(),
+            sandbox_config: Some(ah_config_types::sandbox::stable_test_sandbox_config()),
+            ..Default::default()
+        });
+        *executor.command_redirect_handle().lock().unwrap() = CommandRedirect::Remote {
+            command_exec_socket: temp.path().join("no-such-daemon.sock"),
+            exec_nonce: None,
+        };
+
+        let error = executor
+            .create_terminal("echo", &["ok".to_string()], None, &[])
+            .await
+            .expect_err("nothing confines the remote command");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("sandbox_field_not_enforced") && text.contains("remote host"),
+            "{text}"
+        );
+        assert_eq!(executor.active_count().await, 0, "nothing was registered");
+    }
+
     /// ACP agents such as Grok put a complete shell line in `command` and send
     /// an empty `args` array. It must be interpreted by a shell instead of being
     /// passed to `execve` as one space-containing executable pathname.
@@ -3097,44 +3137,18 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
-    #[tokio::test]
-    #[serial_test::parallel(env)]
-    async fn test_build_sandboxed_command_non_linux_fallback() {
-        // Test that on non-Linux platforms, sandbox config is ignored with a warning
-        use ah_config_types::sandbox::stable_test_sandbox_config;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let session_socket_dir = temp_dir.path().to_path_buf();
-
-        let mut sandbox_config = stable_test_sandbox_config();
-        sandbox_config.allow_network = Some(false);
-
-        let config = TerminalExecConfig {
-            session_socket_dir,
-            sandbox_config: Some(sandbox_config),
-            ..Default::default()
-        };
-
-        let executor = TerminalCommandExecutor::new(config);
-
-        // Even with sandbox config, is_sandboxed should return true
-        // but the command should not be wrapped
-        assert!(
-            executor.is_sandboxed(),
-            "is_sandboxed() should return true when sandbox_config is Some"
-        );
-
-        let (cmd, args) = executor.build_sandboxed_command("echo", &["hello".to_string()], None);
-
-        // On non-Linux, command should be unchanged (sandboxing not supported)
-        assert_eq!(cmd, "echo", "On non-Linux, command should be unchanged");
-        assert_eq!(
-            args,
-            vec!["hello".to_string()],
-            "On non-Linux, args should be unchanged"
-        );
+    /// The platform and the remote host are parameters, so every platform runs
+    /// this.
+    #[test]
+    fn only_a_local_linux_terminal_gets_its_sandbox() {
+        assert_eq!(terminal_sandbox_unavailable("linux", false), None);
+        for os in ["macos", "windows"] {
+            let why = terminal_sandbox_unavailable(os, false)
+                .expect("a platform that confines no terminal command refuses it");
+            assert!(why.contains(os), "{why}");
+        }
+        let why = terminal_sandbox_unavailable("linux", true).expect("a remote host refuses it");
+        assert!(why.contains("remote host"), "{why}");
     }
 
     // Note: The following test requires the `ah` binary to be available in PATH

@@ -139,7 +139,9 @@ validation error. To customize one, define a new name with `extends`.
 `third_party_native_minimal_v1` is `kind = "local"` with the confinement
 profile, `network = "brokered"`, `host-view = "none"`, `mode = "static"`, and
 `debug`, `containers`, `vm`, `allow-kvm` and `allow-escape` all `false`; its
-`overrides` is `tighten-only`, and the floor pins the rest. Built-in definitions
+`overrides` is `tighten-only`, and the floor pins the rest. A launch that names
+it, or `third_party_native_minimal_v2`, is refused
+([Sandbox-Profiles § Third-party grants in this release](../Sandbox-Profiles.md#third-party-grants-in-this-release)). Built-in definitions
 are attributed to a `built-in` origin of the configured tier. `disabled` takes
 overrides as `any` does; they have no effect on the host.
 

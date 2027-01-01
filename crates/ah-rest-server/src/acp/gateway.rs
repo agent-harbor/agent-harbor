@@ -10,7 +10,6 @@
 //! changing default REST behavior.
 
 use crate::{auth::AuthConfig, config::AcpConfig, state::AppState};
-use ah_acp_bridge::default_uds_path;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -44,7 +43,17 @@ impl GatewayHandle {
 
 impl AcpGateway {
     /// Build a gateway from configuration and shared app state.
-    pub async fn bind(mut config: AcpConfig, state: AppState) -> AcpResult<Self> {
+    ///
+    /// A gateway that listens, on its WebSocket or on a socket
+    /// ([`AcpConfig::uds_path`]), starts only when every caller must sign in,
+    /// on loopback too. Stdio needs no login: that pipe belongs to the program
+    /// that started this one. It opens no socket beside it.
+    ///
+    /// # Errors
+    ///
+    /// [`AcpError::LoginRequired`] before anything is bound, or the bind's own
+    /// error.
+    pub async fn bind(config: AcpConfig, state: AppState) -> AcpResult<Self> {
         if !config.enabled {
             return Ok(Self {
                 _config: config,
@@ -54,10 +63,18 @@ impl AcpGateway {
             });
         }
 
-        if config.uds_path.is_none()
-            && matches!(config.transport, crate::config::AcpTransportMode::Stdio)
-        {
-            config.uds_path = Some(default_uds_path());
+        let listens_on = if config.transport.uses_socket() {
+            Some(format!("WebSocket {}", config.bind_addr))
+        } else {
+            config.uds_path.as_ref().map(|path| format!("socket {}", path.display()))
+        };
+        if let Some(listener) = listens_on {
+            if !crate::auth::listener_auth::acp_requests_must_authenticate(
+                config.auth_policy,
+                &AuthConfig::from_server_config(&state.config),
+            ) {
+                return Err(AcpError::LoginRequired { listener });
+            }
         }
 
         let listener = if config.transport.uses_socket() {

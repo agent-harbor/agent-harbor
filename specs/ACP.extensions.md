@@ -283,6 +283,8 @@ Response (may include a Harbor-only workspace hint under `_meta._ah`):
 
 For compatibility, the client can still call the standard ACP `session/new` if it only needs a single session; `_ah/session/new` is optional and gated by the `agentHarborSnapshots` capability block (a client that doesn’t know about it won’t call it). Harbor mirrors the underlying behavior to REST (`POST /api/v1/tasks`), so the IDE sees the same lifecycle as other Agent Harbor entry points.
 
+☐ Proposed (pending the operator's review): the `ah acp` bridge to a server hands on no sandbox settings. A `session/new` whose `_meta.sandbox` sets anything beside `profile` (`blacklist-paths`, `overlay-paths`, `mode`, `allow-network`, …) is refused with an error that names each setting, and nothing is started; `profile` follows [REST-Service/API.md](REST-Service/API.md), `sandbox`.
+
 ### `_ah/snapshot_create`
 
 Create a manual snapshot of the current workspace.

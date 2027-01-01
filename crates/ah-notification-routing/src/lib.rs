@@ -181,8 +181,8 @@ pub use fan_out_parent::{
     Child, ChildReaping, ChildRelease, ChildSessionStatus, ChildState, FanOutParent,
 };
 pub use handlers::{
-    CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
-    router as routes_router, validate_response_payload,
+    CallingUser, NotificationApiState, NotificationRoutesState, OwnNotificationsOnly, TenantId,
+    notifications_router, router as routes_router, validate_response_payload,
 };
 pub use model::{
     Attachment, AttachmentSource, ContentFormat, Delivery, DeliveryId, DeliveryReceipt,

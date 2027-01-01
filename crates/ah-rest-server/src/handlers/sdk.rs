@@ -1126,6 +1126,16 @@ async fn admit_sub_session(
         &lineage,
     ))
     .await?;
+    // Nor is one started that would run without a limit of the task
+    // (`crate::task_limits`), for the same reasons at the same place.
+    Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+        &state.db,
+        &state.db,
+        &tenant_ctx,
+        Some(&task_id),
+        crate::task_limits::Entry::New("a sub-session"),
+    ))
+    .await?;
 
     let AgentResolution { agent, tier } = match request.execution_role {
         Some(role) => {
@@ -1259,6 +1269,21 @@ async fn admit_sub_session(
             crate::hosted_placement::PLACED_COPY_INSTEAD,
         )
         .map_err(ServerError::BadRequest)?;
+    }
+    // On this server too it runs under that copy, maybe with another agent. An
+    // operation's run asks for itself (`operation_execution::sandbox_for`).
+    if request.execution_role.is_none() {
+        if let Some(why) = crate::handlers::tasks::sandbox_profile_problem(
+            template.and_then(|session| session.sandbox.as_ref()),
+        ) {
+            return Err(ServerError::BadRequest(why));
+        }
+        if let Some(why) = crate::handlers::tasks::path_lists_problem(
+            template.and_then(|session| session.sandbox.as_ref()),
+            std::slice::from_ref(&agent),
+        ) {
+            return Err(ServerError::BadRequest(why));
+        }
     }
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
@@ -2039,8 +2064,11 @@ fn elapsed_since(timestamp: &str) -> u64 {
 /// second must stop a campaign.
 ///
 /// **Not role-gated, deliberately.** The only record this writes is the calling
-/// session's own. A prompt-injected implementer can lie about its own result —
-/// which it could already do in prose — but the path check in
+/// session's own: a token whose session claim names a session (the token of
+/// that session's own launch,
+/// [`crate::sdk_auth::SdkTokenIssuer::mint_session_launch_token`]) submits
+/// that session's result and no other. A prompt-injected implementer can lie
+/// about its own result — which it could already do in prose — but the path check in
 /// [`crate::sdk_auth`] keeps it inside its own task, and the schema keeps the
 /// lie in a shape the Manager can reason about. A role gate here would buy
 /// nothing and would push a reviewer into laundering its verdict through a
@@ -2063,6 +2091,15 @@ pub async fn submit_result(
     if !session_ids.contains(&session_id) {
         return Err(ServerError::Forbidden(
             "a session may only submit a result for its own task".to_string(),
+        ));
+    }
+    // The session claim: a token minted for one session's launch speaks for
+    // that session, so it cannot write the result of another session of its
+    // task. A token without the claim (the task's Manager, `ah exec`) is
+    // unchanged.
+    if sdk.session_id.as_deref().is_some_and(|own| own != session_id) {
+        return Err(ServerError::Forbidden(
+            "a session may only submit its own result".to_string(),
         ));
     }
 
@@ -3291,21 +3328,18 @@ pub async fn ask(
             "ask prompt cannot be empty".to_string(),
         ));
     }
-    // An ask fans out to agent CLIs the task's tool allow-list does not bound,
-    // so a task that runs under one may not ask (`allowedTools`).
+    // An ask fans out to agent CLIs that no limit of the task bounds, so a task
+    // that has one may not ask.
     let tenant_for_check =
         tenant_ctx.as_ref().map(|Extension(ctx)| ctx.clone()).unwrap_or_default();
-    if task_sessions(&state, &tenant_for_check, &sdk.task_id)
-        .await?
-        .iter()
-        .any(|session| session.allowed_tools.is_some())
-    {
-        return Err(ServerError::BadRequest(format!(
-            "task {} runs under a tool allow-list (allowedTools); an ask would run agents it \
-             does not bound",
-            sdk.task_id
-        )));
-    }
+    Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+        &state.db,
+        &state.db,
+        &tenant_for_check,
+        Some(&sdk.task_id),
+        crate::task_limits::Entry::New("an ask"),
+    ))
+    .await?;
 
     // Two ceilings, and they bound different things. `AskAccounting` bounds the
     // NUMBER of asks, which is what catches a loop that is looping; the spend
@@ -3960,7 +3994,7 @@ async fn require_tenant_parent_sessions(
 /// launch-envelope read and the request building are only reached on a hosted
 /// deployment, and inlined they widened the admission's unoptimized poll frame
 /// for every caller.
-async fn hosted_execute_request(
+pub(crate) async fn hosted_execute_request(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -3993,11 +4027,16 @@ async fn hosted_execute_request(
     )
     .await
     .map_err(ServerError::Internal)?;
+    // A refusal is the request's own answer (the operation settles as
+    // `dispatch_failed` with its sentence), not an internal failure, which
+    // would leave the dispatch in doubt.
+    let sandbox = crate::operation_execution::sandbox_spec(session, envelope.as_ref())
+        .map_err(ServerError::BadRequest)?;
     let execution = crate::operation_execution::remote_request(
         stored,
         &target,
         session.workspace.mount_path.clone(),
-        crate::operation_execution::sandbox_spec(session, envelope.as_ref()),
+        sandbox,
     )
     .map_err(ServerError::Internal)?;
     Ok(ah_executor_control_proto::PullRpcRequest::ExecuteOperation(
@@ -6732,18 +6771,19 @@ mod tests {
     /// executor, given a copy of its task's sandbox; that launch carries none
     /// of it, so a task whose sandbox asks for a restriction it drops spawns
     /// no sub-session there, and the refusal names the key. A task whose
-    /// sandbox holds only the server's own defaults is accepted.
+    /// sandbox holds only the server's own defaults is accepted. (Hidden and
+    /// read-only paths are refused on every server: `crate::task_limits`.)
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_hosted_sub_session_is_refused_a_restriction_its_launch_drops() {
         for (index, (sandbox, key)) in [
             (
-                serde_json::json!({"blacklist-paths": ["/srv/hidden"]}),
-                Some("sandbox.blacklist-paths"),
+                serde_json::json!({"mode": "static"}),
+                Some("sandbox.mode \"static\""),
             ),
             (
-                serde_json::json!({"read-only-workspace": true}),
-                Some("sandbox.read-only-workspace"),
+                serde_json::json!({"overlay-paths": ["/srv/overlay"]}),
+                Some("sandbox.overlay-paths"),
             ),
             (
                 serde_json::json!({"mode": "dynamic", "allow-network": false}),
@@ -6801,14 +6841,11 @@ mod tests {
             )
             .await;
             match key {
-                Some(key) => {
-                    let refused = outcome.expect_err(key);
-                    assert!(
-                        matches!(&refused, ServerError::BadRequest(text)
-                            if text.starts_with(key) && text.contains("enrolled executor")),
-                        "{refused:?}"
-                    );
-                }
+                Some(key) => assert!(
+                    matches!(&outcome, Err(ServerError::BadRequest(text))
+                        if text.starts_with(key) && text.contains("enrolled executor")),
+                    "{key} is refused by its name: {outcome:?}"
+                ),
                 None => {
                     if let Err(error) = outcome {
                         assert!(
@@ -6818,6 +6855,88 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A sub-session runs under a copy of its task's sandbox: it is refused,
+    /// naming the setting, when that hides or overlays a place its launch would
+    /// not apply. Control: without the list it is not refused for one.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sub_session_whose_launch_would_not_apply_a_path_list_is_refused() {
+        let task_id = "sdk-sub-session-path-lists";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let first = create_sub_session(&state, &tenant, task_id, spawn_request(None, "the first"))
+            .await
+            .expect("the task's first session");
+        for key in ["blacklist-paths", "overlay-paths", ""] {
+            let mut sandbox = serde_json::json!({ "mode": "dynamic" });
+            if !key.is_empty() {
+                sandbox[key] = serde_json::json!(["/srv/place"]);
+            }
+            let mut stored = state
+                .session_store
+                .get_session(&first.id)
+                .await
+                .expect("read")
+                .expect("the first session");
+            stored.session.sandbox = Some(serde_json::from_value(sandbox).expect("a sandbox"));
+            state
+                .session_store
+                .update_session(&first.id, &stored)
+                .await
+                .expect("record the task's sandbox");
+            let spawned =
+                create_sub_session(&state, &tenant, task_id, spawn_request(None, "another")).await;
+            let why = spawned.err().map(|error| error.to_string()).unwrap_or_default();
+            // A hidden path is a limit of its task, which is asked first and names
+            // the setting alone (`crate::task_limits`).
+            let named = match key {
+                "blacklist-paths" => "sandbox.blacklist-paths".to_string(),
+                _ => format!("sandbox.{key} names \"/srv/place\""),
+            };
+            assert_eq!(
+                why.contains(&named),
+                !key.is_empty(),
+                "{key:?} spawned: {why:?}"
+            );
+        }
+    }
+
+    /// A sub-session of a task stored with a sandbox profile the server does not
+    /// support is refused by the profile's name. Control: under `local` it is
+    /// not refused for the profile.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sub_session_under_an_unsupported_sandbox_profile_is_refused() {
+        let task_id = "sdk-sub-session-profile";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let first = create_sub_session(&state, &tenant, task_id, spawn_request(None, "the first"))
+            .await
+            .expect("the task's first session");
+        for (name, supported) in [("default-tight", false), ("local", true)] {
+            let mut stored = state
+                .session_store
+                .get_session(&first.id)
+                .await
+                .expect("read")
+                .expect("the first session");
+            stored.session.sandbox = Some(
+                serde_json::from_value(serde_json::json!({ "profile": name })).expect("a sandbox"),
+            );
+            state
+                .session_store
+                .update_session(&first.id, &stored)
+                .await
+                .expect("record the task's sandbox");
+            let spawned =
+                create_sub_session(&state, &tenant, task_id, spawn_request(None, "another")).await;
+            let why = spawned.err().map(|error| error.to_string()).unwrap_or_default();
+            assert_eq!(
+                why.contains(&format!("sandbox.profile {name:?} is not supported")),
+                !supported,
+                "a sub-session under the profile {name}: {why:?}"
+            );
         }
     }
 

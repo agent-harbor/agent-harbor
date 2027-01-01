@@ -6,7 +6,8 @@
 //! Tenancy", **Origin**).
 //!
 //! A real `Server` in local single-user mode with no credential, on
-//! `127.0.0.1:0`, with the ACP WebSocket gateway on its own loopback port.
+//! `127.0.0.1:0`, and a second one with a key for the ACP WebSocket gateway,
+//! which listens only with a login, on its own loopback port.
 //! Requests go over raw TCP so the test sets `Origin`, `Sec-Fetch-Site` and
 //! `Content-Type` exactly as a page of another site would: a `text/plain`
 //! task creation (no preflight), a WebSocket with `Origin: null`, a
@@ -27,33 +28,50 @@ const CROSS_ORIGIN: &str = "errors/cross-origin-request";
 /// The problem type the JSON-body check answers with.
 const MEDIA_TYPE: &str = "errors/unsupported-media-type";
 
+/// The login of the server whose ACP gateway is asked.
+const ACP_KEY: &str = "made-up-test-key";
+
 struct Started {
     rest: SocketAddr,
     acp: SocketAddr,
-    _serving: tokio::task::JoinHandle<()>,
+    _serving: [tokio::task::JoinHandle<()>; 2],
 }
 
 async fn start(enable_cors: bool) -> Started {
-    let mut config = ServerConfig {
+    let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_path: "sqlite::memory:".to_string(),
         enable_cors,
         ..Default::default()
     };
-    config.acp.enabled = true;
-    config.acp.bind_addr = "127.0.0.1:0".parse().unwrap();
-    let server = Server::new(config).await.expect("server");
-    let acp = server.acp_bind_addr().expect("the ACP gateway is bound");
-    let bound = server.bind().await.expect("bind");
+    let mut with_gateway = config.clone();
+    with_gateway.api_key = Some(ACP_KEY.to_string());
+    with_gateway.acp.enabled = true;
+    with_gateway.acp.bind_addr = "127.0.0.1:0".parse().unwrap();
+
+    let bound = Server::new(config).await.expect("server").bind().await.expect("bind");
     let rest = bound.local_addr();
-    let serving = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let gateway = Server::new(with_gateway).await.expect("server with the gateway");
+    let acp = gateway.acp_bind_addr().expect("the ACP gateway is bound");
+    let gateway = gateway.bind().await.expect("bind the server with the gateway");
     Started {
         rest,
         acp,
-        _serving: serving,
+        _serving: [bound, gateway].map(|server| {
+            tokio::spawn(async move {
+                let _ = server.serve().await;
+            })
+        }),
     }
+}
+
+/// `request` with the gateway's login.
+fn signed_in(request: String) -> String {
+    request.replacen(
+        "\r\n",
+        &format!("\r\nAuthorization: ApiKey {ACP_KEY}\r\n"),
+        1,
+    )
 }
 
 /// Send `request` and return its status and (for a closed connection) the
@@ -278,7 +296,11 @@ async fn a_websocket_from_a_null_origin_is_refused() {
     )
     .await;
     assert_eq!(status, 403, "ACP WebSocket from a null origin");
-    let (status, _) = exchange(server.acp, upgrade("/acp/v1/connect", acp_port, None)).await;
+    let (status, _) = exchange(
+        server.acp,
+        signed_in(upgrade("/acp/v1/connect", acp_port, None)),
+    )
+    .await;
     assert_eq!(status, 101, "ACP WebSocket without a browser");
     // Exempt: the handoff view's WebSocket answers for itself (its own
     // checks; its sandboxed page sends `Origin: null`).

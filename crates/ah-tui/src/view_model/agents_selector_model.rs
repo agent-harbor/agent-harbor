@@ -10347,6 +10347,7 @@ impl ViewModel {
                     // We must update available_models so the UI shows no agents are available
                     // rather than the stale hardcoded initial list.
                     self.available_models = agents;
+                    self.list_chosen_models();
                     self.last_agents_refresh_at = Some(Instant::now());
                     tracing::info!(
                         "Populated agent picker with {} models",
@@ -10400,7 +10401,9 @@ impl ViewModel {
                             .and_then(|agents| agents.first().cloned())
                         {
                             if let Some(draft) = self.draft_cards.first_mut() {
-                                if draft.selected_agents.len() <= 1 {
+                                // Only a draft without an agent: a refresh
+                                // replaces no choice.
+                                if draft.selected_agents.is_empty() {
                                     let mut preselected = first_agent;
                                     preselected.count = 1;
                                     draft.selected_agents = vec![preselected];
@@ -10465,6 +10468,32 @@ impl ViewModel {
         }
     }
 
+    /// Offer the models the person chose, in the default agents and in the
+    /// drafts, beside the catalog's: the catalog lists an installed agent with
+    /// its default model only, and a choice it does not list could not be kept
+    /// in the selector. A choice of an agent that is not installed stays out.
+    fn list_chosen_models(&mut self) {
+        let chosen: Vec<AgentChoice> = self
+            .settings
+            .default_agents
+            .iter()
+            .flatten()
+            .chain(self.draft_cards.iter().flat_map(|card| &card.selected_agents))
+            .cloned()
+            .collect();
+        for choice in chosen {
+            let installed =
+                self.available_models.iter().any(|m| m.agent.software == choice.agent.software);
+            let listed = self
+                .available_models
+                .iter()
+                .any(|m| m.agent == choice.agent && m.model == choice.model);
+            if installed && !listed {
+                self.available_models.push(choice);
+            }
+        }
+    }
+
     fn trigger_agents_catalog_refresh(&mut self) {
         if self.loading_models {
             return;
@@ -10485,9 +10514,8 @@ impl ViewModel {
         self.agents_receiver = Some(receiver);
 
         handle.spawn(async move {
-            // Force refresh to ensure we get discovered models (ACP probing).
-            // enumerate_agents() returns cached/default data immediately which misses
-            // background probe results.
+            // Look again: enumerate_agents() may answer with the list of an earlier
+            // refresh, without an agent installed since.
             match agents_enumerator.refresh().await {
                 Ok(catalog) => {
                     // Send the discovered agents. An empty vec is a legitimate result
@@ -12581,6 +12609,7 @@ impl ViewModel {
                 draft_card.repository_catalog_missing = repository_catalog_missing;
                 self.draft_cards.push(draft_card);
             }
+            self.list_chosen_models();
         }
 
         // Convert task TaskExecution to task cards
@@ -13663,6 +13692,19 @@ fn create_modal_view_model(
                 if indices.is_empty() {
                     (0..available_models.len()).collect()
                 } else {
+                    // The draft's own models too: confirming the selector stores
+                    // what it lists.
+                    for (idx, model_info) in available_models.iter().enumerate() {
+                        let chosen = current_draft.as_ref().is_some_and(|draft| {
+                            draft
+                                .selected_agents
+                                .iter()
+                                .any(|m| m.agent == model_info.agent && m.model == model_info.model)
+                        });
+                        if chosen && !indices.contains(&idx) {
+                            indices.push(idx);
+                        }
+                    }
                     indices
                 }
             } else {

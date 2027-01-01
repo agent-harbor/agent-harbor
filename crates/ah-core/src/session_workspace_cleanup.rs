@@ -125,6 +125,7 @@ fn workspace_of_record(record: &SessionWorkspaceCleanup) -> WorkspacePrepareOutp
         task_branch: None,
         branch_id: None,
         interpose: None,
+        skipped_hooks: Vec::new(),
     }
 }
 

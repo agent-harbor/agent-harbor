@@ -1302,6 +1302,12 @@ impl ExecArgs {
                 self.rest.client_or_start_local_daemon(config).await?
             };
             let base_url = target.base_url().clone();
+            crate::shield_refusal::check_a_launch_on_a_server(
+                base_url.as_str(),
+                false,
+                Some(repo_root),
+                None,
+            )?;
 
             let mut sdk_url = base_url.clone();
             if !sdk_url.path().ends_with("/api/v1/") && !sdk_url.path().ends_with("/api/v1") {

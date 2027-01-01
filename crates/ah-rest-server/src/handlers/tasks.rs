@@ -764,7 +764,7 @@ pub fn validate_workspace_path(
     ))
 }
 
-fn normalize_workspace_path_buf(workspace_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn normalize_workspace_path_buf(workspace_path: &str) -> Result<PathBuf, String> {
     let path = FilePath::new(workspace_path);
 
     // Must be an absolute path
@@ -1211,10 +1211,14 @@ pub(crate) fn validate_manager_feed(
 
 /// Refuse a sandbox posture the launch could not enforce. An agent launched
 /// as `ah acp client` gets no sandbox posture from its flags
-/// (`executor::sandbox_posture_cli_args`), so a read-only workspace, a hidden
-/// path or a read-only path would be dropped for it. A hidden path is hidden
-/// by the static posture alone, so `blacklist-paths` needs `mode: static`.
-/// Each `blacklist-paths` and `ro-paths` entry must name one absolute
+/// (`executor::sandbox_posture_cli_args`), so the static mode, a read-only
+/// workspace, a hidden path, an overlaid path and a read-only path are refused
+/// for it, each by its name. With no agent named, the loop driver's default has
+/// its own launcher ([`loop_driver_agent_for_choices`]). A hidden
+/// or an overlaid path is applied by the static posture alone, so
+/// `blacklist-paths` and `overlay-paths` need `mode: static`
+/// (`ah_config_types::sandbox::path_lists_refusal`).
+/// Each entry of the three lists must name one absolute
 /// directory (`ah_config_types::sandbox::sandbox_path_entry_problem`).
 /// Accepting any of these would run the agent with less confinement than the
 /// task asked for.
@@ -1222,8 +1226,70 @@ pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerRes
     let Some(sandbox) = request.sandbox.as_ref() else {
         return Ok(());
     };
+    // An orchestrated engine starts its sub-sessions itself, without the lists.
+    let engine = request.task_executor.as_ref().map(|executor| executor.engine);
+    if engine.is_some_and(|engine| engine != TaskExecutorEngineConfig::Native) {
+        if let Some((_, why)) = ah_config_types::sandbox::path_lists_refusal(
+            ah_config_types::sandbox::PathListLauncher::Neither("an orchestrated task"),
+            &sandbox.blacklist_paths,
+            &sandbox.overlay_paths,
+        ) {
+            return Err(ServerError::BadRequest(why));
+        }
+    }
+    validate_sandbox_posture_for(sandbox, &request.agents)
+}
+
+/// Whether `agent` is launched as `ah acp client`, whose flags carry no sandbox
+/// posture.
+pub(crate) fn launches_through_acp(agent: &AgentChoice) -> bool {
+    agent.acp_stdio_launch_command.is_some() || agent.agent.software == AgentSoftware::Acp
+}
+
+/// Why a launch of `agents` under `sandbox` on this host is refused for the
+/// places it hides or overlays, or `None`
+/// (`ah_config_types::sandbox::path_lists_refusal`).
+///
+/// Every session this server launches is judged by it where its launcher flags
+/// are made (`executor::sandbox_extra_cli_args_for_session`): created,
+/// scheduled, forked or resumed. The routes ask it earlier, before they make
+/// anything.
+pub(crate) fn path_lists_problem(
+    sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
+    agents: &[AgentChoice],
+) -> Option<String> {
+    use ah_config_types::sandbox::{PathListLauncher, path_lists_refusal};
+    let sandbox = sandbox?;
+    let launcher = if agents.iter().any(launches_through_acp) {
+        PathListLauncher::Neither("an agent launched over ACP")
+    } else {
+        PathListLauncher::of_this_host(sandbox.effective_mode())
+    };
+    path_lists_refusal(launcher, &sandbox.blacklist_paths, &sandbox.overlay_paths)
+        .map(|(_, why)| why)
+}
+
+/// Why work under `sandbox` is refused for the sandbox profile it names, or
+/// `None` ([`ah_core::agent_executor::server_sandbox_profile_refusal`]).
+///
+/// Asked wherever [`path_lists_problem`] is: by the routes before they make
+/// anything, and where a session's launcher flags are made, for one stored
+/// before the rule.
+pub(crate) fn sandbox_profile_problem(
+    sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
+) -> Option<String> {
+    ah_core::agent_executor::server_sandbox_profile_refusal(sandbox?.profile.as_deref()?)
+}
+
+/// [`validate_sandbox_posture`] for `sandbox` and the agents it is asked for;
+/// `POST /api/v1/sessions` asks it with its one agent.
+pub(crate) fn validate_sandbox_posture_for(
+    sandbox: &ah_rest_api_contract::SandboxConfig,
+    agents: &[AgentChoice],
+) -> ServerResult<()> {
     for (key, entries) in [
         ("blacklist-paths", &sandbox.blacklist_paths),
+        ("overlay-paths", &sandbox.overlay_paths),
         ("ro-paths", &sandbox.ro_paths),
     ] {
         for entry in entries {
@@ -1233,40 +1299,87 @@ pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerRes
             }
         }
     }
-    if !sandbox.blacklist_paths.is_empty()
-        && sandbox.mode != Some(ah_rest_api_contract::SandboxMode::Static)
-    {
-        return Err(ServerError::BadRequest(
-            "sandbox.blacklist-paths needs sandbox.mode \"static\": the dynamic posture hides nothing"
-                .to_string(),
-        ));
-    }
+    let lists = path_lists_problem(Some(sandbox), agents);
     let asked: Vec<&str> = [
+        (
+            sandbox.mode == Some(ah_rest_api_contract::SandboxMode::Static),
+            "sandbox.mode \"static\"",
+        ),
         (
             sandbox.read_only_workspace == Some(true),
             "sandbox.read-only-workspace",
-        ),
-        (
-            !sandbox.blacklist_paths.is_empty(),
-            "sandbox.blacklist-paths",
         ),
         (!sandbox.ro_paths.is_empty(), "sandbox.ro-paths"),
     ]
     .into_iter()
     .filter_map(|(set, key)| set.then_some(key))
     .collect();
-    let Some(first) = asked.first() else {
+    let over_acp = agents.iter().find(|agent| launches_through_acp(agent));
+    let others = over_acp.filter(|_| !asked.is_empty()).map(|agent| {
+        format!(
+            "{} is not supported for agent '{}' launched over ACP",
+            asked.join(", "),
+            agent.agent.software.cli_arg()
+        )
+    });
+    // One answer, so that the static mode and a refused list are both named.
+    let refused: Vec<String> = others.into_iter().chain(lists).collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(ServerError::BadRequest(refused.join("; ")))
+}
+
+/// Refuse a sandbox setting of a task that starts no agent.
+///
+/// A task keeps its sandbox on its first session, and everything started in
+/// the task later (its operations and sub-sessions) is given that session's
+/// copy. A native task with no agent instance has no first session: what it
+/// asked for is recorded nowhere, and what it starts would run without it.
+/// The orchestrated engines keep the sandbox on their own startup session, so
+/// they are not concerned; nor is `mode: "dynamic"`, the default.
+pub(crate) fn refuse_sandbox_settings_nobody_keeps(
+    request: &CreateTaskRequest,
+) -> ServerResult<()> {
+    let Some(sandbox) = request.sandbox.as_ref() else {
         return Ok(());
     };
-    if let Some(agent) = request.agents.iter().find(|agent| {
-        agent.acp_stdio_launch_command.is_some() || agent.agent.software == AgentSoftware::Acp
-    }) {
-        return Err(ServerError::BadRequest(format!(
-            "{first} is not supported for agent '{}' launched over ACP",
-            agent.agent.software.cli_arg()
-        )));
+    let engine_is_native = request
+        .task_executor
+        .as_ref()
+        .is_none_or(|te| te.engine == TaskExecutorEngineConfig::Native);
+    if !engine_is_native || request.agents.iter().any(|agent| agent.count > 0) {
+        return Ok(());
     }
-    Ok(())
+    let lost: Vec<&str> = [
+        (
+            !sandbox.blacklist_paths.is_empty(),
+            "sandbox.blacklist-paths",
+        ),
+        (!sandbox.overlay_paths.is_empty(), "sandbox.overlay-paths"),
+        (!sandbox.ro_paths.is_empty(), "sandbox.ro-paths"),
+        (!sandbox.rw_paths.is_empty(), "sandbox.rw-paths"),
+        (
+            sandbox.read_only_workspace == Some(true),
+            "sandbox.read-only-workspace",
+        ),
+        (
+            sandbox.mode == Some(ah_rest_api_contract::SandboxMode::Static),
+            "sandbox.mode \"static\"",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    Err(ServerError::BadRequest(format!(
+        "{} is not supported for a task without an agent: the setting is kept with the task's \
+         first session, and this task starts none, so what it runs later would run without the \
+         setting; the task was not created. Name an agent in agents[], or remove the setting",
+        lost.join(", ")
+    )))
 }
 
 /// Refuse a sandbox request that names `profile = "disabled"` together with
@@ -1280,10 +1393,18 @@ pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerRes
 /// `POST /api/v1/tasks` and `POST /api/v1/sessions` (which has no top-level
 /// `sudo`) both call this on the request as the caller sent it, before the
 /// server folds a top-level `sudo` or its host defaults into the sandbox.
+///
+/// First, a request that names a third-party profile is refused by that name
+/// (`ah_config_types::third_party_launch`): this release starts no session
+/// under a third-party grant.
 pub(crate) fn refuse_posture_with_disabled_sandbox(
     sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
     top_level_sudo: Option<&ah_rest_api_contract::SudoConfig>,
 ) -> ServerResult<()> {
+    ah_config_types::third_party_launch::admit_launch_from_env(
+        sandbox.and_then(|sandbox| sandbox.profile.as_deref()),
+    )
+    .map_err(|refused| ServerError::BadRequest(refused.to_string()))?;
     let Some(sandbox) = sandbox else {
         return Ok(());
     };
@@ -1580,6 +1701,19 @@ pub(crate) async fn create_task_from_body(
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
+    // No session starts under a third-party grant in this release
+    // (`ah_config_types::third_party_launch`): decided before the task is
+    // forwarded, admitted or its sandbox profile looked up.
+    ah_config_types::third_party_launch::admit_launch_from_env(
+        request.sandbox.as_ref().and_then(|sandbox| sandbox.profile.as_deref()),
+    )
+    .map_err(|refused| ServerError::BadRequest(refused.to_string()))?;
+    // Before the task may go to another server, which may say nothing about it.
+    crate::shield_refusal::refuse_a_request(request.secret_shielding.as_ref())?;
+    let overrides = request.execution_profile.as_ref().and_then(|named| named.overrides.as_ref());
+    crate::shield_refusal::refuse_a_request(
+        overrides.and_then(|overrides| overrides.secret_shielding.as_ref()),
+    )?;
     // Self-Hosted-Fleet M14: a task whose labels name a connected server is
     // created THERE, through this daemon's connection, before anything is
     // admitted or prepared here; its placement is that server's decision.
@@ -1642,10 +1776,24 @@ pub(crate) async fn create_task_from_body(
                     return Ok((StatusCode::OK, response));
                 }
                 // The launch stopped after its contract was persisted and
-                // before its task existed: finish it, under that contract.
+                // before its task existed: finish it, under that contract,
+                // unless no session is started under it any more.
+                crate::admission::refuse_leaving_repositories_out(Some(contract.as_ref()))?;
+                // The contract is asked too: admission looks at nothing for a retry.
+                crate::shield_refusal::refuse_a_request(request.secret_shielding.as_ref())?;
                 (*request, None, Some(task_id))
             }
         };
+    // Nor is one started from a snapshot of a session that is not. Boxed for
+    // the size of this future.
+    if let Some(snapshot) = request.from_snapshot.as_deref() {
+        Box::pin(crate::admission::refuse_snapshot_leaving_repositories_out(
+            &state,
+            &tenant_ctx,
+            snapshot,
+        ))
+        .await?;
+    }
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
     refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), request.sudo.as_ref())?;
@@ -1711,6 +1859,18 @@ pub(crate) async fn create_task_from_body(
         return Err(ServerError::BadRequest(
             AGENT_HARBOR_ENGINE_NOT_HOSTED.to_string(),
         ));
+    }
+    // A server for several people starts no task on its own host without its
+    // administrator's setting. The executor refuses a native task when it
+    // would start it; the orchestrated engines start here, from this handler,
+    // so they are refused now, before any side effect.
+    if matches!(
+        requested_engine,
+        TaskExecutorEngineConfig::AgentHarbor | TaskExecutorEngineConfig::ManagerHarness
+    ) {
+        if let Some(refusal) = crate::hosted_placement::other_peoples_tasks_refusal(&state.config) {
+            return Err(ServerError::BadRequest(refusal));
+        }
     }
     // Self-Hosted-Fleet M4 (§3.4): a single-user hub places a native task that
     // names an executor or declares `requires` on one of its enrolled
@@ -1906,8 +2066,14 @@ pub(crate) async fn create_task_from_body(
         request.completion_criteria.as_ref(),
         crate::completion_criteria::CriteriaCaller::of_launch(origin.caller.kind),
     )?;
+    // The admitted request: its execution profile may name the sandbox profile.
+    if let Some(why) = sandbox_profile_problem(request.sandbox.as_ref()) {
+        return Err(ServerError::BadRequest(why));
+    }
     validate_account_choice(&request, hosted_byo_request)?;
     validate_manager_feed(&request, origin.caller.kind, hosted_byo_request)?;
+    // Before the posture is judged, so that one answer names every such setting.
+    refuse_sandbox_settings_nobody_keeps(&request)?;
     validate_sandbox_posture(&request)?;
     // Determine the execution mode before any task side effects. Foreground
     // agent executors use `workspace_path` as their working directory; falling
@@ -2171,7 +2337,8 @@ pub(crate) async fn create_task_from_body(
     // may claim a session from the store's cache before the session's row is
     // written — always finds it, and a launch that stops after this line is
     // recovered by its idempotency key under this contract.
-    if let Some(prepared) = prepared_contract.take() {
+    if let Some(mut prepared) = prepared_contract.take() {
+        prepared.record_launch_limits(&request);
         let (contract, stored_here) = prepared.persist(&state.db, Some(&task_id), None).await?;
         if !stored_here {
             // A concurrent launch with the same key persisted first.
@@ -6254,6 +6421,274 @@ mod tests {
         }
     }
 
+    /// A task without an agent keeps its sandbox nowhere, so creating one that
+    /// names a sandbox setting is refused by the setting's name, with no task
+    /// left behind. The controls: the same settings with an agent, whose
+    /// session keeps them, and a task without an agent that names none.
+    ///
+    /// Falsifying mutation: `create_task_from_body` does not call
+    /// `refuse_sandbox_settings_nobody_keeps`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_task_without_an_agent_is_refused_a_sandbox_setting_nobody_keeps() {
+        let state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Agentless', 'agentless', \
+             'active') ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(TenantContext::default().org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .expect("the organization");
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let body = |agents: serde_json::Value, sandbox: Option<&serde_json::Value>| {
+            let mut body = serde_json::json!({
+                "prompt": "a task a program will use",
+                "repo": { "mode": "none" },
+                "runtime": { "type": "local" },
+                "workspace_path": workspace.path(),
+                "working_copy_mode": "in_place",
+                "agents": agents,
+                "output": { "format": "text", "flavor": "native" },
+            });
+            if let Some(sandbox) = sandbox {
+                body["sandbox"] = sandbox.clone();
+            }
+            body.to_string()
+        };
+        let create = |body: String| {
+            let state = state.clone();
+            async move {
+                create_task_from_body(
+                    state,
+                    TenantContext::default(),
+                    TeamContext::new(TenantContext::default(), None),
+                    crate::middleware::tenant::AuthenticatedTenantPrincipal::default(),
+                    body.as_bytes(),
+                    crate::admission::TaskLaunchOrigin::manual(None),
+                )
+                .await
+            }
+        };
+        let tasks = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tasks")
+                .fetch_one(state.db.pool())
+                .await
+                .expect("count the tasks")
+        };
+        let before = tasks().await;
+        for (sandbox, setting) in [
+            (
+                serde_json::json!({"ro-paths": ["/srv/kept"]}),
+                "sandbox.ro-paths",
+            ),
+            (
+                serde_json::json!({"rw-paths": ["/srv/shared"]}),
+                "sandbox.rw-paths",
+            ),
+            (
+                serde_json::json!({"read-only-workspace": true}),
+                "sandbox.read-only-workspace",
+            ),
+            (
+                serde_json::json!({"mode": "static"}),
+                "sandbox.mode \"static\"",
+            ),
+            (
+                serde_json::json!({"mode": "static", "blacklist-paths": ["/srv/hidden"]}),
+                "sandbox.blacklist-paths, sandbox.mode \"static\"",
+            ),
+            (
+                serde_json::json!({"mode": "static", "overlay-paths": ["/srv/cache"]}),
+                "sandbox.overlay-paths, sandbox.mode \"static\"",
+            ),
+            (
+                serde_json::json!({
+                    "blacklist-paths": ["/srv/hidden"],
+                    "overlay-paths": ["/srv/cache"],
+                    "ro-paths": ["/srv/kept"],
+                }),
+                "sandbox.blacklist-paths, sandbox.overlay-paths, sandbox.ro-paths",
+            ),
+        ] {
+            let refused = create(body(serde_json::json!([]), Some(&sandbox))).await;
+            assert!(
+                matches!(&refused, Err(ServerError::BadRequest(reason))
+                if reason.starts_with(&format!(
+                    "{setting} is not supported for a task without an agent"
+                ))),
+                "a task without an agent must be refused {setting} by name: {refused:?}"
+            );
+            assert_eq!(
+                tasks().await,
+                before,
+                "{setting}: a refused task was recorded"
+            );
+
+            let mut kept = minimal_create_task_request();
+            kept.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+            kept.sandbox = Some(serde_json::from_value(sandbox).expect("a sandbox"));
+            assert!(
+                refuse_sandbox_settings_nobody_keeps(&kept).is_ok(),
+                "{setting}: the agent's session keeps it"
+            );
+        }
+
+        for ordinary in [None, Some(serde_json::json!({"allow-network": false}))] {
+            create(body(serde_json::json!([]), ordinary.as_ref()))
+                .await
+                .expect("an ordinary task without an agent is created");
+        }
+        assert_eq!(tasks().await, before + 2);
+    }
+
+    /// A launch that stopped after its contract was persisted and
+    /// before its task existed is not finished by its retry when the contract
+    /// leaves a repository out. The check stands before the task is placed,
+    /// so it also holds for a task an enrolled executor would run.
+    ///
+    /// Negative control: the same retry under a contract that leaves nothing
+    /// out gets past the check.
+    ///
+    /// Falsifying mutation: removing the check from the retry's arm of
+    /// `create_task_from_body`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_retry_of_a_launch_that_leaves_repositories_out_is_refused() {
+        let state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        let tenant = TenantContext::default();
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let body = serde_json::json!({
+            "prompt": "a task from a starting point",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "workspace_path": workspace.path(),
+            "agents": [{
+                "type": "claude",
+                "version": "latest",
+                "count": 1,
+                "settings": { "model": "sonnet" },
+            }],
+            "output": { "format": "text", "flavor": "native" },
+        })
+        .to_string();
+        let request: CreateTaskRequest = serde_json::from_str(&body).expect("a request");
+        let scope = crate::admission::AdmissionScope {
+            org_id: tenant.org_id().as_ref().to_string(),
+            team_id: None,
+            principal: None,
+        };
+        for left_out in [vec!["gamma"], Vec::new()] {
+            let key = format!("stopped-{}", left_out.len());
+            let origin = crate::admission::TaskLaunchOrigin::manual(Some(key));
+            let admitted = crate::admission::admit_task_request(&state, &scope, &request, &origin)
+                .await
+                .expect("admitted");
+            let crate::admission::TaskAdmission::Fresh { prepared, .. } = admitted else {
+                panic!("the key was used before");
+            };
+            let contraction = serde_json::from_value(serde_json::json!({
+                "startingPoint": "trio",
+                "artifact": "sha256:artifact",
+                "cacheMode": "composable",
+                "remainingRepositories": ["alpha"],
+                "removedRepositories": left_out,
+            }))
+            .expect("a contraction");
+            let task = uuid::Uuid::new_v4().to_string();
+            prepared
+                .recording(contraction)
+                .persist(&state.db, Some(&task), None)
+                .await
+                .expect("persist the contract");
+
+            let retried = create_task_from_body(
+                state.clone(),
+                tenant.clone(),
+                TeamContext::new(tenant.clone(), None),
+                crate::middleware::tenant::AuthenticatedTenantPrincipal::default(),
+                body.as_bytes(),
+                origin,
+            )
+            .await;
+            let refused = matches!(
+                &retried,
+                Err(ServerError::AdmissionRefused { diagnostics })
+                    if diagnostics.iter().any(|diagnostic| diagnostic.code
+                        == ah_rest_api_contract::DiagnosticCode::NamedStartingPointLeavesRepositoriesOut)
+            );
+            assert_eq!(
+                refused,
+                !left_out.is_empty(),
+                "the retry of a launch that leaves out {left_out:?}: {:?}",
+                retried.map(|(status, _)| status)
+            );
+            let exists = TaskStore::for_database(state.db.as_ref(), &tenant)
+                .get(&TaskId(task))
+                .await
+                .expect("read the task")
+                .is_some();
+            assert!(
+                left_out.is_empty() || !exists,
+                "the refused retry created its task"
+            );
+        }
+    }
+
+    /// On a server for several people, without its administrator's setting,
+    /// an `agent-harbor` task, which this handler starts itself rather than
+    /// through the executor, is refused at creation, naming the setting.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_agent_harbor_task_on_a_server_for_several_people_is_refused_at_creation() {
+        let mut state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        let body = serde_json::json!({
+            "prompt": "an orchestrated task",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "type": "claude",
+                "version": "latest",
+                "count": 1,
+                "settings": { "model": "sonnet" },
+            }],
+            "output": { "format": "text", "flavor": "native" },
+            "taskExecutor": { "engine": "agent-harbor" },
+        })
+        .to_string();
+        let refused = match create_task_from_body(
+            state,
+            TenantContext::default(),
+            TeamContext::new(TenantContext::default(), None),
+            crate::middleware::tenant::AuthenticatedTenantPrincipal::default(),
+            body.as_bytes(),
+            crate::admission::TaskLaunchOrigin::manual(None),
+        )
+        .await
+        {
+            Err(ServerError::BadRequest(text)) => text,
+            Err(other) => format!("{other:?}"),
+            Ok(_) => String::new(),
+        };
+        assert!(
+            refused.contains(crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY),
+            "an agent-harbor task must be refused at creation, naming the setting: {refused:?}"
+        );
+    }
+
     struct TestLog {
         path: std::path::PathBuf,
         file: std::fs::File,
@@ -6552,6 +6987,12 @@ mod tests {
         );
     }
 
+    /// With no agent named, the loop driver takes one with its own launcher.
+    #[test]
+    fn the_loop_drivers_default_agent_has_its_own_launcher() {
+        assert!(loop_driver_agent_for_choices(&[]).has_direct_launcher());
+    }
+
     /// `sandbox.profile = "disabled"` beside any other `sandbox` key is a 400
     /// naming every such key in its wire spelling; `disabled` alone, no
     /// sandbox, and another profile with posture keys are not refused here
@@ -6628,6 +7069,7 @@ mod tests {
     /// hides nothing), neither for an agent launched over ACP, and each entry an
     /// absolute directory. Before, `blacklist-paths` was accepted whatever it
     /// held and never reached the sandbox.
+    #[cfg(target_os = "linux")] // elsewhere no mode hides a path
     #[test]
     fn hidden_and_read_only_paths_are_refused_where_they_could_not_be_enforced() {
         let static_sandbox =
@@ -6689,7 +7131,60 @@ mod tests {
         request.agents = vec![test_agent_choice(AgentSoftware::Acp)];
         assert!(refusal(&request).contains("sandbox.ro-paths is not supported"));
         request.sandbox = Some(static_sandbox(&["/srv/traces"], &[]));
-        assert!(refusal(&request).contains("sandbox.blacklist-paths is not supported"));
+        assert!(refusal(&request).contains("an agent launched over ACP does not apply"));
+    }
+
+    /// `overlay-paths` is accepted only where the launch applies it, as
+    /// `blacklist-paths` is: in the static posture, and not for an agent
+    /// launched over ACP. An empty list asks for nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlaid_paths_are_refused_where_the_launch_does_not_apply_them() {
+        use ah_rest_api_contract::SandboxMode::{Dynamic, Static};
+        let mut request = minimal_create_task_request();
+        request.agents = vec![test_agent_choice(AgentSoftware::Claude)];
+        let sandbox = |mode, overlay: &[&str]| ah_rest_api_contract::SandboxConfig {
+            mode,
+            overlay_paths: overlay.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        for mode in [None, Some(Dynamic)] {
+            request.sandbox = Some(sandbox(mode, &["/srv/cache"]));
+            match validate_sandbox_posture(&request) {
+                Err(ServerError::BadRequest(why)) => assert!(
+                    why.contains("sandbox.overlay-paths names \"/srv/cache\"")
+                        && why.contains("the static mode"),
+                    "{mode:?}: {why}"
+                ),
+                other => panic!("{mode:?}: expected a 400, got {other:?}"),
+            }
+            request.sandbox = Some(sandbox(mode, &[]));
+            assert!(
+                validate_sandbox_posture(&request).is_ok(),
+                "{mode:?}: an empty list"
+            );
+        }
+        request.sandbox = Some(sandbox(Some(Static), &["/srv/cache"]));
+        assert!(
+            validate_sandbox_posture(&request).is_ok(),
+            "the positive control"
+        );
+        request.sandbox = Some(sandbox(Some(Static), &["~/.cache"]));
+        assert!(
+            validate_sandbox_posture(&request).is_err(),
+            "an entry names one absolute directory"
+        );
+        request.sandbox = Some(sandbox(Some(Static), &["/srv/cache"]));
+        request.agents = vec![test_agent_choice(AgentSoftware::Acp)];
+        match validate_sandbox_posture(&request) {
+            Err(ServerError::BadRequest(why)) => {
+                assert!(
+                    why.contains("an agent launched over ACP does not apply"),
+                    "{why}"
+                );
+            }
+            other => panic!("over ACP: expected a 400, got {other:?}"),
+        }
     }
 
     fn write_matching_task_config(

@@ -1465,7 +1465,7 @@ async fn stdio_target(
     let (manifest, source) =
         resolved.ok_or_else(|| format!("Extension '{}' is not installed", record.extension))?;
     let builtin = matches!(source, ah_extensions::builtin::ExtensionSource::Builtin(_));
-    let sandbox = session_sandbox_profile(state, tenant, record.session_id.as_deref()).await;
+    let sandbox = session_sandbox_profile(state, tenant, record.session_id.as_deref()).await?;
     // The session's trust class, grant marker and frozen binding list, from
     // this server's own record of the session (platform TPWI connector hosts
     // rule 9; DSC M8 item 6), never from the proposal or the request. A record
@@ -1500,13 +1500,17 @@ async fn stdio_target(
 /// does not know (any more), or one that recorded no sandbox configuration,
 /// gets the local default profile: the dynamic posture, no containers, no KVM.
 /// The call runs in a sandbox either way.
+///
+/// # Errors
+///
+/// The session's sandbox hides or overlays a place ([`approved_call_sandbox`]).
 async fn session_sandbox_profile(
     state: &AppState,
     tenant: &TenantContext,
     session_id: Option<&str>,
-) -> ApprovedCallSandbox {
+) -> Result<ApprovedCallSandbox, String> {
     let Some(session_id) = session_id else {
-        return ApprovedCallSandbox::default();
+        return Ok(ApprovedCallSandbox::default());
     };
     let session = state
         .session_store
@@ -1529,7 +1533,23 @@ async fn session_sandbox_profile(
             None
         }
     };
-    config.map_or_else(ApprovedCallSandbox::default, |config| ApprovedCallSandbox {
+    approved_call_sandbox(&config.unwrap_or_default())
+}
+
+/// `config` as an approved call's sandbox applies it. That sandbox takes no
+/// hidden and no overlaid place, so a list of them is refused, naming the
+/// setting (`ah_config_types::sandbox::path_lists_refusal`).
+fn approved_call_sandbox(
+    config: &ah_rest_api_contract::SandboxConfig,
+) -> Result<ApprovedCallSandbox, String> {
+    if let Some((_, why)) = ah_config_types::sandbox::path_lists_refusal(
+        ah_config_types::sandbox::PathListLauncher::Neither("an approved connector call"),
+        &config.blacklist_paths,
+        &config.overlay_paths,
+    ) {
+        return Err(why);
+    }
+    Ok(ApprovedCallSandbox {
         static_mode: config.mode == Some(ah_rest_api_contract::SandboxMode::Static),
         allow_containers: config.containers.unwrap_or(false),
         allow_kvm: config.allow_kvm.unwrap_or(false),
@@ -2512,4 +2532,36 @@ pub async fn reject_proposal(
         note,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An approved call's sandbox takes no hidden and no overlaid place, so the
+    /// call of a session that names one is refused in either mode, naming the
+    /// setting. Control: without a list the session's profile is applied.
+    #[test]
+    fn an_approved_call_of_a_session_with_a_path_list_is_refused() {
+        for mode in ["static", "dynamic"] {
+            let config = |sandbox: Value| -> ah_rest_api_contract::SandboxConfig {
+                serde_json::from_value(sandbox).expect("a sandbox")
+            };
+            for key in ["blacklist-paths", "overlay-paths"] {
+                let sandbox = config(json!({ "mode": mode, key: ["/srv/place"] }));
+                let Err(why) = approved_call_sandbox(&sandbox) else {
+                    panic!("{key}: the call was not refused");
+                };
+                assert!(
+                    why.contains(&format!("sandbox.{key} names \"/srv/place\"")),
+                    "{key}: {why}"
+                );
+            }
+            let applied =
+                approved_call_sandbox(&config(json!({ "mode": mode, "containers": true })))
+                    .expect("the control");
+            assert_eq!(applied.static_mode, mode == "static");
+            assert!(applied.allow_containers);
+        }
+    }
 }

@@ -545,7 +545,7 @@ pub fn require_token_channel(server: &reqwest::Url, allow_plain_http: bool) -> C
 /// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 /// Only literal addresses and the name `localhost` count: a name that merely
 /// resolves to a loopback address today could resolve elsewhere tomorrow.
-fn url_host_is_loopback(url: &reqwest::Url) -> bool {
+pub(crate) fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),

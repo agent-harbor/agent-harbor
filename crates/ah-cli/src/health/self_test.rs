@@ -380,7 +380,7 @@ async fn test_sandbox_quick() -> SelfTestResult {
                 )
             } else {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let error_line = stderr.lines().next().unwrap_or("Unknown error").trim();
+                let error_line = failure_reason(&stderr);
 
                 // Some sandbox failures are expected in certain environments
                 if stderr.contains("permission denied")
@@ -401,6 +401,22 @@ async fn test_sandbox_quick() -> SelfTestResult {
         }
         Err(e) => SelfTestResult::fail(test_name, duration, format!("Failed to execute: {}", e)),
     }
+}
+
+/// Why `ah sandbox` failed, from its standard error, where its log and its
+/// warnings come too: the first line that is an error of `ah` or of the
+/// sandbox's setup, else the first that is not a warning.
+fn failure_reason(stderr: &str) -> &str {
+    let setup = "agent-harbor sandbox: ";
+    let not_a_warning = |line: &&str| {
+        !line.is_empty() && !line.strip_prefix(setup).unwrap_or(line).starts_with("warning: ")
+    };
+    let mut lines = stderr.lines().map(str::trim).filter(not_a_warning);
+    lines
+        .clone()
+        .find(|line| line.starts_with("Error: ") || line.starts_with(setup))
+        .or_else(|| lines.next())
+        .unwrap_or("Unknown error")
 }
 
 /// Test snapshot daemon connectivity (optional)
@@ -496,4 +512,24 @@ pub fn format_human_readable(report: &SelfTestReport) -> String {
     }
 
     output
+}
+
+#[cfg(test)]
+mod failure_reason_tests {
+    use super::failure_reason;
+
+    // Falsifying mutation: take the first line, whatever it is.
+    #[test]
+    fn the_reason_is_neither_a_warning_nor_the_log() {
+        let before = "warning: made-up limits\n\nmade-up time  INFO started\n\
+                      agent-harbor sandbox: warning: a made-up copy\n";
+        for reason in [
+            "Error: the made-up reason",
+            "agent-harbor sandbox: the made-up reason",
+        ] {
+            assert_eq!(failure_reason(&format!("{before}{reason}\nmore\n")), reason);
+        }
+        assert_eq!(failure_reason("warning: a\nmade-up\n"), "made-up");
+        assert_eq!(failure_reason("warning: made-up limits\n"), "Unknown error");
+    }
 }

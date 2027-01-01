@@ -420,6 +420,26 @@ pub async fn tenant_middleware(
                     return crate::error::ServerError::Forbidden(refusal).into_response();
                 }
             }
+            // A role that only reads sends little but reads. Decided
+            // here, with the role and before any handler, so a route added
+            // later is refused as well.
+            if let Some(sentence) = crate::read_only_roles::refusal(
+                principal.role.as_deref(),
+                &method_for_audit,
+                req.uri(),
+                req.headers(),
+            ) {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "read_only_role_refused",
+                    role = ?principal.role,
+                    org_id = %tenant_ctx.org_id().as_str(),
+                    method = %method_for_audit,
+                    path = %path_for_audit,
+                    "refused a request of a role that only reads"
+                );
+                return crate::error::ServerError::Forbidden(sentence).into_response();
+            }
             let manager_token = manager_caller.0.is_some();
             req.extensions_mut().insert(manager_caller);
             req.extensions_mut().insert(RequestPrincipal(claims));

@@ -2810,25 +2810,29 @@ async fn continuation_as(hub: &Hub, session: &str, role: &str) -> (u16, String, 
 /// The Manager's session belongs to the organization and to no team, so a
 /// plain member cannot name it on the continuation route of a multi-tenant
 /// server: the answer is the one for a session that does not exist, and
-/// nothing is created or sent. The member is a `viewer`, the platform's
-/// default organization role, without a workspace grant; a member whose grant
-/// gives a workspace role of operator or higher is not this case.
+/// nothing is created or sent. The member has a role of the organization's own
+/// that may change things (a `viewer` is refused before any route)
+/// and no workspace grant; a member whose grant gives a workspace role of
+/// operator or higher is not this case.
 ///
 /// Falsifying mutation: let every organization role address an
 /// organization-level session and the answer is no longer `404`.
 #[test]
-fn a_viewer_without_a_grant_cannot_continue_the_managers_session() {
-    run_large("manager-continuation-viewer", || async {
+fn a_member_without_a_grant_cannot_continue_the_managers_session() {
+    let (tell, told) = std::sync::mpsc::channel();
+    run_large("manager-continuation-member", move || async move {
         let hub = Hub::start(HubSpec {
             resolved_roles: true,
             ..HubSpec::new(Shape::MultiTenant)
         })
         .await;
         let manager = manager_session_of(&hub, ORG_A).await;
-        let (status, answer, created) = continuation_as(&hub, &manager, "viewer").await;
-        assert_eq!(status, 404, "a viewer's continuation: {answer}");
-        assert!(!created, "a refused continuation created something");
+        let answered = continuation_as(&hub, &manager, "member").await;
+        tell.send(answered).expect("the test waits for the answer");
     });
+    let (status, answer, created) = told.recv().expect("the scenario sent its answer");
+    assert_eq!(status, 404, "a member's continuation: {answer}");
+    assert!(!created, "a refused continuation created something");
 }
 
 /// What the continuation route answers an organization operator for the

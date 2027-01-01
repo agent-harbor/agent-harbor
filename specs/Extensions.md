@@ -2266,6 +2266,48 @@ unchanged. **macOS** has no per-host egress primitive (SBPL `network-outbound` i
 IP-literal, no SNI), so the macOS launch path keeps the coarse clamp for any
 restricted posture rather than faking per-host enforcement.
 
+A launch whose network can't be limited for a third-party Extension is refused,
+naming the Extension and what the person can do instead: one without a sandbox,
+in a devcontainer or a VM, on an enrolled executor, and one where only a role
+adds the Extension. For now, so is a launch in which a third-party Extension
+comes together with any Extension that declares an `http`/`sse` host. A
+third-party Extension with a prompt program is refused everywhere before the
+program runs, since Agent Harbor itself runs it, outside the session's sandbox.
+A server starts a task that asks for a third-party Extension only when the
+task's `sandbox` names the `local` profile and has `allow-network` false, the
+task works in a Git worktree of its own (`working_copy_mode` `git_worktree`), its
+agent runs on that server, and the Extension's manifest can be read, declares no
+such host and has no prompt program. A task that names no profile runs in the one
+that the server's configuration selects, which may be another one, so it is
+refused. So is one in any other working copy mode or in none: the server writes
+the Extension's files into the session's folder, and in the other modes that may
+be the folder of other sessions. The mode alone isn't enough: before it writes a
+file, the server looks at the folder that the agent starts in, and refuses unless
+that is a linked Git worktree, and neither the task's folder nor the one that the
+session's record named before. A session that is woken gets its files in the folder
+its agent starts in. Refused, too, is one whose launch envelope runs the agent in
+a devcontainer, in a VM or, with `--cloud`, at its vendor.
+
+For this rule an Extension is third-party when any of these holds; the ones built
+into Agent Harbor never are:
+
+- a repository's own configuration names it, whoever else names it too;
+- it is named by a path;
+- its folder has no record of its install, or one that can't be read or that names
+  no known publisher;
+- its manifest or a file that the manifest declares isn't what the record names
+  any more;
+- it is in a prompt that a session took over from another, and neither the
+  session's configuration nor a request of the sessions it comes from names it;
+- an enrolled executor is to run it and the server doesn't have it.
+
+A session started later in a task, or from a session of another one, works among
+the files that the earlier sessions were given, so their Extensions count for it
+too. That one of them was removed since, or isn't granted any more, doesn't
+refuse the later session, unless the earlier one ran with its network off: only
+such a session could have been given a third-party one.
+_Proposed 2026-12-31, pending approval._
+
 The enforcement is layered into tiers of increasing strength: **(1)** static-IP
 allowlist (resolve declared hosts once at launch — the EX8 interim, superseded);
 **(2)** DNS-informed dynamic allowlist (the mechanism above — EX8b, current);

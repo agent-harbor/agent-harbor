@@ -91,9 +91,10 @@
 //! ## The namespace-creation program
 //!
 //! [`build_deny_namespace_creation_seccomp_program`] compiles the namespace
-//! rules above **alone**: `unshare` and `setns` outright, `clone` with any
-//! `CLONE_NEW*` flag and every `clone3` (`ENOSYS`), on the same default-allow
-//! base. sandbox-core's `ProcessManager::with_namespace_creation_denied`
+//! rules above, `unshare` and `setns` outright, `clone` with any
+//! `CLONE_NEW*` flag and every `clone3` (`ENOSYS`), and the terminal rules
+//! ([`add_terminal_rules`]), on the same default-allow base.
+//! sandbox-core's `ProcessManager::with_namespace_creation_denied`
 //! installs it on the workload of a sandbox whose `containers` setting is
 //! off (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9): such a sandbox
 //! must not create the user namespace a rootless container runtime starts
@@ -101,7 +102,19 @@
 //! under `debug = true`, `mount`, `io_uring`, `keyctl`, the socket families,
 //! ...), which `containers` does not govern.
 //!
-//! Building this program never requires kernel privileges — `libseccomp`
+//! ## The terminal program
+//!
+//! [`build_terminal_injection_seccomp_program`] compiles the terminal rules
+//! **alone**: `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` with `EPERM`, on the
+//! same default-allow base, for the native architecture and the 32-bit ones
+//! (i386 and x32 on x86_64, 32-bit ARM on aarch64), so that a 32-bit program
+//! keeps working and cannot inject terminal input
+//! either. sandbox-core installs it on every launch that
+//! asks for neither program above (a sandbox whose `containers` setting is
+//! on, `ah branch exec`), so that the terminal rules hold on every launch:
+//! every program of this module holds them, and nothing turns them off.
+//!
+//! Building these programs never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
 //! it is safe to construct in the supervisor before it forks the sandbox.
 
@@ -307,30 +320,72 @@ impl DenyRiskySeccompProgram {
 /// is returned to the caller, which MUST refuse to launch the sandbox
 /// rather than run the agent unfiltered.
 pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
-    build_program("deny-risky", DENIED_SYSCALLS, add_argument_rules)
+    build_program("deny-risky", DENIED_SYSCALLS, add_argument_rules, &[])
 }
 
 /// Build the namespace-creation program (see the module documentation):
-/// the deny-risky program's namespace rules alone, so that the workload
-/// cannot create a namespace, a user namespace in particular, and every
-/// other syscall keeps its default. Fails closed, as
-/// [`build_deny_risky_seccomp_program`] does.
+/// the deny-risky program's namespace and terminal rules, so that the
+/// workload can neither create a namespace, a user namespace in particular,
+/// nor inject terminal input, and every other syscall keeps its default.
+/// Fails closed, as [`build_deny_risky_seccomp_program`] does.
 pub fn build_deny_namespace_creation_seccomp_program() -> Result<DenyRiskySeccompProgram> {
     build_program(
         "namespace-creation",
         NAMESPACE_SYSCALLS,
-        add_namespace_rules,
+        add_namespace_and_terminal_rules,
+        &[],
     )
 }
 
-/// Compile a default-allow program that denies each of `denied` with
-/// `EPERM` and whatever `argument_rules` adds, and export it into a fresh
-/// anonymous memory fd. `label` names the program in errors and logs.
-fn build_program(
+/// Build the terminal program (see the module documentation): the
+/// deny-risky program's terminal rules alone, for a launch that installs
+/// neither program above, for the native architecture and the 32-bit ones
+/// its programs may also use ([`TERMINAL_COMPAT_ARCHES`]). Fails closed, as
+/// [`build_deny_risky_seccomp_program`] does.
+pub fn build_terminal_injection_seccomp_program() -> Result<DenyRiskySeccompProgram> {
+    build_program(
+        "terminal-injection",
+        &[],
+        add_terminal_rules,
+        TERMINAL_COMPAT_ARCHES,
+    )
+}
+
+/// The architectures besides the native one that the terminal program holds,
+/// with the same rules: the ones a program on this machine may call the
+/// kernel through. On x86_64, i386 (`int 0x80`: Wine, i386 containers, old
+/// SDK tools) and x32; on aarch64, 32-bit ARM. A launch that installs only
+/// the terminal program (a sandbox with `containers = true`, the bound branch
+/// view) installs no other filter, and a 32-bit call there must keep working
+/// instead of being killed as an unknown architecture. The deny-risky and
+/// namespace-creation programs hold the native architecture alone.
+#[cfg(target_arch = "x86_64")]
+const TERMINAL_COMPAT_ARCHES: &[(&str, u32)] = &[("i386", SCMP_ARCH_X86), ("x32", SCMP_ARCH_X32)];
+#[cfg(target_arch = "aarch64")]
+const TERMINAL_COMPAT_ARCHES: &[(&str, u32)] = &[("arm", SCMP_ARCH_ARM)];
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const TERMINAL_COMPAT_ARCHES: &[(&str, u32)] = &[];
+
+/// A libseccomp filter context, released when dropped.
+struct CtxGuard(scmp_filter_ctx);
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        unsafe { seccomp_release(self.0) };
+    }
+}
+
+/// A default-allow context for `arch` (`None`: the native architecture
+/// alone; `Some(token)`: that architecture alone) that denies each of
+/// `denied` with `EPERM` and whatever `argument_rules` adds. Every rule is
+/// given with its native syscall number, which libseccomp translates to the
+/// context's architecture by name. `label` names the program in errors.
+fn new_context(
     label: &str,
+    arch: Option<(&str, u32)>,
     denied: &[&str],
     argument_rules: fn(scmp_filter_ctx) -> Result<usize>,
-) -> Result<DenyRiskySeccompProgram> {
+) -> Result<CtxGuard> {
     // Default action ALLOW: we are a deny-risky filter, not a strict
     // allowlist (a supervisor-less allowlist that lets an arbitrary agent
     // run would have to enumerate the entire libc/runtime syscall surface
@@ -341,14 +396,22 @@ fn build_program(
             "seccomp_init failed for the {label} program"
         )));
     }
-    // RAII guard so every early return releases the context.
-    struct CtxGuard(scmp_filter_ctx);
-    impl Drop for CtxGuard {
-        fn drop(&mut self) {
-            unsafe { seccomp_release(self.0) };
+    // The guard releases the context on every early return.
+    let guard = CtxGuard(ctx);
+    if let Some((name, token)) = arch {
+        let ret = unsafe { seccomp_arch_add(guard.0, token) };
+        if ret != 0 {
+            return Err(Error::FilterInstall(format!(
+                "seccomp_arch_add({name}) failed for the {label} program: {ret}"
+            )));
+        }
+        let ret = unsafe { seccomp_arch_remove(guard.0, SCMP_ARCH_NATIVE) };
+        if ret != 0 {
+            return Err(Error::FilterInstall(format!(
+                "seccomp_arch_remove(native) failed for the {label} program's {name} part: {ret}"
+            )));
         }
     }
-    let guard = CtxGuard(ctx);
 
     let deny_action = SCMP_ACT_ERRNO(libc::EPERM as u16);
     let mut added = 0usize;
@@ -370,12 +433,44 @@ fn build_program(
         added += 1;
     }
     added += argument_rules(guard.0)?;
-    debug!("seccomp: {label} filter added {added} rules");
+    let part = arch.map_or("native", |(name, _)| name);
+    debug!("seccomp: {label} filter ({part}) added {added} rules");
     if added == 0 {
         // Defensive: a filter that denies nothing is not a sandbox.
         return Err(Error::FilterInstall(format!(
-            "{label} seccomp program ended up empty (no syscalls resolved)"
+            "{label} seccomp program ({part}) ended up empty (no syscalls resolved)"
         )));
+    }
+    Ok(guard)
+}
+
+/// Compile a default-allow program that denies each of `denied` with
+/// `EPERM` and whatever `argument_rules` adds, for the native architecture
+/// and each of `compat_arches`, and export it into a fresh anonymous memory
+/// fd. `label` names the program in errors and logs.
+///
+/// libseccomp refuses an exact rule (`seccomp_rule_add_exact_array`) in a
+/// context of several architectures, so each architecture is compiled in a
+/// context of its own and merged into the native one (`seccomp_merge`).
+/// A system call of an architecture the program does not hold is killed
+/// (libseccomp's default bad-architecture action).
+fn build_program(
+    label: &str,
+    denied: &[&str],
+    argument_rules: fn(scmp_filter_ctx) -> Result<usize>,
+    compat_arches: &[(&str, u32)],
+) -> Result<DenyRiskySeccompProgram> {
+    let guard = new_context(label, None, denied, argument_rules)?;
+    for &(name, token) in compat_arches {
+        let part = new_context(label, Some((name, token)), denied, argument_rules)?;
+        let ret = unsafe { seccomp_merge(guard.0, part.0) };
+        if ret != 0 {
+            return Err(Error::FilterInstall(format!(
+                "seccomp_merge of the {label} program's {name} part failed: {ret}"
+            )));
+        }
+        // On success the merge took the context over and released it.
+        std::mem::forget(part);
     }
 
     // Create an anonymous in-memory fd to hold the exported cBPF program.
@@ -485,10 +580,50 @@ fn add_namespace_rules(ctx: scmp_filter_ctx) -> Result<usize> {
     Ok(added)
 }
 
+/// The namespace-creation program's argument rules: [`add_namespace_rules`]
+/// and [`add_terminal_rules`]. Returns the number of rules added.
+fn add_namespace_and_terminal_rules(ctx: scmp_filter_ctx) -> Result<usize> {
+    Ok(add_namespace_rules(ctx)? + add_terminal_rules(ctx)?)
+}
+
+/// The bits of a 64-bit argument register that a 32-bit argument occupies.
+const LOW_32_BITS: u64 = 0xffff_ffff;
+
+/// A comparison of the low 32 bits of argument `arg` with those of `value`,
+/// the upper half ignored, as the kernel ignores it for a 32-bit argument
+/// (see [`add_argument_rules`]).
+fn low_32_bits_equal(arg: u32, value: u64) -> scmp_arg_cmp {
+    scmp_arg_cmp {
+        arg,
+        op: scmp_compare::SCMP_CMP_MASKED_EQ,
+        datum_a: LOW_32_BITS,
+        datum_b: value & LOW_32_BITS,
+    }
+}
+
+/// Add the terminal rules: each of [`DENIED_TERMINAL_IOCTLS`] fails with
+/// `EPERM`, the request compared on its low 32 bits only (`ioctl` takes an
+/// `unsigned int cmd`, see [`add_argument_rules`]). Returns the number of
+/// rules added.
+fn add_terminal_rules(ctx: scmp_filter_ctx) -> Result<usize> {
+    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
+    let ioctl = resolve_required("ioctl")?;
+    for (name, request) in DENIED_TERMINAL_IOCTLS {
+        add_exact(
+            ctx,
+            &format!("ioctl({name})"),
+            eperm,
+            ioctl,
+            &[low_32_bits_equal(1, *request)],
+        )?;
+    }
+    Ok(DENIED_TERMINAL_IOCTLS.len())
+}
+
 /// Add the argument-conditioned denials: namespace creation through
 /// `clone(2)` and `clone3(2)` ([`add_namespace_rules`]), terminal input
-/// injection through `ioctl(2)` and `socket(2)` outside
-/// [`ALLOWED_SOCKET_FAMILIES`]. Returns the number of rules added.
+/// injection through `ioctl(2)` ([`add_terminal_rules`]) and `socket(2)`
+/// outside [`ALLOWED_SOCKET_FAMILIES`]. Returns the number of rules added.
 ///
 /// `ioctl` and `socket` take the argument as a 32-bit value (`unsigned int
 /// cmd`, `int family`), and the kernel ignores the upper half of the 64-bit
@@ -512,31 +647,11 @@ fn add_namespace_rules(ctx: scmp_filter_ctx) -> Result<usize> {
 /// fails rather than rewrites a rule it cannot express as given on the
 /// target architecture (on x86_64 and aarch64 every rule is exact).
 fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
-    const LOW_32_BITS: u64 = 0xffff_ffff;
-
     let add = |label: &str, action: u32, nr: libc::c_int, cmp: scmp_arg_cmp| -> Result<()> {
         add_exact(ctx, label, action, nr, &[cmp])
     };
-    let low_32_bits_equal = |arg: u32, value: u64| scmp_arg_cmp {
-        arg,
-        op: scmp_compare::SCMP_CMP_MASKED_EQ,
-        datum_a: LOW_32_BITS,
-        datum_b: value & LOW_32_BITS,
-    };
 
-    let mut added = add_namespace_rules(ctx)?;
-    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
-
-    let ioctl = resolve_required("ioctl")?;
-    for (name, request) in DENIED_TERMINAL_IOCTLS {
-        add(
-            &format!("ioctl({name})"),
-            eperm,
-            ioctl,
-            low_32_bits_equal(1, *request),
-        )?;
-        added += 1;
-    }
+    let mut added = add_namespace_and_terminal_rules(ctx)?;
 
     let socket = resolve_required("socket")?;
     let unsupported = SCMP_ACT_ERRNO(libc::EAFNOSUPPORT as u16);
@@ -652,7 +767,8 @@ mod tests {
     }
 
     /// The namespace-creation program builds, reads back, and is smaller
-    /// than the deny-risky program, whose namespace rules it is: each name
+    /// than the deny-risky program, whose namespace and terminal rules it
+    /// is: each name
     /// it denies outright is one the deny-risky program denies too.
     #[test]
     fn namespace_creation_program_is_the_deny_risky_namespace_rules() {
@@ -673,6 +789,46 @@ mod tests {
             narrow.len(),
             full.len()
         );
+    }
+
+    /// The terminal program builds and holds this machine's 32-bit
+    /// architecture besides the native one (i386 on x86_64, 32-bit ARM on
+    /// aarch64, named here, not taken from [`TERMINAL_COMPAT_ARCHES`]): its
+    /// program compares the architecture word with that architecture's audit
+    /// token. x32 shares x86_64's token and is told by its syscall numbers,
+    /// so the probe test covers it. The deny-risky and namespace-creation
+    /// programs hold the native architecture alone.
+    #[test]
+    fn terminal_program_holds_the_32_bit_architectures() {
+        let instructions = |program: Result<DenyRiskySeccompProgram>| {
+            program.expect("program builds").instructions().expect("program reads back")
+        };
+        let compares =
+            |program: &[libc::sock_filter], token: u32| program.iter().any(|insn| insn.k == token);
+        let terminal = instructions(build_terminal_injection_seccomp_program());
+        let namespace = instructions(build_deny_namespace_creation_seccomp_program());
+        let full = instructions(build_deny_risky_seccomp_program());
+        let expected: &[(&str, u32)] = if cfg!(target_arch = "x86_64") {
+            &[("i386", SCMP_ARCH_X86)]
+        } else if cfg!(target_arch = "aarch64") {
+            &[("arm", SCMP_ARCH_ARM)]
+        } else {
+            &[]
+        };
+        for &(name, token) in expected {
+            assert!(
+                compares(&terminal, token),
+                "the terminal program does not hold {name}"
+            );
+            assert!(
+                !compares(&namespace, token),
+                "the namespace-creation program holds {name}"
+            );
+            assert!(
+                !compares(&full, token),
+                "the deny-risky program holds {name}"
+            );
+        }
     }
 
     /// Reading the program back as instructions yields exactly the exported

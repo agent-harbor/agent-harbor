@@ -136,7 +136,7 @@ impl ScopedMachine {
     }
 }
 
-/// A shim that exists and answers `--version`, which is all detection asks.
+/// A stand-in for an installed agent. Detection only looks for it.
 fn write_shim(path: &Path) -> Result<()> {
     ah_test_process_tree::write_executable(path, "#!/bin/sh\necho 'shim 1.0.0'\n")?;
     Ok(())

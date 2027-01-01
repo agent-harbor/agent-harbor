@@ -1189,6 +1189,7 @@ pub async fn run_in_branch(
                 source_path,
                 &cwd,
                 argv,
+                Vec::new(),
                 &mut |_| {},
             )
             .await?;
@@ -1332,6 +1333,20 @@ pub(crate) async fn reexec_in_bound_view(
                 stop_signal: Some(signal),
             });
         }
+        // What this process holds for the launch: the re-run starts over from
+        // its arguments and reads it again. The view forks the re-run, which
+        // has the pipe open when `started` is called.
+        let mut handed_over = ah_proc_contain::launch_secrets::hand_to_forked_rerun()
+            .context("handing the launch's secrets to the re-run")?;
+        let handed_over_env = handed_over
+            .iter()
+            .map(|read| {
+                (
+                    ah_proc_contain::launch_secrets::FD_ENV.to_string(),
+                    std::os::fd::AsRawFd::as_raw_fd(read).to_string(),
+                )
+            })
+            .collect();
         let leftovers = leftovers::SessionLeftovers::adopt();
         let status = run_in_bound_view(
             branch_id,
@@ -1339,7 +1354,9 @@ pub(crate) async fn reexec_in_bound_view(
             source_path,
             source_path,
             &argv,
+            handed_over_env,
             &mut |pid| {
+                drop(handed_over.take());
                 leftovers.session_started(pid);
                 // `sandbox-core` forwards termination signals to the agent from
                 // now on. One that arrived between the check above and that point
@@ -1386,6 +1403,7 @@ pub(crate) async fn reexec_in_bound_view(
             source_path,
             source_path,
             &argv,
+            Vec::new(),
             &mut |_| {},
         )
         .await
@@ -1396,7 +1414,8 @@ pub(crate) async fn reexec_in_bound_view(
     }
 }
 
-/// Run `argv` with the branch bound over its source and the separate launch cwd.
+/// Run `argv` with the branch bound over its source and the separate launch cwd,
+/// in this process's environment and `env`.
 ///
 /// What is bound is planned by [`plan_view_binding`] from this process's mount
 /// table: the clone's dataset root over the source dataset's mount point when
@@ -1430,6 +1449,7 @@ pub(crate) async fn run_in_bound_view(
     source_path: &Path,
     cwd: &Path,
     argv: &[OsString],
+    env: Vec<(String, String)>,
     started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {
     use sandbox_core::namespaces::NamespaceConfig;
@@ -1501,7 +1521,7 @@ pub(crate) async fn run_in_bound_view(
         // process before we got here, and `ah branch exec` is a launcher, not a
         // sandbox — stripping the caller's environment would break the very
         // commands the spec shows being stacked on it.
-        env: Vec::new(),
+        env,
         tmpfs_size: None,
         net_isolation: false,
         allow_internet: true,
@@ -1544,6 +1564,7 @@ pub(crate) async fn run_in_bound_view(
     source_path: &Path,
     _cwd: &Path,
     _argv: &[OsString],
+    _env: Vec<(String, String)>,
     _started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {
     // [`plan_branch_view`] never asks for a bound view off Linux, so reaching

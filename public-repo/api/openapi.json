@@ -11824,7 +11824,7 @@
               },
               {
                 "$ref": "#/components/schemas/SecretShieldingConfig",
-                "description": "Outbound Secret Shielding manifest for the session.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nand never returned to the caller. See `CreateTaskRequest.secret_shielding`\nand `specs/Outbound-Secret-Shielding.md`."
+                "description": "Outbound Secret Shielding manifest for the session.\n\nSecret shielding is a help against accidental disclosure. It doesn't cover\nevery launch or every request, so don't rely on it to keep a secret from a\nmodel provider.\n\nA request cannot turn shielding on: one with the mode `on` or `strict`, with\n`patterns: true` or with `secrets` is refused with `400` before anything is\ncreated. The shield is set in the `[secret-shielding]` configuration.\n\nSee `specs/Outbound-Secret-Shielding.md`."
               }
             ]
           },
@@ -12157,7 +12157,7 @@
               },
               {
                 "$ref": "#/components/schemas/SecretShieldingConfig",
-                "description": "Outbound Secret Shielding manifest for the task.\n\nDeclares which local project secrets the LLM proxy must keep out of\nprovider traffic. Server-provided values merge over the executor's\nuser/project/org config. Secret **values** are resolved on the executor\nat session start and are never returned to the caller; this block carries\nonly the manifest (`mode`, `patterns`, and known-value source declarations).\n\nSee `specs/Outbound-Secret-Shielding.md`."
+                "description": "Outbound Secret Shielding manifest for the task.\n\nSecret shielding is a help against accidental disclosure. It doesn't cover\nevery launch or every request, so don't rely on it to keep a secret from a\nmodel provider.\n\nA request cannot turn shielding on: one with the mode `on` or `strict`, with\n`patterns: true` or with `secrets` is refused with `400` before anything is\ncreated. The shield is set in the `[secret-shielding]` configuration.\n\nSee `specs/Outbound-Secret-Shielding.md`."
               }
             ]
           },
@@ -12788,7 +12788,8 @@
           "reported-accounts-not-held",
           "named-starting-point-conflicts-with-starting-point",
           "session-history-undetermined",
-          "named-starting-point-sub-sessions-unsupported"
+          "named-starting-point-sub-sessions-unsupported",
+          "named-starting-point-leaves-repositories-out"
         ]
       },
       "DiagnosticSeverity": {

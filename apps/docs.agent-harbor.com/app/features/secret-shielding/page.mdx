@@ -1,6 +1,8 @@
 # Secret Shielding
 
-Secret Shielding keeps your **local, project-specific secrets** — API keys, passwords, private keys, connection strings — from ever reaching the third-party LLM provider, while letting the agent keep working with the real values.
+Secret Shielding swaps your **local, project-specific secrets** — API keys, passwords, private keys, connection strings — for placeholders in the requests to the third-party LLM provider, while letting the agent keep working with the real values.
+
+> Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
 
 When an agent reads a `.env` file, prints `~/.aws/credentials`, or includes a `*.pem` in a diff, those values would normally travel to the model provider, where they can be logged or captured into a future training run. With Secret Shielding enabled, Agent Harbor's proxy **reversibly tokenizes** those values: it swaps each real secret for a neutral placeholder on the way _to_ the model, and swaps it back on the way _back_ to the agent.
 
@@ -9,7 +11,7 @@ agent ──request: prompt contains REAL secret──▶ PROXY ──secret →
 agent ◀──restored: placeholder → REAL secret──  PROXY ◀──response w/ placeholder── LLM provider
 ```
 
-The provider only ever sees placeholders like `[AH_TKN_a8k2c3d4]`. The agent stays fully functional, because the placeholder is restored to the real value before the agent acts on it — so when the model says "write this key to `config.yaml`", the agent writes the **real** key, not a redaction marker.
+In a shielded request the provider sees placeholders like `[AH_TKN_a8k2c3d4]`. The agent stays fully functional, because the placeholder is restored to the real value before the agent acts on it — so when the model says "write this key to `config.yaml`", the agent writes the **real** key, not a redaction marker.
 
 > **This is not redaction.** Tools that replace secrets with an irreversible `[REDACTED]` marker break the agent — it can never use the secret afterwards. Secret Shielding is reversible, so the agent keeps working.
 
@@ -27,7 +29,7 @@ Secret Shielding is configured from the `[secret-shielding]` table in your Agent
 
 ```toml
 [secret-shielding]
-mode = "strict"          # off | on | strict
+mode = "on"              # off | on
 patterns = true          # also catch undeclared secret-shaped values
 
 # Known-value sources (primary). The proxy loads the exact secret strings
@@ -39,29 +41,39 @@ values     = []          # explicit literals or secret-store refs (inline litera
 min-length = 8           # ignore trivially short values to avoid over-matching
 ```
 
-A user who declares secrets in `[secret-shielding]` gets shielding automatically — no per-run flags needed.
+With `mode = "on"` and your secrets in `[secret-shielding]`, no per-run flags are needed.
 
 ### Modes
 
-| Mode     | Behavior                                                                                                                                             |
-| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `off`    | No shielding.                                                                                                                                        |
-| `on`     | Best-effort: tokenize known + detected secrets; if a request body can't be fully scanned, forward it and record a degraded event.                    |
-| `strict` | Fail-closed: if an outbound request body can't be fully scanned, **block** it rather than risk leaking a secret. Recommended for sensitive projects. |
+| Mode     | Behavior                                                                                                                          |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `off`    | No shielding.                                                                                                                     |
+| `on`     | Best-effort: tokenize known + detected secrets; if a request body can't be fully scanned, forward it and record a degraded event. |
+| `strict` | Not available: a launch that asks for it is refused.                                                                              |
+
+### Launches that are refused
+
+A launch ends before anything starts when the shielding you ask for would not be what the agent gets:
+
+- `strict` is set anywhere: with `--secret-shield`, in `AH_SECRET_SHIELD_MODE` or in any configuration file or setting, also beside a lower value. Set it to `on` or `off` there.
+- Shielding is `on`, but the agent runs without the proxy that masks: with `--no-monitoring`, inside a captured session, on another computer's server or an executor, in a guest, for `ah ask`, a cloud session or the resume of an archived one.
+- A `--secret-shield` or `--shield-*` flag, or `AH_SECRET_SHIELD_MODE`, would not reach the proxy.
+
+The message names the place. To go on without shielding, set the mode to `off`.
 
 ### CLI flags
 
-These work on the direct launchers (`ah claude`, `ah codex`, …), `ah agent start`, `ah agent record`, and `ah review`, and override config for that run:
+These work on the direct launchers (`ah claude`, `ah codex`, …) and override config for that run:
 
-| Flag                                | Purpose                                                              |
-| ----------------------------------- | -------------------------------------------------------------------- |
-| `--secret-shield <off\|on\|strict>` | Set the mode for this run.                                           |
-| `--shield-secret <VALUE\|@FILE>`    | Add a known secret value (or read it from `@FILE`). Repeatable.      |
-| `--shield-from <PATH\|GLOB>`        | Add secret-bearing files to scan (e.g. `.env`, `*.pem`). Repeatable. |
-| `--shield-patterns <on\|off>`       | Toggle the detect-secrets-style backstop for undeclared secrets.     |
+| Flag                             | Purpose                                                              |
+| -------------------------------- | -------------------------------------------------------------------- |
+| `--secret-shield <off\|on>`      | Set the mode for this run.                                           |
+| `--shield-secret <VALUE\|@FILE>` | Add a known secret value (or read it from `@FILE`). Repeatable.      |
+| `--shield-from <PATH\|GLOB>`     | Add secret-bearing files to scan (e.g. `.env`, `*.pem`). Repeatable. |
+| `--shield-patterns <on\|off>`    | Toggle the detect-secrets-style backstop for undeclared secrets.     |
 
 ```sh
-ah claude --secret-shield strict --shield-from .env --shield-secret @~/.config/app/token
+ah claude --secret-shield on --shield-from .env --shield-secret @~/.config/app/token
 ```
 
 ## How detection works
@@ -74,7 +86,7 @@ ah claude --secret-shield strict --shield-from .env --shield-secret @~/.config/a
 Each session reports its shielding posture and emits events you can see in the session timeline and `/sessions/{id}/events` — the secret **value is never logged**, only its name and counts:
 
 - `SecretShielded` — a value was tokenized on a request (or restored on a response).
-- `SecretLeakBlocked` — in `strict` mode, a request was blocked because it couldn't be safely scanned.
+- `SecretLeakBlocked` — a request was blocked because it couldn't be safely scanned.
 - `SecretShieldDegraded` — `on` mode forwarded something it couldn't fully scan.
 
 The session's monitoring summary includes a `secret_shielding` field: `full`, `degraded`, or `off`. Recorded sessions (AHR) store only the **shielded** form, so replaying a session never reveals a real secret.
@@ -83,7 +95,7 @@ The session's monitoring summary includes a `secret_shielding` field: `full`, `d
 
 - **Truly arbitrary / nested / custom encodings** can't be exhaustively decoded; the pattern backstop is the only line of defense there.
 - **Model mangling.** If the model reformats or splits a placeholder instead of echoing it verbatim, that instance can't be restored (it is forwarded as-is and counted for observability). The placeholder format is chosen to minimize this.
-- **Monitoring required.** Shielding only works when the proxy is in path; `--secret-shield strict` together with `--no-monitoring` is rejected rather than running with real secrets exposed.
+- **Monitoring required.** Shielding only works when the proxy is in path; a launch with shielding on and `--no-monitoring` is refused.
 
 ## Related
 

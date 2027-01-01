@@ -300,9 +300,8 @@ fn open_preparer(
     // `ah` (WA3b); planning composes none. The provider is whatever the
     // shared selection picks for the baseline's root, on every platform.
     let ops: Option<Arc<dyn SubsetOperations>> = if copy_on_write {
-        Some(Arc::new(AhSubsetOperations::new(ah_executable(
-            &materializer,
-        )?)))
+        let ah = ah_executable(&materializer)?;
+        Some(Arc::new(AhSubsetOperations::new(ah).for_launch()))
     } else {
         None
     };

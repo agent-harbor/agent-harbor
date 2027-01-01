@@ -146,7 +146,9 @@ The steps, in order:
    [monotonic policy floor](../Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
    applies, unchanged.
    Under a third-party grant it pins `sandbox.profile` to
-   `third_party_native_minimal_v1`. The floor's `sandbox.profile` row is
+   `third_party_native_minimal_v1`; a launch reduces no spec under a grant, or
+   when an input names that profile or `third_party_native_minimal_v2`
+   ([Sandbox-Profiles § Third-party grants in this release](../Sandbox-Profiles.md#third-party-grants-in-this-release)). The floor's `sandbox.profile` row is
    evaluated during step 1, since it decides the selection; every other
    `sandbox.*` row sees the selected profile's own value attributed to the
    layer that set it, then the overrides
@@ -331,8 +333,46 @@ serialized spec, and the child does not re-resolve it:
   every selection and override flag, so a child cannot receive two
   descriptions. The child re-validates the file (`SandboxSpec::from_json_str`)
   and does not consult its own flags, environment or configuration for the
-  sandbox: an `AH_SANDBOX_*` variable it inherited is the parent's, which the
-  parent already reduced.
+  sandbox, except to decide whether it takes the spec (below): an
+  `AH_SANDBOX_*` variable it inherited is the parent's, which the parent
+  already reduced.
+- Where a pin on the sandbox, an administrator's sandbox configuration, a source
+  that can't be read or isn't valid, or a third-party grant is in force, a
+  handed-over spec is refused: `--resolved-sandbox-spec` ends with exit code 2
+  (`sandbox_spec_handover_refused`, naming what is in force). In force means:
+  - a pin: an `enforced` list of an administrator, of the user or of an enrolled
+    workspace file pins a key that the resolution reads, a key below one, or the
+    whole table. A pin that only an untrusted layer sets does not count. The
+    resolution reads `[sandbox]` without `sandbox.sudo`, `[sandbox-profiles]`
+    and the deprecated `[[sandbox-profile]]`
+    ([Configuration.md § Admin-enforced values](../Configuration.md#admin-enforced-values));
+  - an administrator's configuration: the system file, the account's managed
+    file or a database layer sets one of those keys, also with a value that is
+    ignored because it is of another kind. What a user's, workspace or
+    repository file sets without a pin does not count: a handed-over spec is
+    used as the parent resolved it, and the child does not compare it with those
+    settings. To hold for handed-over specs too, a setting needs a pin;
+  - every source that is there and can't be read or isn't valid, since none of
+    it is used. A file isn't valid when it does not parse or when the
+    configuration schema rejects anything in it, such as an unknown key in
+    `[sandbox]` or a retired key. The sources are a system, managed, user,
+    workspace or repository file, the workspace's declaration of its source, a
+    database layer that is no table, the database layer of a workspace with an
+    enrolled identity (the read failed, or only the checkout names the server),
+    and this machine's record of that enrollment (it can't be read, interpreted
+    or updated). Any other single value that was ignored, and the environment, do
+    not count, and a workspace without an identity has no database layer;
+  - a third-party grant: the session runs under one.
+
+  One function decides this for every launch, however its command line was
+  built: a command, a server or scheduled launch, a fork, a resume. `ah task
+create` asks the same function before it creates anything, for the repository
+  the agent will work in, and refuses a task it would start on this machine. So
+  do the commands that start such a task: `ah ssh` and `ah task --remote` say
+  that remote sessions are not available under the configuration, and `ah repo
+init` names `--dry-run` with a direct launch, and `--template`. `ah winrm`
+  answers that it is not yet implemented, as it does everywhere.
+
 - The session record stores the spec and its digest: the session row's
   runtime configuration carries `sandboxSpec` (the canonical JSON object) and
   `sandboxSpecDigest`, written by `ah agent start` once its spec is known, so

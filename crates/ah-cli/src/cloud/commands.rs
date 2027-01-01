@@ -614,6 +614,19 @@ pub async fn handle_cloud_command_on(
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
+    let sends_a_prompt = matches!(
+        &command,
+        CloudCommands::Launch(_)
+            | CloudCommands::Send(_)
+            | CloudCommands::Codex {
+                command: super::codex::CodexCommands::Launch(_)
+            }
+    );
+    if sends_a_prompt {
+        crate::shield_refusal::refuse_an_agent_without_the_proxy(None, "a cloud session").map_err(
+            |refusal| CloudCommandFailed::new("launch_refused", format!("{refusal:#}"), json),
+        )?;
+    }
     // Attach and detach are the server's, for every service.
     match &command {
         CloudCommands::Attach(args) => return super::attach::attach(&ctx, args).await,

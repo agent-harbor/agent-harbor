@@ -58,6 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ah_config_types::sandbox_profiles::BindingSource;
 use ah_core::workspace::WorkspaceIdKind;
 use ah_local_db::{ConfigFragmentsStore, DEFAULT_TENANT_ID, Database, FragmentScope};
 use ah_rest_api_contract::WorkspaceConfiguration;
@@ -121,6 +122,10 @@ pub struct DbWorkspaceLayer {
     pub workspace_id: String,
     pub source: DbLayerSource,
     pub outcome: DbLayerOutcome,
+    /// Whether this machine's enrollment record could not be brought in line
+    /// with the server's answer. The workspace file may then have loaded as
+    /// untrusted, without the pins it has at its enrolled revision.
+    pub enrollment_unread: bool,
 }
 
 impl DbWorkspaceLayer {
@@ -143,6 +148,23 @@ impl DbWorkspaceLayer {
                 _ => format!("server {url} (workspace {})", self.workspace_id),
             },
         }
+    }
+
+    /// The layer as a source whose content is unknown, when it was not read:
+    /// the read failed, or the server is one that only the checkout names. The
+    /// workspace has an identity then, so a layer may exist. A workspace
+    /// without one has no DB workspace layer at all, and a layer that was read
+    /// with no fragments is known to be empty: neither is unknown, unless this
+    /// machine's enrollment record could not be read beside it.
+    pub(crate) fn unread(&self) -> Option<BindingSource> {
+        let known = match &self.outcome {
+            DbLayerOutcome::Loaded(_) | DbLayerOutcome::Stale { .. } => !self.enrollment_unread,
+            DbLayerOutcome::NotRead(_) | DbLayerOutcome::Failed(_) => false,
+        };
+        (!known).then(|| BindingSource::Unreadable {
+            scope: Scope::DbWorkspace.policy_tag().to_string(),
+            origin: self.origin(),
+        })
     }
 
     /// One line: where it came from and what came of it.
@@ -210,6 +232,7 @@ pub(crate) fn select(first: &ConfigResult) -> Option<Selection> {
                      which could vouch for any revision; name it yourself (--api-base-url, \
                      AH_REMOTE_SERVER or your user configuration)"
                 )),
+                enrollment_unread: false,
             },
             injected: Vec::new(),
             workspace: None,
@@ -249,6 +272,7 @@ fn from_local_database(uid: &str) -> Selection {
             workspace_id: uid.to_string(),
             source: DbLayerSource::LocalDatabase(path),
             outcome,
+            enrollment_unread: false,
         },
         injected,
         workspace: None,
@@ -303,6 +327,7 @@ fn from_server(
         workspace_id: uid.to_string(),
         source: DbLayerSource::Server(server.to_string()),
         outcome,
+        enrollment_unread: false,
     };
     match answer {
         Fetched::Answer(Some(configuration)) => {
@@ -311,6 +336,7 @@ fn from_server(
                 let entry = configuration.workspace.clone();
                 move || async move { sync_record(&uid, &entry).await }
             });
+            let enrollment_unread = changed.is_err();
             let changed = match changed {
                 Ok(changed) => changed,
                 Err(error) => {
@@ -326,9 +352,9 @@ fn from_server(
                 .into_iter()
                 .map(|f| (f.fragment_name, f.document, f.enforced))
                 .collect();
-            let (names, injected) = merged(fragments);
+            let (layer, injected) = answered(layer, fragments, enrollment_unread);
             Selection {
-                layer: layer(DbLayerOutcome::Loaded(names)),
+                layer,
                 injected,
                 workspace: changed.then(|| WorkspaceResolution::detect(root)).flatten(),
             }
@@ -621,6 +647,22 @@ fn merged(fragments: Vec<Fragment>) -> (Vec<String>, Vec<InjectedLayer>) {
     let injected = injected_layers(fragments, &ah_extensions::manage::load_installed_manifest);
     let names = injected.iter().filter_map(|layer| layer.fragment.clone()).collect();
     (names, injected)
+}
+
+/// The layer of a server's answer, and the fragments it merges. The layer names
+/// only the fragments [`merged`] keeps, and says whether this machine's
+/// enrollment record could be read beside it.
+fn answered(
+    layer: impl FnOnce(DbLayerOutcome) -> DbWorkspaceLayer,
+    fragments: Vec<Fragment>,
+    enrollment_unread: bool,
+) -> (DbWorkspaceLayer, Vec<InjectedLayer>) {
+    let (names, injected) = merged(fragments);
+    let layer = DbWorkspaceLayer {
+        enrollment_unread,
+        ..layer(DbLayerOutcome::Loaded(names))
+    };
+    (layer, injected)
 }
 
 /// One [`InjectedLayer`] per fragment, so `--explain` names the owning one.
@@ -988,6 +1030,62 @@ mod tests {
         assert_eq!(injected.len(), 1);
     }
 
+    /// A layer the server gave counts as unread where this machine's enrollment
+    /// record could not be read: the workspace file may have lost its pins.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_layer_beside_an_unread_enrollment_record_counts_as_unread() {
+        let layer = |enrollment_unread| DbWorkspaceLayer {
+            workspace_id: "ws".to_string(),
+            source: DbLayerSource::Server("http://127.0.0.1:9".to_string()),
+            outcome: DbLayerOutcome::Loaded(Vec::new()),
+            enrollment_unread,
+        };
+        assert_eq!(layer(false).unread(), None, "a layer that was read");
+        assert!(
+            layer(true).unread().is_some(),
+            "an enrollment record that was not read counts"
+        );
+    }
+
+    /// The layer of a server's answer names only the fragments it merges, and
+    /// counts as unread where the enrollment record could not be read beside it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_answered_layer_names_what_it_merges_and_tells_an_unread_enrollment() {
+        for enrollment_unread in [false, true] {
+            let (layer, injected) = answered(
+                |outcome| DbWorkspaceLayer {
+                    workspace_id: "ws".to_string(),
+                    source: DbLayerSource::Server("http://127.0.0.1:9".to_string()),
+                    outcome,
+                    enrollment_unread: false,
+                },
+                vec![
+                    (
+                        "extension-setup:toy".to_string(),
+                        serde_json::json!({"repositories": {"x": {"llm-policy": {}}}}),
+                        Vec::new(),
+                    ),
+                    (
+                        "workspace".to_string(),
+                        serde_json::json!({"ui": "tui"}),
+                        Vec::new(),
+                    ),
+                ],
+                enrollment_unread,
+            );
+            assert!(
+                matches!(&layer.outcome, DbLayerOutcome::Loaded(names) if *names == ["workspace"]),
+                "only the merged fragment is named: {}",
+                layer.describe()
+            );
+            let merged: Vec<_> = injected.iter().map(|layer| layer.fragment.as_deref()).collect();
+            assert_eq!(merged, [Some("workspace")]);
+            assert_eq!(layer.unread().is_some(), enrollment_unread);
+        }
+    }
+
     fn server_error(status: u16) -> RestClientError {
         RestClientError::ServerError {
             status: reqwest::StatusCode::from_u16(status).expect("status"),
@@ -1118,6 +1216,7 @@ mod tests {
                 confirmed_at: "2026-10-12T00:00:00+00:00".to_string(),
                 reason: "no answer within 3 seconds".to_string(),
             },
+            enrollment_unread: false,
         };
         assert!(layer.origin().contains("STALE"), "{}", layer.origin());
         assert!(

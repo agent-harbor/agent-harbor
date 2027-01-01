@@ -203,6 +203,11 @@ runtime; the envelope fields (`workspace`, `workspace-path`,
 change; permission flags can only be turned off. Each violation is a
 field-level diagnostic.
 
+A profile or an override whose `secret-shielding` asks for anything but `off` is
+not admitted, since the session would not get it
+([Outbound-Secret-Shielding](Outbound-Secret-Shielding.md#launches-that-are-refused)).
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
+
 ### Capability vocabulary
 
 The vocabulary is product-owned and closed; it covers the operations the

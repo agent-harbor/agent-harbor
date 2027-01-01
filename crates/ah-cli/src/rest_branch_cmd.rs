@@ -195,9 +195,16 @@ pub struct RestBranchCreateArgs {
     /// The branch is the workspace of a sandboxed session
     /// (`ah_core::branch_ops::FOR_SANDBOX_OPTION`): refuse a workspace whose
     /// copy would show a place that every sandbox hides, before a hook runs or
-    /// anything is copied. Local provisioning only; only Linux judges it.
+    /// anything is copied (only Linux judges it), and skip the hooks of the
+    /// repository and of the workspace. Local provisioning only.
     #[arg(long = "for-sandbox", hide = true)]
     pub for_sandbox: bool,
+    /// The branch is the working copy of a program the caller starts without
+    /// binding it to the branch (`ah_core::branch_ops::FOR_LAUNCH_OPTION`):
+    /// refuse a branch only bound programs see, before a hook runs or anything
+    /// is made. Local provisioning only.
+    #[arg(long = "for-launch", hide = true)]
+    pub for_launch: bool,
 
     // ---- Provider-agnostic local provisioning (M17; supersedes the removed
     // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
@@ -1140,6 +1147,46 @@ pub(crate) fn windows_interpose_refusal(
         .then_some(ah_core::branch_ops::WINDOWS_INTERPOSE_UNAVAILABLE)
 }
 
+/// The provider `ah branch create --for-launch` makes the working copy of
+/// `source_dir` with, or the launch's refusal
+/// ([`crate::launch_copy::provider_for_launch`]).
+async fn launch_provider(
+    asked: FsSnapshotsType,
+    working_copy: WorkingCopyMode,
+    from_snapshot: Option<&str>,
+    source_dir: &Path,
+) -> Result<crate::launch_copy::LaunchProvider> {
+    use crate::launch_copy::{LaunchCopy, Start, configured_provider, provider_for_launch};
+    let snapshot = match from_snapshot {
+        Some(selector) => {
+            crate::agent::workspace::resolve_starting_point_record(selector, source_dir)
+                .await?
+                .as_ref()
+                .map(crate::agent::workspace::snapshot_ref_from_record)
+                .transpose()?
+        }
+        None => None,
+    };
+    let start = match &snapshot {
+        None => Start::Folder,
+        Some(snapshot) if ah_fs_snapshots::is_interpose_snapshot(snapshot) => {
+            Start::InterposeSnapshot(snapshot.label.as_deref().unwrap_or(&snapshot.id))
+        }
+        Some(_) => Start::Snapshot,
+    };
+    provider_for_launch(
+        &LaunchCopy {
+            asked,
+            configured: configured_provider(),
+            working_copy,
+            start,
+        },
+        std::env::consts::OS,
+        || crate::agent::workspace::detect_best_cow_provider(source_dir),
+        ah_fs_snapshots::fskit_unavailable_reason,
+    )
+}
+
 /// `branch.delete` (no force) of the interpose branch `daemon_branch` that
 /// serves `branch_id`, on the daemon at `endpoint`.
 async fn delete_interpose_branch_at(
@@ -1444,6 +1491,26 @@ impl RestBranchCreateArgs {
             bail!("{refusal}");
         }
 
+        let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
+        let mut fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+        if self.for_launch {
+            let launch = launch_provider(
+                fs_snapshots,
+                working_copy,
+                self.from_snapshot.as_deref(),
+                &source_dir,
+            )
+            .await?;
+            if let Some(notice) = launch.notice {
+                writeln!(
+                    io::stderr(),
+                    "{}{notice}",
+                    ah_core::branch_ops::LAUNCH_NOTICE_PREFIX
+                )?;
+            }
+            fs_snapshots = launch.provider;
+        }
+
         // Resolve the two lifecycle hooks with trust-tiering. Flag/env overrides
         // are explicit at invocation and therefore trusted; config-file hooks are
         // gated on their introducing scope. A string's interpreter comes from the
@@ -1451,6 +1518,8 @@ impl RestBranchCreateArgs {
         // the layer of the hook; a missing one surfaces at spawn time with
         // `BuildShell::hint()` attached.
         let shell_for = |tier| hook_shell_for(config_result, tier);
+        let mut skipped_hooks = Vec::new();
+        let sandboxed_session = self.for_sandbox || session_sandbox_active();
         let pre_hook = resolve_branch_hook(
             HookKind::PreCreate,
             self.branch_pre_create.as_deref(),
@@ -1458,6 +1527,7 @@ impl RestBranchCreateArgs {
             &config_result.provenance,
             ConsentFolders::of(config_result),
             &shell_for,
+            sandboxed_session.then_some(&mut skipped_hooks),
         )
         .await?;
         let post_hook = resolve_branch_hook(
@@ -1467,8 +1537,13 @@ impl RestBranchCreateArgs {
             &config_result.provenance,
             ConsentFolders::of(config_result),
             &shell_for,
+            sandboxed_session.then_some(&mut skipped_hooks),
         )
         .await?;
+
+        for skipped in &skipped_hooks {
+            let _ = writeln!(io::stderr(), "warning: {skipped}");
+        }
 
         // Mint the provider-agnostic ownership-root id up front so it is
         // available to both hooks and the JSON contract.
@@ -1498,8 +1573,6 @@ impl RestBranchCreateArgs {
         // Decide the effective provider BEFORE allocating, so an AgentHarborFS branch
         // can record its obligation through the M13/M16 ledger path with genuine
         // record-before-allocate ordering.
-        let working_copy = self.working_copy.unwrap_or(WorkingCopyMode::Isolated);
-        let fs_snapshots = self.fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let uses_agentharborfs = create_uses_agentharborfs(fs_snapshots, working_copy, &source_dir);
         let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
         // The branch's genesis parent (`specs/CLI/snapshot.md` § `ah branch
@@ -1588,6 +1661,22 @@ impl RestBranchCreateArgs {
             (prepared.output, owns_zfs)
         };
         output.branch_id = Some(branch_id.clone());
+        output.skipped_hooks = skipped_hooks;
+        // `launch_provider` refuses every known way to an interpose branch
+        // before one is made; a branch that is one all the same goes again.
+        if self.for_launch && output.interpose.is_some() {
+            let cleanup = cleanup_created_branch(&output).await;
+            return Err(branch_creation_failure_with_cleanup(
+                crate::launch_copy::refusal(
+                    "the provider made an interpose branch",
+                    crate::launch_copy::Instead::Provider,
+                ),
+                cleanup,
+                "the branch made for the launch was removed",
+                "the branch made for the launch could not be removed; its cleanup remains \
+                 retryable",
+            ));
+        }
         // An interpose branch is entered by binding to it, at the source path
         // (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by
         // process interposition"): the post-create hook and `--exec` run
@@ -1626,11 +1715,9 @@ impl RestBranchCreateArgs {
             if let Some(view) = &interposed {
                 ctx.branch_path = Some(&view.source_path);
             }
-            // An untrusted (repo/repo-user) post-create is confined to the
-            // branch's write policy when a session sandbox is active, so a
-            // hostile hook is boxed into the same isolation the agent gets
-            // rather than running on the bare host (Configuration.md
-            // §"[branch] Section").
+            // An untrusted (repo/repo-user) post-create of a sandboxed session
+            // got here only if this process is in an agent's sandbox already
+            // (Configuration.md §"[branch] Section").
             let confine = resolved.untrusted && session_sandbox_active();
             let result = if confine {
                 run_branch_hook_confined(
@@ -1859,6 +1946,22 @@ fn session_sandbox_active() -> bool {
         .unwrap_or(false)
 }
 
+/// What the user is told of a hook that was not run. `text` is the command's
+/// [`CommandHook::audit_repr`], which hides no control character.
+fn skipped_hook_message(kind: HookKind, scope: Scope, text: &str) -> String {
+    let without = match kind {
+        HookKind::PreCreate => "the branch is made without its check",
+        HookKind::PostCreate => "what it sets up is missing in the branch",
+    };
+    format!(
+        "skipped the `branch.{}` hook that the {} scope sets, because a sandboxed session does \
+         not run the branch hooks of its repository or workspace, which would run on the host, \
+         so {without} (command: {text})",
+        kind.label(),
+        scope_db_tag(scope),
+    )
+}
+
 /// Whether the env-var non-interactive consent override is set.
 fn env_consent_granted() -> bool {
     std::env::var("AH_BRANCH_TRUST_REPO_HOOKS")
@@ -2005,8 +2108,9 @@ impl<'a> ConsentFolders<'a> {
 ///      repository prompts, and a **changed** command text hashes differently and
 ///      re-prompts (fail-closed until re-consented).
 ///
-/// An untrusted `post-create` is additionally sandbox-confined by the caller
-/// when a session sandbox is active.
+/// For a sandboxed session (`skipped` is given) an untrusted hook is not
+/// resolved at all: the reason is added to `skipped`. Only a process that is in
+/// an agent's sandbox already goes on with it.
 async fn resolve_branch_hook(
     kind: HookKind,
     flag_override: Option<&str>,
@@ -2014,6 +2118,7 @@ async fn resolve_branch_hook(
     provenance: &config_core::provenance::Provenance,
     repositories: ConsentFolders<'_>,
     shell_for: &impl Fn(ConfigScopeTier) -> Result<BuildShell>,
+    skipped: Option<&mut Vec<String>>,
 ) -> Result<Option<ResolvedHook>> {
     let env_key = match kind {
         HookKind::PreCreate => "AH_BRANCH_PRE_CREATE",
@@ -2062,6 +2167,17 @@ async fn resolve_branch_hook(
     // The deciding LAYER's tier: a workspace file is untrusted unless its
     // loaded revision is the enrolled one, so the scope alone cannot answer.
     let tier = provenance.trust_tier(scope);
+    // A sandboxed session runs no hook of its repository or workspace: the
+    // branch is made before the sandbox, so the hook would run on the host. A
+    // process that is in an agent's sandbox already hands it down. Decided
+    // before the interpreter and the consent store: no consent changes this.
+    if let Some(skipped) = skipped.filter(|_| {
+        tier == ConfigScopeTier::Untrusted
+            && !ah_local_db::daemon_db_key::process_runs_in_agent_sandbox()
+    }) {
+        skipped.push(skipped_hook_message(kind, scope, &text));
+        return Ok(None);
+    }
     let shell = shell_for(tier)?;
     if tier != ConfigScopeTier::Untrusted {
         return Ok(Some(ResolvedHook {
@@ -4032,6 +4148,7 @@ mod tests {
             &provenance,
             ConsentFolders::default(),
             &platform_shell,
+            None,
         )
         .await
         else {
@@ -4055,6 +4172,7 @@ mod tests {
             &provenance,
             ConsentFolders::default(),
             &platform_shell,
+            None,
         )
         .await
         else {
@@ -4082,6 +4200,7 @@ mod tests {
             &provenance,
             ConsentFolders::default(),
             &platform_shell,
+            None,
         )
         .await
         .expect("no grant: an env hook is the user's own instruction")
@@ -4099,6 +4218,7 @@ mod tests {
             &provenance,
             ConsentFolders::default(),
             &platform_shell,
+            None,
         )
         .await
         .expect("no grant: a flag hook is the user's own instruction")
@@ -4204,10 +4324,11 @@ mod tests {
             provenance.winner.insert(KEY.to_string(), scope);
             let folders = ConsentFolders::default();
             let branch = Some(&branch);
-            let hook = resolve_branch_hook(kind, flag, branch, &provenance, folders, &shell_for)
-                .await
-                .expect("nothing is asked")
-                .expect("the hook is present");
+            let hook =
+                resolve_branch_hook(kind, flag, branch, &provenance, folders, &shell_for, None)
+                    .await
+                    .expect("nothing is asked")
+                    .expect("the hook is present");
             assert!(!hook.untrusted, "{flag:?} {scope:?}");
             assert_eq!(hook.shell.program(), "own-sh", "{flag:?} {scope:?}");
         }
@@ -4217,10 +4338,18 @@ mod tests {
         provenance.winner.insert(KEY.to_string(), Scope::Repo);
         let folders = ConsentFolders::default();
         let kind = HookKind::PreCreate;
-        let hook = resolve_branch_hook(kind, None, Some(&branch), &provenance, folders, &shell_for)
-            .await
-            .expect("consent is given")
-            .expect("the hook is present");
+        let hook = resolve_branch_hook(
+            kind,
+            None,
+            Some(&branch),
+            &provenance,
+            folders,
+            &shell_for,
+            None,
+        )
+        .await
+        .expect("consent is given")
+        .expect("the hook is present");
         assert!(hook.untrusted);
         assert_eq!(
             hook_text(&hook.hook, &hook.shell),
@@ -4253,6 +4382,7 @@ mod tests {
                 &provenance,
                 ConsentFolders::default(),
                 &platform_shell,
+                None,
             )
             .await;
             match (scope.trust_tier(), result) {
@@ -4315,6 +4445,7 @@ mod tests {
                 &resolved.provenance,
                 ConsentFolders::default(),
                 &platform_shell,
+                None,
             )
         };
         let hook = resolve().await.expect("consent is given").expect("the hook is present");
@@ -4394,6 +4525,7 @@ mod tests {
             &unknown,
             none,
             &platform_shell,
+            None,
         )
         .await
         .expect("consent is given")
@@ -4417,6 +4549,7 @@ mod tests {
                 &recorded,
                 none,
                 &platform_shell,
+                None,
             )
             .await
             .expect("a trusted layer's hook needs no consent")
@@ -4433,6 +4566,7 @@ mod tests {
             &unknown,
             none,
             &platform_shell,
+            None,
         )
         .await
         else {

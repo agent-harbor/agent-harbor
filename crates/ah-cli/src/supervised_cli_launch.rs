@@ -157,6 +157,7 @@ fn uncarried_option(
 ///   `specs/Inbox-Prioritization.md` § Session Priority, "Lifecycle"): the
 ///   session is created at the default level.
 fn refuse_uncarried_resolved_settings(launch: &AgentLaunch) -> Result<()> {
+    crate::shield_refusal::refuse_the_variable_for_the_daemon()?;
     let config = crate::config::load_config(
         launch.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
         None,

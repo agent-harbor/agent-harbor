@@ -285,7 +285,6 @@ async fn a_request_states_sudo_settings_only_for_a_person_who_may_publish() {
     for (server, credential, reason) in [
         (&one, Some(owner()), None),
         (&several, Some(jwt("owner")), None),
-        (&several, Some(jwt("viewer")), Some("the right to publish")),
         (&several, Some(jwt("member")), Some("the right to publish")),
         (&open, None, Some("no REST authentication")),
         // A credential that such a server does not check names nobody.
@@ -412,7 +411,7 @@ async fn a_named_parent_gives_no_right() {
     let armed_task = task(json!({ "sudo": armed() }));
     let (_, parent) = server.made(server.post("/tasks", Some(&jwt("owner")), &armed_task).await);
     let request = task(json!({ "sudo": armed(), "parentSessionId": parent }));
-    let (status, text) = server.post("/tasks", Some(&jwt("viewer")), &request).await;
+    let (status, text) = server.post("/tasks", Some(&jwt("member")), &request).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
     assert!(text.contains("the right to publish"), "{text}");
     server.made(server.post("/tasks", Some(&jwt("owner")), &request).await);

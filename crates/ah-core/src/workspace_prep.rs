@@ -102,38 +102,15 @@ pub fn ah_binary_path() -> Result<PathBuf, String> {
     which::which("ah").map_err(|e| format!("Failed to locate ah binary: {}", e))
 }
 
-/// Local-mode dispatcher: shells out to `ah agent workspace prepare` and
-/// parses the JSON output into a `PreparedWorkspace`.
+/// The arguments of the `ah branch create` that prepares `payload`'s workspace.
 ///
-/// This is the same subprocess path used by
-/// `local_task_manager::prepare_workspace_inner`, but lifted into a
-/// reusable function so the daemon can drive it without the
-/// `LocalTaskManager` wrapping.
-pub async fn prepare_workspace_local(
+/// The request does not say whether the session will run in a sandbox, so the
+/// branch is asked for as a sandboxed session's (`specs/Configuration.md`
+/// § "[branch] Section").
+fn branch_create_args(
     payload: &PrepareWorkspaceRequestPayload,
-) -> Result<PreparedWorkspace, String> {
-    use std::process::Stdio;
-
-    let starting_dir = if payload.repo_path.as_os_str().is_empty() {
-        std::env::current_dir().map_err(|e| format!("get cwd: {}", e))?
-    } else {
-        payload.repo_path.clone()
-    };
-
-    // For InPlace mode, no subprocess: the workspace is the starting
-    // dir as-is. This mirrors `prepare_workspace_inner`'s short-circuit
-    // and `WorkspacePrepareArgs::run`'s in-place branch.
-    if payload.working_copy_mode == WorkingCopyMode::InPlace {
-        return Ok(PreparedWorkspace {
-            path: starting_dir,
-            snapshot_ref: None,
-            cleanup_token: None,
-            host_handle: HostHandle::Local,
-        });
-    }
-
-    let ah_path = ah_binary_path()?;
-
+    starting_dir: &std::path::Path,
+) -> Vec<String> {
     let working_copy_arg = match payload.working_copy_mode {
         WorkingCopyMode::Isolated => "isolated",
         WorkingCopyMode::CowOverlay => "cow-overlay",
@@ -173,6 +150,44 @@ pub async fn prepare_workspace_local(
         }
     }
 
+    args.extend(crate::branch_ops::sandbox_arg(true).map(str::to_string));
+    args
+}
+
+/// Local-mode dispatcher: shells out to `ah agent workspace prepare` and
+/// parses the JSON output into a `PreparedWorkspace`.
+///
+/// This is the same subprocess path used by
+/// `local_task_manager::prepare_workspace_inner`, but lifted into a
+/// reusable function so the daemon can drive it without the
+/// `LocalTaskManager` wrapping.
+pub async fn prepare_workspace_local(
+    payload: &PrepareWorkspaceRequestPayload,
+) -> Result<PreparedWorkspace, String> {
+    use std::process::Stdio;
+
+    let starting_dir = if payload.repo_path.as_os_str().is_empty() {
+        std::env::current_dir().map_err(|e| format!("get cwd: {}", e))?
+    } else {
+        payload.repo_path.clone()
+    };
+
+    // For InPlace mode, no subprocess: the workspace is the starting
+    // dir as-is. This mirrors `prepare_workspace_inner`'s short-circuit
+    // and `WorkspacePrepareArgs::run`'s in-place branch.
+    if payload.working_copy_mode == WorkingCopyMode::InPlace {
+        return Ok(PreparedWorkspace {
+            path: starting_dir,
+            snapshot_ref: None,
+            cleanup_token: None,
+            host_handle: HostHandle::Local,
+        });
+    }
+
+    let ah_path = ah_binary_path()?;
+
+    let args = branch_create_args(payload, &starting_dir);
+
     tracing::debug!(
         ah = %ah_path.display(),
         ?args,
@@ -198,6 +213,10 @@ pub async fn prepare_workspace_local(
 
     let parsed: ah_domain_types::WorkspacePrepareOutput = serde_json::from_str(&stdout)
         .map_err(|e| format!("Failed to parse JSON: {}. Output: {}", e, stdout.trim()))?;
+
+    for reason in &parsed.skipped_hooks {
+        tracing::warn!("{reason}");
+    }
 
     Ok(PreparedWorkspace {
         path: parsed.exec_path,
@@ -309,6 +328,28 @@ mod tests {
         let s = serde_json::to_string(&payload).expect("encode");
         let d: CleanupWorkspaceRequestPayload = serde_json::from_str(&s).expect("decode");
         assert_eq!(payload, d);
+    }
+
+    /// The request does not know whether a sandbox follows, so it counts as one
+    /// that does.
+    #[test]
+    fn a_prepared_workspace_is_asked_for_as_a_sandboxed_sessions() {
+        let payload = PrepareWorkspaceRequestPayload {
+            repo_path: PathBuf::from("/w"),
+            starting_point: StartingPoint::RepositoryBranch {
+                repository: "/w".to_string(),
+                branch: "main".to_string(),
+            },
+            working_copy_mode: WorkingCopyMode::Worktree,
+            fs_snapshots: Some("git".to_string()),
+            task_id: Some("t-1".to_string()),
+        };
+        let args = branch_create_args(&payload, std::path::Path::new("/w"));
+        assert_eq!(args[..3], ["branch", "create", "--json"]);
+        assert!(
+            args.iter().any(|arg| arg == crate::branch_ops::FOR_SANDBOX_OPTION),
+            "asked without a sandbox: {args:?}"
+        );
     }
 
     #[tokio::test]

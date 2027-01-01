@@ -436,7 +436,7 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 /// provide copy-on-write isolation.
 ///
 /// # Requirements
-/// - At least one ready CoW transport (AgentHarborFS, FSKit, interpose, ZFS, or Btrfs)
+/// - At least one ready CoW transport (AgentHarborFS, FSKit, ZFS, or Btrfs)
 ///
 /// For comprehensive overlay isolation testing via REST API, see:
 /// `sandboxed_matrix_fs_isolation.rs::test_overlay_isolation_via_rest_api`

@@ -8661,8 +8661,14 @@ async fn setup_session_socket(
             };
             match accepted {
                 Ok((stream, peer)) => {
-                    // Anyone who can reach the socket may follow the output;
-                    // only an unsandboxed process may steer the session.
+                    // Only a process the kernel attests runs outside every
+                    // sandbox may follow the output or steer the session; any
+                    // other connection is closed here, before a frame.
+                    if let Err(refusal) = ah_core::recorder_control::authorize_following(&peer) {
+                        debug!(%refusal, "Closed a session socket connection that may not follow");
+                        drop(stream);
+                        continue;
+                    }
                     let steering = ah_core::recorder_control::authorize_steering(&peer);
                     let session_socket = session_socket_main.clone();
                     let inject_tx = inject_tx.clone();

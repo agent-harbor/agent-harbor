@@ -278,6 +278,7 @@ pub async fn run_in_snapshot_view(
                 &source_path,
                 &source_path,
                 &argv,
+                Vec::new(),
                 &mut |_| {},
             )
             .await

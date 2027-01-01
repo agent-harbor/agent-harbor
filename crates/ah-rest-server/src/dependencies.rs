@@ -7092,6 +7092,7 @@ fn build_default_task_executor(
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
     .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config))
+    .with_other_peoples_tasks_refusal(crate::hosted_placement::other_peoples_tasks_refusal(config))
     .with_operation_execution(
         Arc::new(config.operations.clone()),
         config.operation_execution_lease,
@@ -7940,6 +7941,55 @@ mod tests {
             branch_maintenance_service,
             Default::default(),
         )
+    }
+
+    /// The server's own executor is built with the refusal of a deployment
+    /// that serves several people, so a resume there (like every start, which
+    /// passes the same gate) is refused; with the administrator's setting, and
+    /// on a server with one person, it is not.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_servers_own_executor_refuses_other_peoples_tasks_without_the_setting()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let several = ServerConfig {
+            database_path: ":memory:".to_string(),
+            deployment_mode: crate::config::DeploymentMode::MultiTenant,
+            ..Default::default()
+        };
+        let refused = test_default_task_executor(Arc::clone(&db), &several)
+            .reserve_resumed_task("ses-several-people")
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        assert!(
+            refused.contains(crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY),
+            "a server for several people must refuse and name the setting: {refused:?}"
+        );
+        let allowed = ServerConfig {
+            run_tasks_of_other_people: true,
+            ..several
+        };
+        assert!(
+            test_default_task_executor(Arc::clone(&db), &allowed)
+                .reserve_resumed_task("ses-several-people")
+                .await
+                .is_ok(),
+            "the administrator allowed it"
+        );
+        let one = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            test_default_task_executor(db, &one)
+                .reserve_resumed_task("ses-one-person")
+                .await
+                .is_ok(),
+            "a server with one person notices nothing"
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -284,8 +284,8 @@ async fn agent_start_against_a_server_delivers_the_with_selection_as_the_tasks_e
     Ok(())
 }
 
-/// Under a third-party grant the same launch is refused, naming the grant and
-/// the rule, before anything reaches the server.
+/// Under a third-party grant the same launch is refused, naming the profile,
+/// before anything reaches the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_start_against_a_server_under_a_third_party_grant_is_refused_before_anything_is_sent()
 -> anyhow::Result<()> {
@@ -294,13 +294,10 @@ async fn agent_start_against_a_server_under_a_third_party_grant_is_refused_befor
     let root = tempfile::tempdir()?;
     let (ok, stderr) = agent_start(&server, root.path(), selection_args(), true, &mut log).await?;
     assert!(!ok, "the launch is refused");
-    for needle in [
-        "third-party grant",
-        "not handed off to a remote REST target",
-        "decision 18",
-    ] {
-        assert!(stderr.contains(needle), "stderr names {needle:?}: {stderr}");
-    }
+    // This release refuses a launch under a third-party grant before the
+    // hand-off is considered (`ah_config_types::third_party_launch`).
+    let needle = "third_party_launch_refused: third_party_native_minimal_v1";
+    assert!(stderr.contains(needle), "stderr names {needle:?}: {stderr}");
     assert!(
         server.sessions().await?.is_empty(),
         "nothing reaches the server"
@@ -322,13 +319,10 @@ async fn agent_start_executor_against_a_server_under_a_third_party_grant_is_refu
     args.extend(["--executor".to_string(), "exec-1".to_string()]);
     let (ok, stderr) = agent_start(&server, root.path(), args, true, &mut log).await?;
     assert!(!ok, "the launch is refused");
-    for needle in [
-        "third-party grant",
-        "not handed off to a remote REST target",
-        "decision 18",
-    ] {
-        assert!(stderr.contains(needle), "stderr names {needle:?}: {stderr}");
-    }
+    // This release refuses a launch under a third-party grant before the
+    // hand-off is considered (`ah_config_types::third_party_launch`).
+    let needle = "third_party_launch_refused: third_party_native_minimal_v1";
+    assert!(stderr.contains(needle), "stderr names {needle:?}: {stderr}");
     assert!(
         server.sessions().await?.is_empty(),
         "nothing reaches the server"

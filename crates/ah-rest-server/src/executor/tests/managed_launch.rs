@@ -94,7 +94,9 @@ impl Drop for ReleaseStub {
 /// serves: it records its argv in `branch-create-args`, fails when the test
 /// created `fail-branch-create`, and otherwise really creates a git worktree
 /// of `--cwd` under `worktrees/<--branch-id>` and prints the
-/// `WorkspacePrepareOutput` JSON the real command prints. The git repository,
+/// `WorkspacePrepareOutput` JSON the real command prints, with the members in
+/// `branch-create-extra` added when the test wrote that file. With
+/// `branch-create-same-folder` it names `--cwd` itself instead. The git repository,
 /// the worktree and the filesystem are real; only the `ah` binary is a script.
 ///
 /// `ignore-term` in the launcher's directory makes the launcher ignore
@@ -123,8 +125,10 @@ fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
              shift\n\
            done\n\
            wt=\"$dir/worktrees/$id\"\n\
-           git -C \"$cwd\" worktree add -q --detach \"$wt\" HEAD >&2 || exit 1\n\
-           printf '{\"exec_path\":\"%s\",\"working_copy\":\"worktree\",\"provider\":\"git\",\"branch_id\":\"%s\"}\\n' \"$wt\" \"$id\"\n\
+           if [ -e \"$dir/branch-create-same-folder\" ]; then wt=\"$cwd\"; else\n\
+           git -C \"$cwd\" worktree add -q --detach \"$wt\" HEAD >&2 || exit 1; fi\n\
+           extra=\"$(cat \"$dir/branch-create-extra\" 2>/dev/null)\"\n\
+           printf '{\"exec_path\":\"%s\",\"working_copy\":\"worktree\",\"provider\":\"git\",\"branch_id\":\"%s\"%s}\\n' \"$wt\" \"$id\" \"$extra\"\n\
            exit 0\n\
          fi\n\
          if [ -e \"$dir/ignore-term\" ]; then trap '' TERM; fi\n\
@@ -285,6 +289,18 @@ impl LaunchFixture {
         let executor = Arc::try_unwrap(self.executor)
             .unwrap_or_else(|_| panic!("the fixture's executor is not shared yet"));
         self.executor = Arc::new(executor.with_session_registration_url(Some(url.to_string())));
+        self
+    }
+
+    /// The fixture's executor as a server that serves several people builds
+    /// it without its administrator's setting (the executor is not yet
+    /// shared).
+    fn for_several_people(mut self) -> Self {
+        let executor = Arc::try_unwrap(self.executor)
+            .unwrap_or_else(|_| panic!("the fixture's executor is not shared yet"));
+        self.executor = Arc::new(
+            executor.with_other_peoples_tasks_refusal(Some(super::several_people_refusal())),
+        );
         self
     }
 
@@ -1054,6 +1070,100 @@ async fn test_session_supervision_rest_launch_pins_installed_runtime_payload() -
     Ok(())
 }
 
+/// On a server that serves several people, without its administrator's
+/// setting, a task created as `POST /api/v1/tasks` makes it is refused at its
+/// start, and nothing is spawned.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_task_created_on_a_server_for_several_people_is_not_started() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?.for_several_people();
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    let refused = fixture
+        .executor
+        .start_task(&session_id)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+    assert!(
+        refused.contains(crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY),
+        "the start must be refused with the setting named: {refused:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !fixture.launcher_dir.path().join("pid").exists(),
+        "no launcher process may exist for a refused task"
+    );
+    assert!(!fixture.executor.running_tasks.read().await.contains_key(&session_id));
+    Ok(())
+}
+
+/// A repository's file never sets the administrator's setting: the task's
+/// own repository allows it in `.agents/config.toml` and
+/// `.agents/config.user.toml`, and its start is still refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_repositorys_file_never_sets_the_administrators_setting() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?.for_several_people();
+    let agents = fixture.workspace_path.join(".agents");
+    std::fs::create_dir_all(&agents)?;
+    for name in ["config.toml", "config.user.toml"] {
+        std::fs::write(
+            agents.join(name),
+            "[execution]\nrun_tasks_of_other_people = true\n",
+        )?;
+    }
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    let refused = fixture
+        .executor
+        .start_task(&session_id)
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+    assert!(
+        refused.contains(crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY),
+        "a repository's file never sets the administrator's setting: {refused:?}"
+    );
+    assert!(!fixture.executor.running_tasks.read().await.contains_key(&session_id));
+    Ok(())
+}
+
+/// A scheduled or forked task reaches the executor as a queued session, as a
+/// created one does: the executor's poll fails it there, and its events say
+/// why, naming the setting.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_queued_task_on_a_server_for_several_people_fails_and_says_why() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?.for_several_people();
+    let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+    fixture.executor.process_queued_tasks().await?;
+    let status = fixture
+        .store
+        .get_session(&session_id)
+        .await?
+        .map(|internal| internal.session.status);
+    assert_eq!(
+        status,
+        Some(SessionStatus::Failed),
+        "the poll must fail a task it may not start"
+    );
+    let events = fixture.store.get_session_events(&session_id).await?;
+    let key = crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY.as_bytes();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Log(log) if log.message.windows(key.len()).any(|window| window == key)
+        )),
+        "the session's events must say why, naming the setting"
+    );
+    assert!(!fixture.launcher_dir.path().join("pid").exists());
+    Ok(())
+}
+
 /// SS-1: a launch whose obligation cannot be committed is refused. Nothing is
 /// spawned, because an execution AH could not record would be untracked.
 #[cfg(unix)]
@@ -1349,7 +1459,53 @@ async fn branch_create_is_told_whether_the_session_runs_in_a_sandbox() -> anyhow
             expected,
             "with the sandbox profile {profile:?} the branch must be asked for accordingly"
         );
+        assert!(
+            args.lines().any(|arg| arg == ah_core::branch_ops::FOR_LAUNCH_OPTION),
+            "a session's branch must be asked for as a launch's: {args}"
+        );
     }
+    Ok(())
+}
+
+/// The executor's own poll starts what a schedule or a full server left queued.
+/// It asks for the branch as a direct start does.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_queued_sessions_branch_is_asked_for_as_a_sandboxed_sessions() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    fixture.init_git_workspace()?;
+    std::fs::write(fixture.launcher_dir.path().join("fail-branch-create"), b"")?;
+    fixture.create_worktree_session().await?;
+    fixture.executor.process_queued_tasks().await?;
+    let args = std::fs::read_to_string(fixture.launcher_dir.path().join("branch-create-args"))?;
+    assert!(
+        args.lines().any(|arg| arg == ah_core::branch_ops::FOR_SANDBOX_OPTION),
+        "a queued session's branch was asked for without a sandbox: {args}"
+    );
+    Ok(())
+}
+
+/// A hook that `ah branch create` skipped is named, with the reason, in the
+/// session's own log (`specs/Configuration.md` § "[branch] Section").
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_skipped_hook_is_reported_in_the_sessions_log() -> anyhow::Result<()> {
+    let fixture = LaunchFixture::new(Vec::new()).await?;
+    fixture.init_git_workspace()?;
+    let reason = "skipped the hook for this test";
+    std::fs::write(
+        fixture.launcher_dir.path().join("branch-create-extra"),
+        format!(r#","skipped_hooks":["{reason}"]"#),
+    )?;
+    let session = fixture.create_worktree_session().await?;
+    fixture.executor.start_task(&session).await?;
+    let events = fixture.store.get_session_events(&session).await?;
+    assert!(
+        serde_json::to_string(&events)?.contains(reason),
+        "the session's log says why: {events:?}"
+    );
     Ok(())
 }
 
@@ -3010,5 +3166,110 @@ async fn a_task_prompt_reaches_the_launcher_as_text() -> anyhow::Result<()> {
             "prompt {prompt:?} must not hand arguments to the agent's own command line; argv={argv:?}"
         );
     }
+    Ok(())
+}
+
+/// The first launch with a third-party Extension: in the task's folder itself and
+/// under an envelope with `--cloud` it is refused, says what to write, and leaves
+/// no file in the folder. In a Git worktree it starts, and the Extension's MCP
+/// server is configured in the worktree only.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_first_launch_with_a_third_party_extension_leaves_nothing_in_a_shared_folder()
+-> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    give_it_an_mcp_program(home.path())?;
+    // The launch asks the agent for its version: a stand-in answers.
+    let codex = home.path().join("codex");
+    ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.167.1'\n")?;
+    let _codex = EnvVarGuard::set("AH_CODEX_BINARY", &codex);
+    for (mode, flag, starts) in [
+        ("in_place", "--no-auto-update", false),
+        ("", "--no-auto-update", false),
+        ("git_worktree", "--cloud", false),
+        ("git_worktree", "--no-auto-update", true),
+    ] {
+        let case = format!("the mode {mode:?} under {flag}");
+        let agent = codex.display().to_string();
+        let fixture = LaunchFixture::new(vec![("AH_CODEX_BINARY".to_string(), agent)]).await?;
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        fixture.init_git_workspace()?;
+        let mut request = limited_request(&fixture.workspace_path);
+        request.working_copy_mode = Some(mode.to_string());
+        request.agents[0].agent.software = AgentSoftware::Codex;
+        let envelope = serde_json::json!({ "sandbox": true, "launcherFlags": [flag] });
+        let id =
+            session_under_an_envelope(&fixture.db, &fixture.store, &request, &envelope).await?;
+        let outcome = fixture.executor.start_task(&id).await;
+        let shared = fixture.workspace_path.join(".codex/config.toml");
+        assert!(!shared.exists(), "{case}: a file in the shared folder");
+        if starts {
+            outcome?;
+            wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+            let session = fixture.store.get_session(&id).await?.expect("the session").session;
+            let own = Path::new(&session.workspace.mount_path).join(".codex/config.toml");
+            assert!(own.exists(), "{case}: {} is missing", own.display());
+        } else {
+            let error = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+            assert!(
+                error.contains("[\"unsigned\"] are third-party"),
+                "{case}: not refused: {error}"
+            );
+            assert!(
+                error.contains("(`working_copy_mode` \"git_worktree\")"),
+                "{case}: what to write: {error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The launch looks at the folder that it got, not only at the mode: where making a
+/// Git worktree gives the task's own folder back, a third-party Extension is refused
+/// and leaves no file in it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_first_launch_that_gets_no_folder_of_its_own_is_refused() -> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    give_it_an_mcp_program(home.path())?;
+    let codex = home.path().join("codex");
+    ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.167.1'\n")?;
+    let _codex = EnvVarGuard::set("AH_CODEX_BINARY", &codex);
+    let agent = codex.display().to_string();
+    let fixture = LaunchFixture::new(vec![("AH_CODEX_BINARY".to_string(), agent)]).await?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    fixture.init_git_workspace()?;
+    std::fs::write(
+        fixture.launcher_dir.path().join("branch-create-same-folder"),
+        "",
+    )?;
+    // The task's folder is a linked worktree itself.
+    let shared = home.path().join("shared");
+    let status = std::process::Command::new("git")
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&shared)
+        .current_dir(&fixture.workspace_path)
+        .status()?;
+    anyhow::ensure!(status.success(), "a worktree for the task");
+    let mut request = limited_request(&shared);
+    request.agents[0].agent.software = AgentSoftware::Codex;
+    let envelope = serde_json::json!({ "sandbox": true, "launcherFlags": ["--no-auto-update"] });
+    let id = session_under_an_envelope(&fixture.db, &fixture.store, &request, &envelope).await?;
+    let outcome = fixture.executor.start_task(&id).await;
+    assert!(
+        !shared.join(".codex/config.toml").exists(),
+        "a file in the task's folder"
+    );
+    let error = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+    assert!(
+        error.contains("[\"unsigned\"] are third-party"),
+        "not refused: {error}"
+    );
+    assert!(
+        fixture.launcher_dir.path().join("branch-create-args").exists(),
+        "vacuity: refused before the folder was made"
+    );
     Ok(())
 }

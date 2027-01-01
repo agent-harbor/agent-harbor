@@ -160,15 +160,19 @@ pub fn record_matches_entry(record: Option<&CatalogWorkspace>, entry: &CatalogEn
 /// `None` — untrusted — for a workspace without an `.ah-workspace` identity,
 /// without a record, with a revoked enrollment, or enrolled with no revision
 /// (a `db-only` source, or a root source that had no committed file). A record
-/// that cannot be read is also `None`, and is reported: an unknown answer must
-/// cost trust, never grant it.
+/// that is there and cannot be read or interpreted is untrusted too: an unknown
+/// answer must cost trust, never grant it.
+///
+/// # Errors
+///
+/// The record cannot be read or interpreted. This is reported here.
 ///
 /// Synchronous, because configuration resolution is. The read runs on a
 /// short-lived thread with its own runtime, so it works from inside or outside
 /// an async context.
-pub fn local_enrollment(workspace: &Workspace) -> Option<EnrolledSource> {
+pub fn local_enrollment(workspace: &Workspace) -> Result<Option<EnrolledSource>> {
     if workspace.id_kind != WorkspaceIdKind::Enrolled {
-        return None;
+        return Ok(None);
     }
     let uid = workspace.id.clone();
     let read = std::thread::scope(|scope| {
@@ -182,18 +186,28 @@ pub fn local_enrollment(workspace: &Workspace) -> Option<EnrolledSource> {
             })
             .join()
     });
-    let record = match read {
-        Ok(Ok(record)) => record,
-        Ok(Err(error)) => {
-            warn_unreadable(&workspace.id, &format!("{error:#}"));
-            return None;
-        }
-        Err(_) => {
-            warn_unreadable(&workspace.id, "the reader panicked");
-            return None;
-        }
+    let enrolled = match read {
+        Ok(record) => record.and_then(|record| match &record {
+            Some(record) => interpreted_source(record),
+            None => Ok(None),
+        }),
+        Err(_) => Err(anyhow::anyhow!("the reader panicked")),
     };
-    record.as_ref().and_then(enrolled_source)
+    if let Err(error) = &enrolled {
+        warn_unreadable(&workspace.id, &format!("{error:#}"));
+    }
+    enrolled
+}
+
+/// [`enrolled_source`], where a revision in force that is no commit id is an
+/// error and not the same as no revision.
+fn interpreted_source(record: &CatalogWorkspace) -> Result<Option<EnrolledSource>> {
+    if let Some(revision) =
+        record.enrollment.active_source().and_then(|source| source.revision.as_deref())
+    {
+        SourceRevision::parse(revision).context("interpret the enrolled revision")?;
+    }
+    Ok(enrolled_source(record))
 }
 
 /// The enrolled workspace a task launched from `dir` names

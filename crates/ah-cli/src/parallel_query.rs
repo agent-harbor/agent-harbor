@@ -514,6 +514,18 @@ async fn proxied_agent_home(
 /// Query a local agent CLI and return the result.
 async fn query_agent_cli(question: &str, agent_name: &str, config: &QueryConfig) -> ProviderResult {
     let start = std::time::Instant::now();
+    if let Err(refusal) =
+        crate::shield_refusal::refuse_an_agent_without_the_proxy(None, "a question to an agent")
+    {
+        return ProviderResult {
+            provider: agent_name.to_string(),
+            content: String::new(),
+            model: None,
+            duration_ms: Some(start.elapsed().as_millis() as u64),
+            error: Some(format!("{refusal:#}")),
+            conversation_id: None,
+        };
+    }
     let mut env = config
         .agent_llm_endpoint
         .as_ref()
@@ -713,6 +725,49 @@ pub(crate) fn render_filename_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ah ask`, the research commands and the reviews ask an agent's own
+    /// program, without the proxy that masks.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_question_to_an_agent_is_refused_while_secret_shielding_is_on() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _profile = crate::test_env::TestUserProfile::enter();
+        std::env::remove_var(config_core::shield_refusal::MODE_VARIABLE);
+        let home = std::env::var_os("AH_HOME").expect("the test's own AH_HOME");
+        let settings = std::path::Path::new(&home).join("config.toml");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let config = QueryConfig {
+            timeout_secs: 5,
+            stream: false,
+            deep_research: false,
+            thinking_level: ThinkingLevel::default(),
+            continuation: ChatContinuation::default(),
+            browser_engine: BrowserEngine::default(),
+            incognito: false,
+            non_interactive: true,
+            agent_llm_endpoint: None,
+        };
+        // No agent of this name exists, so the control ends without one.
+        for (mode, refused) in [
+            ("no file", false),
+            ("on", true),
+            ("strict", true),
+            ("off", false),
+        ] {
+            if mode != "no file" {
+                let text = format!("[secret-shielding]\nmode = \"{mode}\"\n");
+                std::fs::write(&settings, text).expect("write");
+            }
+            let answer = query_agent_cli("hi", "no-such-agent", &config).await;
+            let error = answer.error.expect("no answer");
+            assert_eq!(
+                error.contains("refusing to launch"),
+                refused,
+                "{mode}: {error}"
+            );
+        }
+    }
 
     // Regression (dogfooding a rigid `ah spec refine` round): the copilot
     // reviewer aborted every round with

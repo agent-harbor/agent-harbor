@@ -14,9 +14,8 @@
 //!   it (98 on 2026-11-25, 0.55-0.72 s per launch), and logged each.
 //! - The launch's own processes (the launcher and the runner it re-executes)
 //!   probe `--version` once with no answer kept on the host, and not at all
-//!   with one. The daemon's agent catalog probes once when the daemon starts,
-//!   which is not per launch; the daemon is started before the measured
-//!   launches, and its probes are told apart by their parent's command line.
+//!   with one. The daemon is started before the measured launches, and a probe
+//!   of its own would be told apart by its parent's command line.
 //!   With the cache turned off (`AH_VERSION_PROBE_CACHE=0`) the same launch
 //!   probes several times, which shows the count sees them.
 //!
@@ -134,8 +133,8 @@ fn a_recording_launch_runs_no_migrations() {
         )
     };
 
-    // The first launch starts the world's daemon (whose catalog probes once,
-    // and whose own database's migrations go to this launch's log).
+    // The first launch starts the world's daemon (whose own database's
+    // migrations go to this launch's log).
     let warm_up = launch(
         &world,
         &workspace,

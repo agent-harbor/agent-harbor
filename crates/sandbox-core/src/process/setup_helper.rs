@@ -1080,16 +1080,21 @@ impl ProcessManager {
         // The syscall filter goes in last: it denies the mount and
         // namespace APIs every step above needed. NO_NEW_PRIVS (set
         // above) is what lets an unprivileged process install it.
-        // Fail closed: never exec the workload unfiltered once a
-        // filter was requested.
-        if let Some(filter) = &prepared.syscall_filter {
-            if let Err(e) = install_syscall_filter(filter) {
-                abort_sandbox_setup(format_args!(
-                    "Failed to install the sandbox's seccomp filter: {}; \
-                     refusing to run the command unfiltered",
-                    e
-                ));
-            }
+        // Fail closed: never exec the workload unfiltered. Every launch
+        // prepares a filter (`ProcessManager::syscall_filter`), so a
+        // launch without one is refused too.
+        let Some(filter) = &prepared.syscall_filter else {
+            abort_sandbox_setup(format_args!(
+                "No seccomp filter was prepared for the sandbox; refusing to run the \
+                 command unfiltered"
+            ));
+        };
+        if let Err(e) = install_syscall_filter(filter) {
+            abort_sandbox_setup(format_args!(
+                "Failed to install the sandbox's seccomp filter: {}; \
+                 refusing to run the command unfiltered",
+                e
+            ));
         }
 
         // Execute the command

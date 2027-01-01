@@ -175,6 +175,8 @@ When AgentHarborFS operates in interpose mode, the following invariants **must**
 
 3. **Complete path mediation:** All path-based operations (open, stat, readdir, rename, unlink, etc.) must be routed through AgentHarborFS. The only operations that bypass AgentHarborFS are data I/O on already-opened file descriptors that were obtained from AgentHarborFS (this is the "zero-overhead data path" benefit of interpose mode).
 
+4. **No launch outside the branch:** A launch starts its program on an interpose branch only when a mount or a device map shows the branch at the workspace path, or when the program is bound to the branch, as `ah branch exec` binds it. `ah` refuses the other combinations it can recognise, before the branch is made wherever the choice already tells: a provider or a snapshot that names interpose, a folder in the daemon's branch view, a missing interpose library, and an agent that a daemon starts through `sudo`, which does not pass the library on. The message says what is refused and what to use instead, and for a named provider where the choice comes from. An automatic choice of provider for a launch never takes interpose: on macOS it takes FSKit, or the next provider when FSKit is unavailable, and says so. An FSKit that reports itself available and then fails ends the launch with its error.
+
 **Rationale:** These requirements derive from the Agent Harbor sandboxing strategy's core principles:
 
 - **Read-only baseline:** The host filesystem must be treated as read-only; all writes go to the overlay.

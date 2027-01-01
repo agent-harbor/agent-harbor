@@ -1674,6 +1674,76 @@ mod viewmodel_tests {
         assert!(!vm.loading_models, "Loading flag must be cleared");
     }
 
+    /// The catalog lists an installed agent with its default model only. The
+    /// models the person stored, as a default agent and in a draft, are offered
+    /// beside it, after each refresh, and confirming the selector keeps the
+    /// draft's.
+    #[test]
+    fn stored_model_choices_stay_in_the_selector() {
+        let settings = ah_tui::settings::Settings {
+            default_agents: Some(vec![test_agent_choice("stored-default")]),
+            ..Default::default()
+        };
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+        vm.draft_cards[0].selected_agents = vec![test_agent_choice("stored-in-draft")];
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+
+        for refresh in 1..=2 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            vm.agents_receiver = Some(rx);
+            vm.loading_models = true;
+            tx.send(vec![test_agent_choice("default")]).unwrap();
+            vm.check_background_loading();
+            let listed: Vec<&str> = vm.available_models.iter().map(|m| m.model.as_str()).collect();
+            assert_eq!(
+                listed,
+                ["default", "stored-default", "stored-in-draft"],
+                "refresh {refresh}: a stored model is not offered"
+            );
+        }
+
+        vm.open_modal(ModalState::ModelSearch);
+        let modal = vm.active_modal.as_ref().expect("the selector is open");
+        let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+            panic!("expected the agent selector");
+        };
+        let offered: Vec<(&str, usize)> =
+            options.iter().map(|option| (option.name.as_str(), option.count)).collect();
+        assert_eq!(offered, [("stored-default", 0), ("stored-in-draft", 1)]);
+    }
+
+    /// With the agents named by software (the `agents` key onboarding writes),
+    /// the first refresh gives a draft without an agent the first one's default
+    /// model, and no refresh replaces the model of a draft that has one.
+    #[test]
+    fn a_refresh_keeps_the_model_chosen_in_a_draft() {
+        let settings = ah_tui::settings::Settings {
+            configured_agent_software: Some(vec![AgentSoftware::Claude]),
+            ..Default::default()
+        };
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+        let refresh = |vm: &mut ViewModel| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            vm.agents_receiver = Some(rx);
+            vm.loading_models = true;
+            tx.send(vec![test_agent_choice("default")]).unwrap();
+            vm.check_background_loading();
+            vm.draft_cards[0]
+                .selected_agents
+                .iter()
+                .map(|choice| choice.model.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(refresh(&mut vm), ["default"], "the configured agent");
+
+        vm.draft_cards[0].selected_agents = vec![test_agent_choice("chosen")];
+        assert_eq!(
+            refresh(&mut vm),
+            ["chosen"],
+            "a refresh replaced the draft's model"
+        );
+    }
+
     /// When check_background_loading receives empty agents and NO models
     /// exist yet (Ok path), the empty result is accepted (consistent with new behavior).
     #[test]

@@ -133,6 +133,22 @@ fn set_executable(path: &Path) {
     fs::set_permissions(path, permissions).expect("chmod +x");
 }
 
+/// Record the installed Extension `name` under `ah_home` as signed by a known
+/// publisher. Another may have no prompt program and needs a sandbox, which these
+/// launches don't have; what they check doesn't depend on who published it. The
+/// record names the folder's files as they are now.
+fn vouch_for(ah_home: &Path, name: &str) {
+    let dir = ah_home.join("extensions").join(name);
+    let installed = ah_extensions::load_extension(&dir).expect("the installed fixture");
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        installed.version_identity().to_string(),
+    )
+    .write_to_store_dir(&dir)
+    .expect("the record of a signed install");
+}
+
 /// The first line of an ah-lib prompt: a heading no agent's own system prompt
 /// carries, so its presence is attributable to assembly.
 fn heading(relative: &str) -> String {
@@ -171,6 +187,7 @@ impl PracticeHarness {
                 &fixture_extensions().join(name),
                 &t.ah_home().join("extensions").join(name),
             );
+            vouch_for(t.ah_home(), name);
         }
         let harness = Self {
             t,
@@ -568,6 +585,7 @@ impl PracticeHarness {
         )
         .expect("write the counting program");
         set_executable(&program);
+        vouch_for(self.t.ah_home(), "counted-guidance");
         self.write_user_config("[extensions.counted-guidance]\nenabled = true\n");
         counter
     }
@@ -808,6 +826,7 @@ impl ExecutorHub {
                 &fixture_extensions().join(name),
                 &home.join("extensions").join(name),
             );
+            vouch_for(&home, name);
         }
         copy_tree(
             &h.t.ah_home().join("extensions/counted-guidance"),
@@ -966,6 +985,12 @@ impl ExecutorHub {
             .arg(root.join("enroll.pid"))
             .env_clear()
             .envs(h.t.agent_process_env(&executor_home, &executor_sockets))
+            // No managed configuration of the machine: a file that doesn't exist.
+            .env("AH_TEST_HARNESS", "1")
+            .env(
+                "AH_MANAGED_CONFIG",
+                root.join("no-managed-config/config.toml"),
+            )
             // The executor serves this test's workspace, where the placed
             // session runs (`specs/Executor-Enrollment.md` §6.9); by default
             // it would serve only its HOME.
@@ -2239,6 +2264,7 @@ fn e2e_practices_db_fragment_resolved_by_server() {
         "an ah-db:// fragment was refused at install; {}",
         h.log.hint()
     );
+    vouch_for(h.t.ah_home(), "org-guidance");
 
     // A local launch with no server configured reads the organization's
     // virtual file from this machine's database, which the local server shares.
@@ -2455,6 +2481,7 @@ fn e2e_practices_fragment_extension_selectable_per_role() {
         "the fragment-only Extension was refused at install; {}",
         h.log.hint()
     );
+    vouch_for(h.t.ah_home(), "ep2-reviewer-guidance");
     h.write_user_config("[roles.reviewer]\nwith = [\"ep2-reviewer-guidance\"]\n");
 
     h.local_launch(&[AGENT], "reviewer", "EP2-TASK[role-reviewer] Review.");

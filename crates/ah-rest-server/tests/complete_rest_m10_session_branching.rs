@@ -674,3 +674,90 @@ async fn branch_child_inherits_the_parents_account_affinity() -> anyhow::Result<
     );
     Ok(())
 }
+
+/// A branch has the files its parent's Extensions placed, and no request of its
+/// own. So the server refuses to start one whose parent has a third-party
+/// Extension; the branch of a parent without one is not refused for that.
+#[tokio::test]
+async fn a_branch_of_a_session_with_a_third_party_extension_is_refused() -> anyhow::Result<()> {
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
+    use ah_rest_server::{executor::TaskExecutor, models::DatabaseSessionStore};
+    use std::sync::Arc;
+
+    let mut log = TestLog::new("branch-of-a-third-party-session");
+    let temp = tempfile::tempdir()?;
+    let vendor = temp.path().join("home/extensions/vendor");
+    fs::create_dir_all(&vendor)?;
+    fs::write(
+        vendor.join("extension.toml"),
+        "name = \"vendor\"\nversion = \"1.0.0\"\ndescription = \"vendor\"\n\n\
+         [[skills]]\npath = \"SKILL.md\"\n",
+    )?;
+    fs::write(vendor.join("SKILL.md"), "a skill")?;
+    ah_extensions::provenance::ExtensionProvenance::local_unsigned().write_to_store_dir(&vendor)?;
+    // SAFETY: nextest runs each test in a process of its own, and the server,
+    // the only other reader, starts below. `AH_BIN` names no program, so the
+    // branch that isn't refused starts nothing.
+    unsafe {
+        std::env::set_var("AH_HOME", temp.path().join("home"));
+        std::env::set_var("AH_BIN", temp.path().join("no-ah"));
+    }
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+    let server = create_m10_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let asked = ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("vendor")],
+        ..ExtensionsRequest::default()
+    };
+    let mut branches = Vec::new();
+    for (moment, extensions) in [("with", Some(asked)), ("without", None)] {
+        let mut request = sample_task_request(&workspace, "a task with a branch");
+        let refused = extensions.is_some();
+        request.extensions = extensions;
+        let task = client.create_task(&request).await?;
+        let parent = task.session_ids.first().expect("session id").clone();
+        client
+            .create_snapshot(&CreateSnapshotRequest {
+                workspace_path: None,
+                session_id: Some(parent.clone()),
+                branch_id: None,
+                name: Some(moment.to_string()),
+            })
+            .await?;
+        let branch = client
+            .branch_session(
+                &parent,
+                &SessionBranchRequest {
+                    moment_id: Some(moment.to_string()),
+                    name: Some(format!("branch-{moment}")),
+                    ..SessionBranchRequest::default()
+                },
+            )
+            .await?;
+        branches.push((branch.id, refused));
+    }
+    server.stop().await;
+
+    let db = Arc::new(
+        ah_local_db::Database::open_sqlite_path(
+            &temp.path().join("rest.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await?,
+    );
+    let sessions = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, sessions, None);
+    for (id, refused) in branches {
+        let outcome = executor.start_task(&id).await;
+        log.record(format!("{id}: {outcome:?}"));
+        let said = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        assert_eq!(
+            said.contains("[\"vendor\"] are third-party"),
+            refused,
+            "the branch of a parent with a third-party Extension: {refused}: {said}"
+        );
+    }
+    Ok(())
+}

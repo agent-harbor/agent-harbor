@@ -643,7 +643,8 @@ Idempotency and duplicates — the two retry-safety mechanisms a stateless
 provider needs:
 
 - An `Idempotency-Key` header replayed within 24 h by the same tenant returns
-  the original job (`200`) instead of launching a second one.
+  the original job (`200`) instead of launching a second one, except while a
+  [server setting](#server-settings-that-stop-every-launch) stops every launch.
 - A `name` that belongs to a live (non-tombstoned) job of the tenant answers
   `409 name-conflict` with the existing job's id in `existingJobId`. GARM retries
   therefore never double-launch.
@@ -1100,6 +1101,31 @@ status are specified in the CLI specification
   involved.
 - **Proof.** The gate test `t_ah_rest_direct_launch` runs one probe through
   all three paths and requires identical observations.
+
+## Server settings that stop every launch
+
+A server starts no sandbox job, on any substrate, while one of these settings is
+made for it. A server or an enrolled executor starts no `script` or `workflow`
+operation ([Graph-Workflows.md](../Graph-Workflows.md#shared-operation-api))
+either while one is made for the process that would run it:
+
+- `AH_USER_CONFIG_LOCATION`, `AH_CHAT_HISTORY_KEY_FILE` or `AH_RECORDINGS_DIR`
+  is set, to whatever value;
+- `XDG_CONFIG_HOME` is set to another value than `.config` in the server's
+  `HOME`. A slash at the end makes no difference. An empty or relative value, a
+  link to that folder or a path with `..` is another value, and so is every
+  value when `HOME` is not an absolute path;
+- the host's configuration sets `credentials.storage-path`, or has a file that
+  may set it and cannot be used. A system file that the server may not read
+  does not count.
+
+A job is then answered with `501 substrate-unavailable`, an operation ends as
+not started. The text names the setting, not its value, and says to remove it
+for that process. When the server itself would run the operation, the same
+answer first names every setting of the task's sandbox that refuses it. A create
+request with an `Idempotency-Key` that has a job gets the same answer; the job
+itself goes on and can be read by its id. The capability manifest does not show
+these settings.
 
 ## Isolation status (Linux `local-sandbox`)
 

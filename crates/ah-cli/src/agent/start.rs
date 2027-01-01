@@ -4007,6 +4007,12 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub seed_dir: Option<PathBuf>,
 
+    /// Whether the launcher was given `--secret-shield off`; `None` for `ah agent
+    /// start` itself, which has no such flag (`crate::shield_refusal`). Set by the
+    /// launcher, never parsed.
+    #[arg(skip)]
+    pub secret_shield_off: Option<bool>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -5660,6 +5666,20 @@ pub(crate) fn sandbox_read_only_paths(
     paths
 }
 
+/// The refusal of a launch whose `--llm-api` backend is reached only through
+/// the capture proxy and that cannot have it (LRC-REQ10): what was asked,
+/// why it needs the proxy, `why` the proxy is missing and what to change, and
+/// where the agent's requests would go otherwise.
+fn capture_route_refusal(agent_software: AgentSoftware, backend: &str, why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "refusing to launch: `--llm-api {backend}` is reached only through Agent Harbor's \
+         capture proxy, because `{agent}` has no setting of its own for an API server, and \
+         {why}. Without the proxy the agent's requests would go to its provider's own \
+         service instead of {backend}.",
+        agent = agent_software.cli_arg()
+    )
+}
+
 impl AgentStartArgs {
     /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
     /// sandbox"): start the browser session of a sandboxed launch granted a
@@ -5847,7 +5867,7 @@ impl AgentStartArgs {
     /// supplies the launch's own facts. AntiGravity's `--llm-api` backend is
     /// reached through the wrapper, so for it the flag is the capture route
     /// rather than an endpoint of its own.
-    fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
+    pub(crate) fn request_capture_should_wrap_agent(&self, agent_software: AgentSoftware) -> bool {
         use ah_agents::request_capture::{
             CaptureLaunch, transparent_request_capture_enabled_in_process_env,
         };
@@ -5862,6 +5882,25 @@ impl AgentStartArgs {
             capture_is_the_route,
             endpoint_is_agent_harbor_proxy: flag_is_set(&self.llm_api_proxy_url),
         })
+    }
+
+    /// Refuses a launch whose chosen backend is reached only through the
+    /// capture wrapper (AntiGravity with `--llm-api`) when `--no-monitoring`
+    /// turns the wrapper off (`specs/LLM-Request-Capture.md` LRC-REQ10).
+    /// Unwrapped, its traffic would go to the provider's production host
+    /// instead of that backend. Checked before the agent starts, because the
+    /// unwrapped launch may `exec` the agent directly. A wrapper that cannot
+    /// be built is refused where it is built
+    /// ([`Self::prepare_agent_command_with_optional_request_capture`]).
+    fn capture_route_launch_check(&self, agent_software: AgentSoftware) -> anyhow::Result<()> {
+        match self.custom_llm_api_capture_backend(agent_software) {
+            Some(backend) if self.no_monitoring => Err(capture_route_refusal(
+                agent_software,
+                backend,
+                "`--no-monitoring` turns that proxy off; drop `--no-monitoring` to use the backend",
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// How a captured Codex launch authenticates.
@@ -6361,6 +6400,12 @@ impl AgentStartArgs {
                      no shield patterns",
                 ));
             }
+            if let Err(refusal) =
+                self.refuse_unmasked_shield("the remote LLM proxy's device relay does not mask")
+            {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refusal);
+            }
             // Boxed: this future is inlined into every caller of this function
             // and from there into `ah`'s entry future, whose debug-build frame
             // sits within a few kilobytes of the entrypoint stack
@@ -6521,17 +6566,18 @@ impl AgentStartArgs {
         // env before the wrap call so the proxy flags are baked into `proxy_args`,
         // and re-applied to the wrapper command below.
         let secret_shield_exports =
-            crate::agent_launchers::secret_shielding_env_exports_for_launch(
+            match crate::agent_launchers::secret_shielding_env_exports_for_launch(
                 None,
                 self.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
-            )
-            .unwrap_or_default();
+            ) {
+                Ok(exports) => exports,
+                Err(refusal) => {
+                    Self::release_host_home_projections_of_this_process().await;
+                    return Err(refusal);
+                }
+            };
         for (key, value) in &secret_shield_exports {
-            if crate::agent_launchers::SHIELD_VALUE_VARS.contains(&key.as_str()) {
-                crate::agent_launchers::withhold_shield_value(key, value.clone());
-            } else {
-                std::env::set_var(key, value);
-            }
+            crate::shield_refusal::carry_to_the_proxy(key, value);
         }
         crate::agent_launchers::withhold_shield_values_from_the_environment();
 
@@ -6582,6 +6628,24 @@ impl AgentStartArgs {
                     "no transparent capture wrapper was available for this launch, and {flag} \
                      will not run the agent without its stage"
                 );
+            }
+            // LRC-REQ10: nor a launch whose backend is reached only through
+            // the wrapper; failing open would send its requests to the
+            // provider's production host.
+            if let Some(backend) = self.custom_llm_api_capture_backend(agent_software) {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(capture_route_refusal(
+                    agent_software,
+                    backend,
+                    "no capture proxy could be set up on this host for this agent (its \
+                     llm-api-proxy, command-trace shim, routes, origins or capture folders)",
+                ));
+            }
+            if let Err(refusal) = self.refuse_unmasked_shield(
+                "no capture wrapper, whose proxy masks, could be built on this host",
+            ) {
+                Self::release_host_home_projections_of_this_process().await;
+                return Err(refusal);
             }
             // Fail open: a trusted session still launches, without capture.
             // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
@@ -6898,6 +6962,15 @@ impl AgentStartArgs {
         ))
     }
 
+    /// What tells this launch's `ah branch create` that a sandbox follows: the
+    /// branch is made before the session's sandbox is. A sandbox that is not
+    /// resolved yet counts as one.
+    fn branch_sandbox_arg(&self) -> Option<&'static str> {
+        ah_core::branch_ops::sandbox_arg(
+            self.resolved_sandbox.as_ref().is_none_or(|resolved| resolved.sandboxed()),
+        )
+    }
+
     /// Prepare an isolated workspace using the configured snapshot provider
     ///
     /// If the cwd is already in an isolated workspace (detected by path patterns like
@@ -6944,7 +7017,10 @@ impl AgentStartArgs {
             ),
         );
         let mut cmd = Command::new(ah_path);
-        cmd.args(create.args()).envs(create.env());
+        cmd.args(create.args())
+            .args(self.branch_sandbox_arg())
+            .arg(ah_core::branch_ops::FOR_LAUNCH_OPTION)
+            .envs(create.env());
 
         tracing::debug!("Executing `ah branch create` command: {:?}", cmd);
 
@@ -6958,6 +7034,10 @@ impl AgentStartArgs {
                 "`ah branch create` command failed: {}",
                 stderr.trim()
             ));
+        }
+        for notice in ah_core::branch_ops::launch_notices(&output.stderr) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "warning: {notice}");
         }
 
         // Parse the JSON output
@@ -6973,6 +7053,11 @@ impl AgentStartArgs {
             workspace_output.working_copy,
             workspace_output.provider
         );
+
+        for skipped in &workspace_output.skipped_hooks {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "warning: {skipped}");
+        }
 
         // Convert the output back to PreparedWorkspace struct
         // Note: working_copy field uses kebab-case strings to match WorkingCopyMode::as_str()
@@ -7073,6 +7158,13 @@ impl AgentStartArgs {
             let handed_over = handed_over
                 .and_then(|value| parse_handed_over_workspace(&value, view.provider_path()));
             return Ok((None, handed_over));
+        }
+
+        // Whatever the working-copy mode: a session that once ran there
+        // recorded this folder as its own. Its record and branch are left
+        // alone.
+        if crate::launch_copy::is_in_daemon_branch_view(&repo_path) {
+            return Err(crate::launch_copy::branch_view_refusal(&repo_path));
         }
 
         if self.working_copy == WorkingCopyMode::InPlace
@@ -9655,7 +9747,7 @@ impl AgentStartArgs {
     /// a launch there always has), whereas the report needs them distinguished so
     /// that "outside any repository" can print `(no scope set it)` rather than a
     /// scope it invented.
-    fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
+    pub(crate) fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
         let start = match cwd {
             Some(path) => path.to_path_buf(),
             None => std::env::current_dir().ok()?,
@@ -9999,6 +10091,7 @@ impl AgentStartArgs {
         // side effect — including the remote dispatch immediately below, which
         // sends the task to a server. See `enforce_third_party_policy_floor`.
         self.enforce_third_party_policy_floor()?;
+        self.refuse_a_lost_shield(self.direct_remote_base_url().as_deref())?;
 
         // Remote Mode M1 (`specs/Remote-Mode.md` §4): a Direct API base URL makes
         // `ah agent start` a thin REST client. Dispatch the task to that remote
@@ -10216,6 +10309,8 @@ impl AgentStartArgs {
                 &self.data_sources_write,
             )?;
             grant::require_path_hiding_sandbox(&self.directory_exposure, self.sandbox_kind())?;
+            #[cfg(target_os = "linux")]
+            self.refuse_hidden_grants()?;
         }
 
         // The launch's account (remote or local), selected and recorded on the
@@ -10238,6 +10333,8 @@ impl AgentStartArgs {
         } else {
             effective_agent_for_account(self.agent, &resolved_credentials)
         };
+        // LRC-REQ10: on the effective agent, before anything is prepared for it.
+        self.capture_route_launch_check(agent_software)?;
 
         tracing::info!(
             agent = ?agent_software,
@@ -13288,11 +13385,11 @@ impl AgentStartArgs {
                          this platform's launch does not have"
                     );
                 }
-                tracing::warn!(
-                    "Sandboxing is not supported on this platform. Running without sandbox."
-                );
-                agent.exec(config).await?;
-                unreachable!("exec() should replace the current process")
+                Err(crate::sandbox_selection::platform_sandbox_unavailable(
+                    "an agent",
+                    std::env::consts::OS,
+                )
+                .into())
             }
         } else {
             // When --with-desktop is set, we cannot use exec() because we need
@@ -14541,14 +14638,16 @@ impl AgentStartArgs {
     /// The same early check refuses a third-party session's credentialed
     /// connectors ([`Self::refuse_third_party_connector_credentials_remotely`]),
     /// which the local launch refuses in its materialization step, a step a
-    /// remote launch does not run here.
+    /// remote launch does not run here, and a third-party Extension
+    /// ([`Self::refuse_third_party_extensions`]).
     fn refuse_remote_executor_shield_patterns(&self) -> anyhow::Result<()> {
         if !self.is_remote_executor_launch() {
             return Ok(());
         }
-        let Ok(Some((_, _, resolved, _))) = self.resolve_effective_extras() else {
+        let Ok(Some((_, resolution, resolved, _))) = self.resolve_effective_extras() else {
             return Ok(());
         };
+        self.refuse_third_party_extensions(&resolution, &resolved)?;
         self.refuse_third_party_connector_credentials_remotely(&resolved)?;
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)
     }
@@ -14610,10 +14709,12 @@ impl AgentStartArgs {
     ) -> anyhow::Result<Option<(String, String)>> {
         use crate::agent::{extensions_launch, extensions_remote};
 
-        let Some((_per_scope, _resolution, resolved, merged)) = self.resolve_effective_extras()?
+        let Some((_per_scope, resolution, resolved, merged)) = self.resolve_effective_extras()?
         else {
             return Ok(None);
         };
+        // Asked again of the set that is delivered (refused earlier in `run`).
+        self.refuse_third_party_extensions(&resolution, &resolved)?;
         // M7f: never deliver a pattern-declaring connector to an executor that
         // cannot shield its data, nor (decision F3) a credentialed connector
         // in a third-party session (both refused earlier in `run` too).

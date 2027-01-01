@@ -933,6 +933,13 @@ impl SandboxJobManager {
                 ),
             });
         }
+        // Before anything is recorded, as for a missing backend.
+        if let Some(reason) = crate::server_places::launch_refusal() {
+            return Err(SandboxJobError::SubstrateUnavailable {
+                substrate: req.substrate,
+                reason,
+            });
+        }
         let Some(backend) = self.backends.get(&req.substrate).cloned() else {
             // Nothing recorded: a 501 can never leak a resource.
             return Err(SandboxJobError::SubstrateUnavailable {

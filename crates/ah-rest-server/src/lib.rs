@@ -170,6 +170,8 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+#[cfg(test)]
+mod operation_sandbox_refusal_tests;
 pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
@@ -207,6 +209,8 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+/// The organization roles that only read, and the one check that says so.
+pub mod read_only_roles;
 pub mod recent_recordings;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
@@ -230,6 +234,7 @@ pub mod screen_archive;
 pub mod sdk_auth;
 pub mod security_audit;
 pub mod server;
+pub mod server_places;
 pub mod service_activator;
 pub mod service_credential_status;
 pub mod services;
@@ -248,10 +253,12 @@ pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
 pub mod session_queue;
+mod session_sandbox_over_acp;
 pub mod session_sender;
 pub mod session_snapshot_intents;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
+pub mod shield_refusal;
 pub mod side_effects;
 pub mod slack_inbound;
 pub(crate) mod spend_admission;
@@ -281,6 +288,9 @@ pub mod task_config;
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.
 pub mod task_graph;
+/// The limits a task puts on its sessions, and the one check every way of
+/// starting work in a task passes.
+mod task_limits;
 /// Graph-Workflows GW1 — durable operations keyed by stable caller keys,
 /// shared by program mode and graph execution.
 pub mod task_operations;
@@ -302,6 +312,7 @@ mod test_env;
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.
 #[cfg(feature = "test-support")]
 pub mod test_harness;
+pub(crate) mod third_party_extensions;
 pub mod tls_internal;
 pub mod tls_serve;
 pub mod tray_metrics;

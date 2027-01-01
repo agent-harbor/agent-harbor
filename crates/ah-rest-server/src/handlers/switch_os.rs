@@ -135,6 +135,15 @@ pub async fn switch_os_session(
         ));
     }
 
+    // A session that leaves repositories of its starting point out is not
+    // started in this release, on another executor either.
+    Box::pin(crate::admission::refuse_source_leaving_repositories_out(
+        state.db.as_ref(),
+        &tenant_ctx,
+        &session_id,
+    ))
+    .await?;
+
     let wiring = state.switch_os.clone().ok_or_else(|| {
         ServerError::NotImplemented(
             "switch-os is not configured on this deployment: no target-executor \

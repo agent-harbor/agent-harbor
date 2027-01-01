@@ -6,7 +6,7 @@ AgentHarborFS gives every launched process a **per-process view of the filesyste
 
 The same two-piece abstraction (overlay + worldview-swap) applies on every supported OS — the **mechanisms** differ but the conceptual model and CLI surface do not. See [AgentHarborFS.md § Conceptual Model](AgentHarborFS.md) for the cross-platform table; this document covers the per-platform mechanism details (user namespaces on Linux, `chroot(2)` on macOS, `subst` / `DefineDosDevice` on Windows).
 
-Linux happens to provide the worldview-swap primitive natively via **mount namespaces**[\[1\]](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html); macOS and Windows do not, so agent-harbor uses each OS's nearest equivalent. The result is a uniform agent-harbor surface (`ah agent fs branch enter`, REST endpoints, sandbox launchers) regardless of host.
+Linux happens to provide the worldview-swap primitive natively via **mount namespaces**[\[1\]](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html); macOS and Windows do not, so agent-harbor uses each OS's nearest equivalent. The result is a uniform agent-harbor surface (REST endpoints, sandbox launchers) regardless of host.
 
 > **Related Specifications:**
 >
@@ -72,16 +72,14 @@ Rather than the FS recording PID-to-branch mappings, process isolation is achiev
 The `ah agent fs branch enter` command:
 
 1. Validates the target branch exists
-2. Invokes the platform's sandbox infrastructure
-3. Configures the sandbox to see `/mnt/agentharborfs/branches/<branch-id>/` as its root
-4. Executes the specified command within that sandbox
+2. Executes the specified command with `/mnt/agentharborfs/branches/<branch-id>/` as its working directory
 
-From the sandboxed process's perspective, it sees only its branch's content as the root filesystem. The sandbox prevents access to other branches or the mount structure itself.
+Relative paths name the branch's files; an absolute path is not looked up below that directory. It is no protection against untrusted code: run that with `ah agent start` or `ah sandbox`. The command runs on Linux; on another platform it ends with exit code 2 and nothing is run.
 
 ### Branch Lifecycle
 
 - **Create**: `ah agent fs branch create --from-snapshot <id>` — atomic, O(1) for Lazy mode
-- **Enter**: `ah agent fs branch enter <branch-id> -- <command>` — launches sandboxed process
+- **Enter**: `ah agent fs branch enter <branch-id> -- <command>` — runs a command in the branch's directory
 - **List**: `ah agent fs branch list` — enumerate branches with metadata
 - **Delete**: Reclaims resources; disallowed while processes are using the branch
 
@@ -260,19 +258,19 @@ on the sandbox launcher.
 ah agent fs branch create --name "feature-x" --from-snapshot clean
 # Returns: branch_id = 01936f8a2b3c4d5e
 
-# 2. Launch process in the branch (sandboxed)
+# 2. Run a shell in the branch's directory
 ah agent fs branch enter 01936f8a2b3c4d5e -- /bin/bash
-# Process is now sandboxed with /mnt/agentharborfs/branches/01936f8a2b3c4d5e/ as root
+# Its working directory is /mnt/agentharborfs/branches/01936f8a2b3c4d5e/
 
-# 3. Inside the sandboxed shell:
-ls /                              # Shows branch content, not real root
-echo "test" > /workspace/file.txt # Writes to branch overlay
-cat /etc/passwd                   # Reads from lower layer (if Lazy mode)
+# 3. Inside the shell, relative paths name the branch's files:
+ls .                             # Shows branch content
+echo "test" > workspace/file.txt # Writes to branch overlay
+cat etc/passwd                   # Reads from lower layer (if Lazy mode)
 
 # 4. Changes are branch-isolated:
 # - Other processes in different branches cannot see file.txt
-# - The real filesystem is unchanged (writes go to overlay upper layer)
-# - With Eager mode, even /etc/passwd would be branch-specific
+# - Writes below that directory leave the real filesystem unchanged (they go to the overlay upper layer)
+# - With Eager mode, even etc/passwd would be branch-specific
 ```
 
 ## Security Considerations
@@ -289,7 +287,7 @@ cat /etc/passwd                   # Reads from lower layer (if Lazy mode)
 
 ### Privilege Requirements
 
-| Platform | Branch Create | Branch Enter                        | Notes                                          |
+| Platform | Branch Create | Branch as root                      | Notes                                          |
 | -------- | ------------- | ----------------------------------- | ---------------------------------------------- |
 | Linux    | User          | User                                | User namespaces enable unprivileged sandboxing |
 | macOS    | User          | Root (chroot) or User (App Sandbox) | chroot requires root                           |

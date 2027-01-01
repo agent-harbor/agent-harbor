@@ -311,13 +311,23 @@ const result = await sdk.waitOperation(operation);
   every process in the sandbox's cgroup has ended) and
   the user session's `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` given to
   the launcher (it takes its delegated cgroup scope from the user's service
-  manager), and refused when that is impossible. A task with no sandbox request runs its
+  manager), and refused when that is impossible. A sandboxed run is refused too, before
+  anything is prepared, on a server whose settings sign it in to a hub by itself with a key
+  file: for one `[servers.<name>]`, any layer the server loads says `enroll = true` or
+  `join_vault = true` and any layer names `api-key-file`. It is refused as well when the
+  settings do not load. The reason names the settings and their files. A task with no
+  sandbox request runs its
   agents under the launcher's default profile, `local`, and so its operations;
   only a task asking for none (`sandbox.profile = "disabled"`, or a launch
   envelope with the sandbox off) runs them on the host (_Approved 2026-12-02
-  by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._); passes input as
-  `AH_OPERATION_INPUT` and takes the result only from the JSON file
-  `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
+  by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._).
+  Of the task's `sandbox` settings, the network, container, VM and KVM grants
+  reach the program's sandbox. ☐ Proposed (pending the operator's review): a
+  task that sets `blacklist-paths`, `overlay-paths`, `ro-paths`, `rw-paths`,
+  `read-only-workspace` or `mode = "static"` runs no `script` or `workflow`
+  operation: the operation fails, without a retry, before its program starts,
+  with an answer naming every such setting. The executor passes input as `AH_OPERATION_INPUT`, takes the result only from the
+  JSON file `AH_OPERATION_OUTPUT` names, and enforces `timeoutSeconds`. Exiting 0 is not
   success on its own: the result is a regular file of the run's private
   directory that no link leads to, opened without following one and read as
   the file opened, and it is checked at the boundary (missing:
@@ -627,7 +637,9 @@ the same containment, lease and ambiguity rules as a server's own executor.
   environment, a private home and run directory, `AH_OPERATION_INPUT` and
   `AH_OPERATION_OUTPUT`, `ah sandbox` under the sandbox the task's agents
   run under (the host only for a task asking for none) and refused when it
-  cannot be, the timeout enforced. It answers with the outcome
+  cannot be, the timeout enforced. ☐ Proposed (pending the operator's review):
+  the dispatching replica refuses, before it places anything, an operation whose task sets a sandbox setting the program
+  would run without, by the same rule as a server's own executor. It answers with the outcome
   (`exited` with the parsed result, `failed`, `timed_out`, `output_invalid`,
   `asset_mismatch`, `not_started`, or `cancelled`) and the tails of stdout and
   stderr, which are recorded on the session as log data only. The command is

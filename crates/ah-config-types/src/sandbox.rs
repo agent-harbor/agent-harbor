@@ -819,9 +819,156 @@ pub fn sandbox_path_entry_problem(key: &str, entry: &str) -> Option<String> {
     None
 }
 
+/// What would apply a launch's `blacklist-paths` and `overlay-paths`, for
+/// [`path_lists_refusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathListLauncher {
+    /// The Linux local sandbox in this mode. Only the static mode mounts the
+    /// two lists (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1).
+    Linux(SandboxMode),
+    /// `ah sandbox` on Windows, whose AgentHarborFS providers apply the two
+    /// lists in either mode. `true` when the launch names one of them.
+    WindowsAgentHarborFs(bool),
+    /// A launch that applies neither list in any mode: named for the message.
+    Neither(&'static str),
+}
+
+impl PathListLauncher {
+    /// The local sandbox an agent is launched in on this host.
+    pub const fn of_this_host(mode: SandboxMode) -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux(mode)
+        } else {
+            Self::Neither("the sandbox of this platform")
+        }
+    }
+}
+
+/// Why a launch is refused for the places its settings hide
+/// (`blacklist-paths`, `--blacklist`) or overlay (`overlay-paths`,
+/// `--overlay`), or `None`: the refused key (the first of the two) and the
+/// message, which names each refused setting, its entries and the mode that
+/// applies them.
+///
+/// This is the one rule for every way a launch is described: the command line
+/// asks it with the resolved settings, whichever layer set them, and the
+/// server with a request's. An empty list asks for nothing and is no refusal.
+pub fn path_lists_refusal(
+    launcher: PathListLauncher,
+    blacklist: &[String],
+    overlay: &[String],
+) -> Option<(&'static str, String)> {
+    let refused: Vec<(&'static str, &[String])> =
+        [("blacklist-paths", blacklist), ("overlay-paths", overlay)]
+            .into_iter()
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect();
+    let (key, _) = *refused.first()?;
+    let (by, instead) = match launcher {
+        PathListLauncher::Linux(SandboxMode::Static)
+        | PathListLauncher::WindowsAgentHarborFs(true) => return None,
+        PathListLauncher::Linux(SandboxMode::Dynamic) => (
+            "the dynamic sandbox mode",
+            "Select the static mode (sandbox.mode = \"static\"; `--mode static` for ah sandbox, \
+             `--sandbox-mode static` for an agent), which does",
+        ),
+        PathListLauncher::WindowsAgentHarborFs(false) => (
+            "this workspace provider",
+            "Name an AgentHarborFS provider (`--fs-snapshots agentharborfs`), which does in both \
+             modes",
+        ),
+        PathListLauncher::Neither(what) => (
+            what,
+            "The static mode of the Linux sandbox does; no mode does here",
+        ),
+    };
+    let settings = if refused.len() == 1 {
+        "that setting"
+    } else {
+        "those settings"
+    };
+    let named: Vec<String> = refused
+        .into_iter()
+        .map(|(key, entries)| {
+            let entries: Vec<String> = entries.iter().map(|entry| format!("{entry:?}")).collect();
+            format!("sandbox.{key} names {}", entries.join(", "))
+        })
+        .collect();
+    Some((
+        key,
+        format!(
+            "{}, and {by} does not apply {settings}. {instead}. Or remove the entry where it was \
+             set",
+            named.join("; ")
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule for the two path lists: what applies them takes them, what
+    /// does not is refused with the setting, every entry and the mode that
+    /// applies it, and an empty list asks for nothing anywhere.
+    #[test]
+    fn a_path_list_is_refused_where_the_launch_does_not_apply_it() {
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let (none, two) = (list(&[]), list(&["/srv/one", "/srv/two"]));
+        let refusing = [
+            (
+                PathListLauncher::Linux(SandboxMode::Dynamic),
+                "the static mode",
+            ),
+            (
+                PathListLauncher::WindowsAgentHarborFs(false),
+                "--fs-snapshots agentharborfs",
+            ),
+            (
+                PathListLauncher::Neither("the made-up sandbox"),
+                "static mode of the Linux sandbox",
+            ),
+        ];
+        for (launcher, instead) in refusing {
+            for (key, blacklist, overlay) in [
+                ("blacklist-paths", &two, &none),
+                ("overlay-paths", &none, &two),
+            ] {
+                let (refused, why) = path_lists_refusal(launcher, blacklist, overlay)
+                    .unwrap_or_else(|| panic!("{launcher:?} must refuse {key}"));
+                assert_eq!(refused, key);
+                for part in [
+                    format!("sandbox.{key} names"),
+                    "\"/srv/one\", \"/srv/two\"".to_string(),
+                    instead.to_string(),
+                ] {
+                    assert!(why.contains(&part), "{part:?} missing: {why}");
+                }
+            }
+            let (_, both) = path_lists_refusal(launcher, &two, &two).expect("both are set");
+            for key in ["blacklist-paths", "overlay-paths"] {
+                assert!(
+                    both.contains(&format!("sandbox.{key} names \"/srv/one\"")),
+                    "both lists are set, {key} is not named: {both}"
+                );
+            }
+            assert_eq!(
+                path_lists_refusal(launcher, &none, &none),
+                None,
+                "{launcher:?}: an empty list asks for nothing"
+            );
+        }
+        for launcher in [
+            PathListLauncher::Linux(SandboxMode::Static),
+            PathListLauncher::WindowsAgentHarborFs(true),
+        ] {
+            assert_eq!(
+                path_lists_refusal(launcher, &two, &two),
+                None,
+                "{launcher:?} applies both"
+            );
+        }
+    }
 
     /// Each form that could name another directory than the one written is
     /// refused, with the key and the entry named; plain absolute paths pass.

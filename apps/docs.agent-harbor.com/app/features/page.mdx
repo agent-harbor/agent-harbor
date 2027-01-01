@@ -96,10 +96,9 @@ Customize the WebUI and TUI of every workspace or individual task:
 
 ## Secret Shielding
 
-Keep your local secrets out of LLM provider traffic without breaking the agent:
+Swap your declared local secrets for placeholders in LLM provider traffic without breaking the agent. Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
 
-- Real secrets (`.env`, cloud creds, private keys) are swapped for placeholders before reaching the model
-- The model only ever sees neutral placeholders — never your keys
+- Declared secrets (`.env`, cloud creds, private keys) are swapped for placeholders in the requests the proxy scans
 - Placeholders are restored to real values on tool execution so the agent keeps working seamlessly
 
 [Learn more about Secret Shielding →](/features/secret-shielding)

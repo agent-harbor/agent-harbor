@@ -621,6 +621,7 @@ pub struct SessionResumeArgs {
         value_parser = crate::session_resume_archived::ARCHIVED_RESUME_AGENTS
     )]
     pub agent: Option<String>,
+    /// Not available in this release: the command refuses it.
     /// Resume an agent-native session that Agent Harbor never recorded, in
     /// place, on the enrolled executor --executor names, whose store holds it
     /// (claude-code:<session-id> or codex:<thread-id>): the server asks that
@@ -1832,6 +1833,7 @@ pub async fn handle_session_command(
             .await
         }
         SessionCommands::Resume(args) if args.native.is_some() => {
+            crate::session_resume_archived::refuse_native_resume_in_this_release()?;
             // Fleet-Session-Archive FSA7b: resume a native session in place on
             // the enrolled executor whose store holds it.
             let native = crate::session_resume_archived::NativeSessionRef::parse(

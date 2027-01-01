@@ -80,11 +80,12 @@ pub enum RepoCommands {
     ///
     /// Per `specs/Nix-Devcontainer/Devcontainer-User-Setup.md
     /// §"Health Check Entrypoint (Contract)"`: if a project ships a
-    /// `.devcontainer/ah-healthcheck` script, this command invokes
-    /// it (preferring `devcontainer exec` when the Dev Containers
-    /// CLI is available; falling back to direct invocation on the
-    /// host). Falls further back to `just health` / `make health`
-    /// when no healthcheck script is present.
+    /// `.devcontainer/ah-healthcheck` script, this command runs it
+    /// in the project's container with `devcontainer exec`, or on
+    /// this computer when `--host` is given. Without the Dev
+    /// Containers CLI and without `--host` it runs nothing and
+    /// fails. When no healthcheck script is present, `--host` runs
+    /// the repository's `just health` / `make health` instead.
     Check(RepoCheckArgs),
 }
 
@@ -260,9 +261,10 @@ pub struct RepoCheckArgs {
     /// Repository path (default: current directory).
     pub path: Option<String>,
 
-    /// Skip the `devcontainer exec` path and run the healthcheck
-    /// directly on the host (useful when iterating on the script
-    /// without rebuilding the container).
+    /// Run the repository's healthcheck script directly on this
+    /// computer instead of in the project's container (useful when
+    /// iterating on the script without rebuilding the container).
+    /// Without such a script, run its `just health` / `make health`.
     #[arg(long)]
     pub host: bool,
 }
@@ -273,15 +275,17 @@ pub struct RepoCheckArgs {
 /// Strategy (per Devcontainer-User-Setup.md §"Health Check
 /// Entrypoint (Contract)"):
 ///   1. Look for `<repo>/.devcontainer/ah-healthcheck`.
-///   2. If present AND `--host` was passed AND the script is
-///      executable on the host, run it directly.
+///   2. If present AND `--host` was passed, run it directly on the
+///      host.
 ///   3. If present AND `devcontainer exec` is available, invoke
 ///      `devcontainer exec --workspace-folder <repo> --
 ///      .devcontainer/ah-healthcheck --json`.
-///   4. If present AND no devcontainer CLI is available, run the
-///      script directly on the host as a fallback.
-///   5. If absent, try `just health` / `make health` in the repo
-///      root (host-side).
+///   4. If present AND no devcontainer CLI is available, fail
+///      without running the script. It is the repository's code, so
+///      only `--host` lets it run outside the container.
+///   5. If absent AND `--host` was passed, try `just health` /
+///      `make health` in the repo root. Without `--host`, fail
+///      without running them.
 ///
 /// Returns the script's exit code as the function's Ok/Err disposition
 /// (Ok for 0, anyhow::bail for non-zero). The stdout is echoed
@@ -297,10 +301,10 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
     let dc_cli_available = which::which("devcontainer").is_ok();
 
     let (cmd_label, output): (String, std::process::Output) = if healthcheck_exists {
-        if args.host || !dc_cli_available {
-            // Direct host invocation. Most useful when iterating on
-            // the script itself (no rebuild required) or when the
-            // devcontainer CLI isn't installed.
+        if args.host {
+            // Direct host invocation, only on the user's word. Most
+            // useful when iterating on the script itself (no rebuild
+            // required).
             let mut cmd = std::process::Command::new(&healthcheck);
             if json {
                 cmd.arg("--json");
@@ -311,8 +315,17 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
                 cmd.reliable_output()
                     .with_context(|| format!("invoke {}", healthcheck.display()))?,
             )
+        } else if !dc_cli_available {
+            // The script is whatever the repository ships: outside the
+            // project's container it runs only on the user's word.
+            anyhow::bail!(
+                "the Dev Containers CLI (`devcontainer`) is not on PATH, so \
+                 .devcontainer/ah-healthcheck was not run. Install the CLI to run it in the \
+                 project's container, or pass --host, which runs the repository's script \
+                 directly on this computer"
+            );
         } else {
-            // Preferred path: devcontainer exec.
+            // Default path: devcontainer exec.
             let mut cmd = std::process::Command::new("devcontainer");
             cmd.args([
                 "exec",
@@ -330,29 +343,42 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             )
         }
     } else {
-        // No healthcheck script — try `just health` / `make health`.
+        // No healthcheck script — the project may have a `just health` /
+        // `make health` recipe instead.
         let has_just = repo_path.join("Justfile").is_file() || repo_path.join("justfile").is_file();
         let has_make = repo_path.join("Makefile").is_file() || repo_path.join("makefile").is_file();
-        if has_just && which::which("just").is_ok() {
-            let mut cmd = std::process::Command::new("just");
-            cmd.arg("health").current_dir(&repo_path);
-            (
-                "just health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.reliable_output().context("invoke just health")?,
-            )
+        let runner = if has_just && which::which("just").is_ok() {
+            "just"
         } else if has_make && which::which("make").is_ok() {
-            let mut cmd = std::process::Command::new("make");
-            cmd.arg("health").current_dir(&repo_path);
-            (
-                "make health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.reliable_output().context("invoke make health")?,
-            )
+            "make"
         } else {
+            let missing = if has_just || has_make {
+                "the program that runs its Justfile or Makefile is not on PATH"
+            } else {
+                "it has no Justfile/Makefile to fall back to"
+            };
             anyhow::bail!(
-                "no .devcontainer/ah-healthcheck found at {} and no Justfile/Makefile to fall back to",
+                "no .devcontainer/ah-healthcheck found at {}, and {missing}, so nothing was run. \
+                 A repository's own `just health` or `make health` runs directly on this computer, \
+                 with --host",
+                repo_path.display()
+            );
+        };
+        if !args.host {
+            // The recipe is the repository's code too, and it runs on the
+            // host: the same rule as for the script, CLI or not.
+            anyhow::bail!(
+                "no .devcontainer/ah-healthcheck found at {}, so nothing was run. Pass --host to \
+                 run the repository's own `{runner} health` directly on this computer",
                 repo_path.display()
             );
         }
+        let mut cmd = std::process::Command::new(runner);
+        cmd.arg("health").current_dir(&repo_path);
+        (
+            format!("{runner} health (fallback; no .devcontainer/ah-healthcheck found)"),
+            cmd.reliable_output().with_context(|| format!("invoke {runner} health"))?,
+        )
     };
 
     // Echo the script output. We never re-format the JSON because
@@ -492,6 +518,24 @@ impl RepoInitArgs {
             let cwd = std::env::current_dir().context("Failed to determine current directory")?;
             let config = crate::config::load_config(self.path.as_deref(), global_config, None)?;
             return crate::workspace_cmd::run_workspace_init(&init, &cwd, &config);
+        }
+
+        // The task below always starts on this machine. Where its agent would
+        // refuse the spec the task hands it, say what works here instead.
+        if !self.dry_run {
+            // The root of the task's repository, as the task finds it.
+            let start = match &self.path {
+                Some(path) => PathBuf::from(path),
+                None => std::env::current_dir()?,
+            };
+            let root = config_core::paths::discover_repo_root(&start).unwrap_or(start);
+            let root = root.to_string_lossy();
+            let config = crate::config::load_config(Some(&root), global_config, None)?;
+            crate::sandbox_selection::refuse_handed_over_spec(
+                &config.effective,
+                ah_config_types::policy_floor::SessionPolicy::from_env(),
+                crate::sandbox_selection::SpecHandover::RepoInit,
+            )?;
         }
 
         let plan = self.plan(ah_lib)?;

@@ -311,7 +311,7 @@ Workspace templates: `ah repo init --template <NAME>` runs no agent. It forwards
 Behavior and defaults:
 
 - Defaults: `--vcs git`, `--task-runner just`, `--devenv nix`, `--devcontainer auto`, `--direnv auto`, `--branch repo-init`.
-- Agent-driven initialization: `ah repo init` composes a prompt from `ah-lib/workflows/repo-init.md` and delegates execution to `ah task create` in non-interactive assume-yes mode. The selected flags become prompt fragments, and `--dry-run` prints the composed prompt without launching an agent.
+- Agent-driven initialization: `ah repo init` composes a prompt from `ah-lib/workflows/repo-init.md` and delegates execution to `ah task create` in non-interactive assume-yes mode. The selected flags become prompt fragments, and `--dry-run` prints the composed prompt without launching an agent. Where a handed-over sandbox spec is refused ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)), the command is refused too (exit code `2`) and names the ways that work: `--dry-run` with an agent started directly, and `--template`.
 - ah-lib overrides: the repo-init workflow prompt is a normal ah-lib runtime asset. `--ah-lib` replaces the built-in library, and `--ah-lib-overlay` can override just `workflows/repo-init.md` while falling back to the built-in assets.
 - The composed prompt instructs the agent to:
   - Propose testing frameworks and linters appropriate for the project; ask the user for approval.
@@ -485,18 +485,20 @@ DESCRIPTION
   its outcome. Per [Devcontainer-User-Setup.md §"Health Check
   Entrypoint (Contract)"](../Nix-Devcontainer/Devcontainer-User-Setup.md):
   if a project ships a `.devcontainer/ah-healthcheck`, this command
-  prefers running it via `devcontainer exec --workspace-folder <repo>`
-  when the Dev Containers CLI is on PATH; otherwise it invokes the
-  script directly on the host. When no healthcheck script is present,
-  the command falls back to `just health` / `make health` in the repo
-  root.
+  runs it via `devcontainer exec --workspace-folder <repo>`. The script
+  is the repository's code, so it runs directly on the host only with
+  `--host`. When no healthcheck script is present, `--host` runs
+  `just health` / `make health` in the repo root instead. Without
+  `--host` the command never runs the repository's code on the host.
 
 ARGUMENTS
   PATH                    Repository path (default: current directory).
 
 OPTIONS
   --host                  Skip the `devcontainer exec` path and run
-                          the healthcheck directly on the host. Useful
+                          the healthcheck, or `just health` /
+                          `make health` when the project has no
+                          healthcheck script, directly on the host. Useful
                           when iterating on the script itself without
                           rebuilding the container.
   --json                  Forward `--json` to the underlying
@@ -506,13 +508,26 @@ OPTIONS
 BEHAVIOR
   Resolution strategy (in order):
     1. Look for `<repo>/.devcontainer/ah-healthcheck`.
-    2. If present AND `--host` was passed (or the `devcontainer` CLI
-       is not on PATH), run it directly.
+    2. If present AND `--host` was passed, run it directly.
     3. If present AND `devcontainer exec` is available, invoke
        `devcontainer exec --workspace-folder <repo> --
        .devcontainer/ah-healthcheck [--json]`.
-    4. If absent, try `just health` / `make health` in the repo root.
-    5. If none of the above are available, exit with an error.
+    4. If present, without `--host` and with no `devcontainer` CLI on
+       PATH, run nothing and exit with an error. The message names the
+       missing CLI and `--host`, and says that `--host` runs the
+       repository's script on this computer.
+    5. If absent AND `--host` was passed, try `just health` /
+       `make health` in the repo root.
+    6. If absent without `--host`, run nothing and exit with an error,
+       with or without the `devcontainer` CLI. The message names the
+       script it looked for. When the project has a Justfile or a
+       Makefile, it also says that `--host` runs the repository's own
+       `just health` or `make health` on this computer.
+    7. If none of the above are available, exit with an error.
+
+  _Approved 2026-12-26 by the principles council (q-20261225T105443-37c81e)._
+  This covers steps 2, 4, 5 and 6, and what the description and `--host`
+  say about running on the host.
 
   Stdout from the healthcheck is echoed verbatim so JSON consumers
   can parse the structured output. The function returns the script's

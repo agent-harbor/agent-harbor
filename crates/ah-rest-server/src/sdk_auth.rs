@@ -113,8 +113,9 @@ pub struct SdkTokenClaims {
     /// absent on every other (a REST caller's, an `ah exec` workflow's, an
     /// operation execution's). Covered by the token's HS256 signature like
     /// every claim, so a holder can neither add, change nor drop it. It
-    /// grants nothing: `POST /api/v1/ask` reads it only to attribute a
-    /// completed deep-research brief to the session
+    /// grants nothing. It limits `submitResult` to that session's own result
+    /// (`handlers::sdk::submit_result`), and `POST /api/v1/ask` reads it to
+    /// attribute a completed deep-research brief to the session
     /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"), after
     /// re-checking that the session belongs to this token's task and tenant.
     /// `default` keeps every token minted before the claim existed verifying.
@@ -1147,9 +1148,9 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
         "" => allow_method(method, &[Method::GET, Method::DELETE]),
         "/events" => allow_method(method, &[Method::GET]),
         // `submitResult` is NOT role-gated: it writes only the calling session's
-        // own record. What bounds it is the check above — the session must
-        // belong to the token's task — not who the caller claims to be. See
-        // `handlers::sdk::submit_result`.
+        // own record. What bounds it here is the check above — the session must
+        // belong to the token's task; the handler also refuses a token whose
+        // session claim names another session. See `handlers::sdk::submit_result`.
         "/result" => allow_method(method, &[Method::POST]),
         "/pause" | "/resume" | "/stop" => allow_method(method, &[Method::POST]),
         "/branch" => allow_method(method, &[Method::POST]),

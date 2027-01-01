@@ -10,6 +10,8 @@ last_updated: 2026-11-05
 
 ## Overview
 
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
+
 Outbound Secret Shielding keeps **local, project-specific secrets** — API keys,
 passwords, private keys, connection strings — from reaching the third-party LLM
 provider, while keeping the agent as functional as its **session trust class**
@@ -33,8 +35,8 @@ agent ◀──placeholder stays placeholder───────  PROXY ◀─�
                                                                         egress broker at use
 ```
 
-The provider only ever sees placeholders, so a leaked prompt log or a future
-training run never contains the user's secrets. In a **fully trusted local
+In a shielded request the provider sees placeholders in place of the values the
+proxy knows. In a **fully trusted local
 session** the agent keeps working with real values because the proxy
 **rehydrates** placeholders on the response path — when the model emits a tool
 call such as "write this key to `config.yaml`," the agent receives and writes the
@@ -279,8 +281,57 @@ before any side effect and refuses to start on an unknown name.
 | `on`     | Best-effort: tokenize known values and pattern hits; if a body cannot be parsed/scanned, forward it and record a degraded event.                                            |
 | `strict` | Fail-closed: if an outbound body cannot be fully scanned (unparseable, unknown content-type, detector error), the request is **blocked** rather than risk leaking a secret. |
 
+Nobody can choose `strict`: a launch that asks for it is refused (the next
+section). The proxy scans in that way for the department patterns of a session's
+connectors alone (§ Department pattern registry), which are not a mode anybody
+declared; such a launch is not refused for them.
+
 In both `on` and `strict`, a request body declaring a content coding the proxy
 cannot decode is blocked (§ Content-coded request bodies).
+
+## Launches that are refused
+
+A launch ends before it writes, sends or starts anything when the shielding
+somebody asked for would not be what the agent gets. The message names the place
+that asks and no value. `off` asks for nothing.
+
+- **`strict`, wherever it is set**: `--secret-shield`, `AH_SECRET_SHIELD_MODE`,
+  the `--config` file, any configuration file, the administrator's file included,
+  and the settings of the organization, team, workspace or repository on the
+  server. A lower value beside it, also one that wins the merge or pins the key,
+  changes nothing. A word that is no mode, and a configuration layer that cannot be
+  read or that names the shield and cannot be used, are treated alike; only a
+  system file this user may not read is reported and passed over.
+- **Shielding that is `on` for an agent no masking proxy wraps**:
+  `--no-monitoring`; request capture that is off, or whose wrapper cannot be built
+  on this host; a proxy of the launch's own (`--llm-api-proxy-url`), which is not
+  asked for anything; the remote LLM proxy; a session on another computer's
+  server, on an executor or in a guest; and an agent `ah` starts by its own program: `ah ask` and the other
+  questions to agents, the resume of an archived session, `ah agent record` with
+  an agent's program, the access point's ACP adapters and cloud sessions.
+  Here `--secret-shield off` lifts the `on` of the configuration, not that of
+  the variable; where a proxy wraps the agent, the configuration's `on` stays.
+  A launch from inside a captured session gets no proxy of its own, and
+  the session's proxy knows neither its provider nor what it declares. That no
+  wrapper can be built, or that the configuration selects the remote LLM proxy, is
+  known only once the launch is prepared: such a launch ends before its agent
+  starts.
+- **Shield settings the launch does not carry to the proxy**: `--secret-shield`,
+  `--shield-secret`, `--shield-from` and `--shield-patterns` where the session is
+  created on a server, or without recording unless the configuration or the
+  variables hold the same; and a mode in `AH_SECRET_SHIELD_MODE` for a supervised
+  launch or a session opened in a new terminal window, which do not get the
+  variable.
+- **A `--config` file that asks for shielding**: a launch does not take its shield
+  from that file.
+
+The REST server answers `400` before it stores anything to a task or session whose
+`secretShielding` asks for anything but `off`, and to a session it would place on
+an executor or in a guest while the settings it knows have shielding on. An
+execution profile that asks for shielding is not admitted. A retry that would
+create its task under a stored contract that asks for shielding is answered `400`
+as well. The executor looks at its own settings and those of the checkout before it
+starts an agent.
 
 ## Content-coded request bodies
 
@@ -355,9 +406,8 @@ summary as `secret_shielding`:
   the pattern backstop was disabled.
 - `off` — shielding disabled, or monitoring disabled so the proxy is not in path.
 
-Because shielding depends on the proxy being in the traffic path, `strict` mode is
-incompatible with `--no-monitoring`; launchers reject that combination rather than
-silently forwarding secrets.
+Because shielding depends on the proxy being in the traffic path, a launch with
+shielding on and `--no-monitoring` is refused (§ Launches that are refused).
 
 For a **`third_party_no_store` session the effective posture MUST be `full`** (with
 `strict` fail-closed scanning): `degraded` and `off` are rejected before launch as
@@ -466,6 +516,9 @@ Sources: [LLM Guard Deanonymize](https://protectai.github.io/llm-guard/output_sc
 
 ## Key Integration Tests
 
+- [`crates/ah-cli/tests/shield_mode_refusal.rs`](../crates/ah-cli/tests/shield_mode_refusal.rs): every launch path of the real `ah` refuses `strict` from each place, shielding without the proxy, and the flags it would lose, and starts the agent without them
+- [`crates/config-core/tests/unavailable_shield_mode.rs`](../crates/config-core/tests/unavailable_shield_mode.rs): `strict` in each configuration layer, also when another layer wins or pins the mode
+- [`crates/ah-rest-server/tests/shield_refusal.rs`](../crates/ah-rest-server/tests/shield_refusal.rs): tasks, sessions and execution profiles that ask for shielding are refused before anything is stored
 - [`crates/ah-credential-broker/src/escape.rs`](../crates/ah-credential-broker/src/escape.rs): `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii` — department data is tokenized before the outbound LLM request (checked with the broker's multi-encoding leak oracle) and cleartext rehydration is refused for `third_party_no_store`
 - [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them` and `department_and_secret_tokens_share_one_rehydrator` — the real proxy process tokenizes connector data before the provider sees it, and one rehydrator restores department and secret tokens in a trusted-local session only
 - [`crates/llm-api-proxy/tests/department_shield_live.rs`](../crates/llm-api-proxy/tests/department_shield_live.rs): `department_patterns_fail_closed_on_an_unscannable_body` and `department_patterns_block_a_body_over_8_mib` — with department patterns active, a body the walk cannot scan, or one byte over the 8 MiB bound, is blocked, and a body exactly at the bound is forwarded tokenized

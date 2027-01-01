@@ -510,6 +510,88 @@ async fn a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenan
     );
 }
 
+/// On a server for several people, without its administrator's setting, a
+/// fork is queued as every branch is, and the server's own executor refuses it
+/// when it would start it: the fork's events say why, naming the setting.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_fork_on_a_server_for_several_people_fails_and_says_why() {
+    use crate::models::SessionStore as _;
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+    state.session_store = store.clone();
+    state.config.deployment_mode = DeploymentMode::MultiTenant;
+    let tenant = TenantContext::default();
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Fork org', 'fork-org', 'active') \
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(tenant.org_id().as_str())
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("work.txt"), "the parent's work\n").unwrap();
+    let parent_id = "several-people-fork-parent";
+    ah_local_db::test_insert_minimal_session_row(
+        state.db.pool(),
+        parent_id,
+        tenant.org_id().as_str(),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET workspace_path = ? WHERE id = ?")
+        .bind(workspace.path().to_string_lossy().as_ref())
+        .bind(parent_id)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let snapshot = state
+        .agentharborfs_snapshots
+        .create_snapshot(CreateAgentHarborFsSnapshot {
+            workspace_path: workspace.path().to_string_lossy().to_string(),
+            session_id: Some(parent_id.to_string()),
+            branch_id: None,
+            name: Some("several-people-fork-point".to_string()),
+            org_id: Some(tenant.org_id().as_str().to_string()),
+        })
+        .unwrap();
+    let fork = create_session_branch_from_request(
+        &state,
+        &tenant,
+        parent_id,
+        SessionBranchRequest {
+            snapshot_id: Some(snapshot.id.clone()),
+            moment_id: None,
+            name: Some("several-people-fork".to_string()),
+            injected_message: None,
+            ..SessionBranchRequest::default()
+        },
+        BranchIntent::TimelineFork,
+    )
+    .await
+    .expect("the fork is created");
+    let refusal = crate::hosted_placement::other_peoples_tasks_refusal(&state.config)
+        .expect("a server for several people refuses without the setting");
+    let executor =
+        crate::executor::TaskExecutor::new(Arc::clone(&state.db), Arc::clone(&store), None)
+            .with_other_peoples_tasks_refusal(Some(refusal));
+    executor.process_queued_tasks().await.expect("the executor's poll");
+    let events = store.get_session_events(&fork.id).await.expect("the fork's events");
+    let key = crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY.as_bytes();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Log(log) if log.message.windows(key.len()).any(|window| window == key)
+        )),
+        "a fork must fail and say why, naming the setting"
+    );
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn branched_session_inherits_parent_team_scope() {
@@ -7633,6 +7715,47 @@ async fn persons_branch(state: &AppState, parent: &str, workspace: &str) -> Sess
         .unwrap()
         .expect("the stored child")
         .session
+}
+
+/// A branch waits in the queue with its parent's sandbox, so its own
+/// `ah branch create` is told of a sandbox exactly when the parent's was
+/// (`a_queued_sessions_branch_is_asked_for_as_a_sandboxed_sessions`).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_is_queued_with_its_parents_sandbox() {
+    let state = branching_state().await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+    for (parent, config, profile) in [
+        ("a-parent-that-names-no-sandbox", json!({}), None),
+        (
+            "a-parent-without-a-sandbox",
+            json!({ "sandbox": { "profile": "disabled" } }),
+            Some("disabled"),
+        ),
+    ] {
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent,
+            TenantContext::default().org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ? WHERE id = ?")
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(config.to_string())
+            .bind(parent)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let child = persons_branch(&state, parent, &workspace.path().to_string_lossy()).await;
+        assert_eq!(child.status, SessionStatus::Queued, "{parent}");
+        assert_eq!(
+            child.sandbox.as_ref().and_then(|sandbox| sandbox.profile.as_deref()),
+            profile,
+            "{parent}: the branch runs under its parent's sandbox"
+        );
+    }
 }
 
 /// A person's branch of a Manager session is stored as an ordinary session:

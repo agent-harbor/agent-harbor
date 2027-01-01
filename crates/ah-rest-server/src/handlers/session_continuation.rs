@@ -48,9 +48,9 @@ use ah_local_db::{
     TeamId, TenantContext,
 };
 use ah_rest_api_contract::{
-    CONTINUATION_NATIVE_SOURCE_LABEL, NativeSessionResumeRequest, NativeSessionResumeResponse,
-    SessionContinuationLaunchRequest, SessionContinuationLaunchResponse,
-    SessionContinuationRequest, SessionContinuationResponse,
+    CONTINUATION_NATIVE_SOURCE_LABEL, NATIVE_SESSION_RESUME_UNAVAILABLE,
+    NativeSessionResumeRequest, NativeSessionResumeResponse, SessionContinuationLaunchRequest,
+    SessionContinuationLaunchResponse, SessionContinuationRequest, SessionContinuationResponse,
 };
 use axum::{
     Extension, Json,
@@ -257,6 +257,14 @@ pub async fn launch_continuation(
 ) -> Result<(StatusCode, Json<SessionContinuationLaunchResponse>), ServerError> {
     validate_launch_request(&request)?;
     super::sessions::require_tenant_session_row(&state, &tenant_ctx, &source_session_id).await?;
+    // A session that leaves repositories of its starting point out is not
+    // started in this release, and neither is a continuation of one.
+    Box::pin(crate::admission::refuse_source_leaving_repositories_out(
+        state.db.as_ref(),
+        &tenant_ctx,
+        &source_session_id,
+    ))
+    .await?;
     require_executor_placement(
         &state,
         "resuming an archived session",
@@ -298,6 +306,22 @@ pub async fn launch_continuation(
         "run `ah session resume <id> --agent <agent>` on that executor instead",
     )
     .map_err(ServerError::BadRequest)?;
+    // Nor for a source whose task has a limit the resume does not carry
+    // (`crate::task_limits`).
+    let source_record =
+        ah_local_db::models::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&source_session_id)
+            .await?;
+    if let Some(record) = source_record.as_ref() {
+        Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+            &state.db,
+            &state.db,
+            &tenant_ctx,
+            record.task_id.as_deref(),
+            crate::task_limits::Entry::Continuation(record),
+        ))
+        .await?;
+    }
 
     // The continuation belongs where its source does: a team-owned source's
     // continuation is that team's, so whoever reaches the source through the
@@ -547,6 +571,16 @@ fn require_executor_placement(
     ))
 }
 
+/// `503`: this release resumes no agent-native session in place
+/// (Fleet-Session-Archive.md §5, "Native session in place"). The entrance of
+/// [`resume_native_session`] asks it before it looks at the request, so
+/// nothing is looked up, recorded or placed.
+fn refuse_native_resume_in_this_release() -> Result<(), ServerError> {
+    Err(ServerError::ServiceUnavailable(
+        NATIVE_SESSION_RESUME_UNAVAILABLE.to_string(),
+    ))
+}
+
 /// `POST /api/v1/native-sessions/resume`: resume, in place, an agent-native
 /// session that Agent Harbor never recorded, on the enrolled executor whose
 /// store holds it (`ah session resume --native <agent>:<id> --executor <e>`;
@@ -563,6 +597,10 @@ fn require_executor_placement(
 /// continuation's `continuesFrom` is empty and it names its source in the
 /// [`CONTINUATION_NATIVE_SOURCE_LABEL`] label; it belongs to the caller's
 /// selected team (none: organization-level), as any new session does.
+///
+/// Not available in this release: every request that reaches it answers `503`
+/// ([`refuse_native_resume_in_this_release`]). The rest describes the route
+/// where it is.
 ///
 /// Refusals, in order: `400` for a malformed body (a native id that is not a
 /// UUID among them); `503` when this server places no sessions on enrolled
@@ -582,6 +620,7 @@ pub async fn resume_native_session(
     State(state): State<AppState>,
     Json(request): Json<NativeSessionResumeRequest>,
 ) -> Result<(StatusCode, Json<NativeSessionResumeResponse>), ServerError> {
+    refuse_native_resume_in_this_release()?;
     validate_launch_fields(
         &request.executor,
         &request.agent,

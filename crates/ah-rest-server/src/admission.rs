@@ -263,6 +263,28 @@ impl PreparedLaunch {
         &self.sealed.digest
     }
 
+    /// Record with the contract's origins the limits `request` names that the
+    /// contract's fields do not hold ([`crate::task_limits`]).
+    pub(crate) fn record_launch_limits(
+        &mut self,
+        request: &ah_rest_api_contract::CreateTaskRequest,
+    ) {
+        self.origins.extend(crate::task_limits::launch_input_origins(request));
+    }
+
+    /// The launch with `contraction` recorded in its contract, as an earlier
+    /// release sealed it.
+    #[cfg(test)]
+    pub(crate) fn recording(
+        mut self,
+        contraction: ah_rest_api_contract::ContractContraction,
+    ) -> Self {
+        self.sealed.contract.contraction = Some(Box::new(contraction));
+        self.sealed = ah_execution_profiles::admission::canonicalize(self.sealed.contract)
+            .expect("a contract with a contraction");
+        self
+    }
+
     /// Persist the contract before dispatch. `task_id` and `session_id`, when
     /// given, replace the spec's subject (a task id generated after
     /// admission). Returns the stored contract and whether this call stored
@@ -877,6 +899,20 @@ pub async fn admit(
     }
     let body = contract.body();
 
+    // From a stored profile, its overrides or an inline field alike.
+    if let Some(why) = body
+        .secret_shielding
+        .as_ref()
+        .and_then(crate::shield_refusal::refusal_of_a_request)
+    {
+        contract.push_diagnostic(FieldDiagnostic::error(
+            "secret-shielding",
+            DiagnosticCode::InvalidValue,
+            why,
+            Vec::new(),
+        ));
+    }
+
     // The workspace: one of the caller's team, not unenrolled.
     let mut workspace = None;
     let mut workspace_found = None;
@@ -1098,17 +1134,7 @@ async fn named_starting_point_contraction(
         );
         return Ok(None);
     };
-    let sessions = match crate::named_starting_point_sessions::NamedSessions::from_state(state) {
-        Ok(sessions) => sessions,
-        Err(reason) => {
-            refuse(contract, DiagnosticCode::UnknownStartingPoint, reason);
-            return Ok(None);
-        }
-    };
-    let facts = match sessions.key(&workspace.id, &launch.name) {
-        Ok(key) => sessions.admission_facts(&scope.org_id, &key).await,
-        Err(reason) => Err(reason),
-    };
+    let facts = starting_point_facts(state, &scope.org_id, &workspace.id, &launch.name).await;
     let facts = match facts {
         Ok(facts) => facts,
         Err(reason) => {
@@ -1236,7 +1262,180 @@ async fn named_starting_point_contraction(
     inputs.parked = offer.removed.keys().cloned().collect();
     inputs.history_exposed = history;
     contract.apply_repo_llm_policy(&inputs);
+    // Last, so that a launch refused for another reason as well (its history,
+    // a declined offer) still says so.
+    if let Some(message) = leaves_repositories_out(&record) {
+        refuse(
+            contract,
+            DiagnosticCode::NamedStartingPointLeavesRepositoriesOut,
+            message,
+        );
+        return Ok(None);
+    }
     Ok(Some(Box::new(record)))
+}
+
+/// The current publication of starting point `name` of `workspace` and its
+/// closure's plan, or why a launch from it cannot be served here.
+async fn starting_point_facts(
+    state: &AppState,
+    org_id: &str,
+    workspace: &str,
+    name: &str,
+) -> Result<crate::named_starting_point_sessions::AdmissionFacts, String> {
+    // Test seam: a publication without the filesystem a preparation needs.
+    #[cfg(test)]
+    if let Some(facts) = left_out_tests::published(state) {
+        return Ok(facts);
+    }
+    let sessions = crate::named_starting_point_sessions::NamedSessions::from_state(state)?;
+    let key = sessions.key(workspace, name)?;
+    sessions.admission_facts(org_id, &key).await
+}
+
+/// Why no session is started, resumed or relaunched from `contraction`, for
+/// the refusal; `None` when it leaves no repository out.
+///
+/// A session from a starting point that leaves repositories of it out is not
+/// started in this release (`specs/Named-Starting-Points.md` § "Eligibility
+/// at admission (NSP5)"). The rule reads the admitted record only: neither
+/// the agent, its sandbox nor where it runs changes the answer.
+fn leaves_repositories_out(
+    contraction: &ah_rest_api_contract::ContractContraction,
+) -> Option<String> {
+    if contraction.removed_repositories.is_empty() {
+        return None;
+    }
+    let left_out: Vec<String> = contraction
+        .removed_repositories
+        .iter()
+        .map(
+            |repository| match contraction.removal_reasons.get(repository) {
+                Some(reason) => format!("{repository} ({reason})"),
+                None => repository.clone(),
+            },
+        )
+        .collect();
+    Some(format!(
+        "a session from starting point {} would leave out {}. A session that leaves \
+         repositories of its starting point out is not started in this release. Use an \
+         account that every repository of the starting point admits, or a starting point that \
+         holds only the repositories the session may use",
+        contraction.starting_point,
+        left_out.join(", ")
+    ))
+}
+
+/// Refuse to create, start, resume or relaunch a session under `admitted`
+/// when its contract leaves repositories of its starting point out
+/// ([`leaves_repositories_out`]). [`named_starting_point_contraction`] admits
+/// none; this holds for the contracts an earlier release admitted. A
+/// session without a contract was never started from a named starting point.
+pub(crate) fn refuse_leaving_repositories_out(
+    admitted: Option<&AdmittedContract>,
+) -> ServerResult<()> {
+    let message = admitted
+        .and_then(|admitted| admitted.contract.contraction.as_deref())
+        .and_then(leaves_repositories_out);
+    match message {
+        None => Ok(()),
+        Some(message) => Err(refusal(vec![FieldDiagnostic::error(
+            NAMED_STARTING_POINT_FIELD,
+            DiagnosticCode::NamedStartingPointLeavesRepositoriesOut,
+            message,
+            Vec::new(),
+        )])),
+    }
+}
+
+/// Refuse to start another session from session `session_id` (a branch, a
+/// continuation, its move to another executor, a task from a snapshot of it)
+/// when that session, or one it descends from as the server records it
+/// ([`recorded_lineage`]), leaves repositories of its starting point out
+/// ([`refuse_leaving_repositories_out`]).
+///
+/// Each session of the lineage is read once. One the server holds no row of
+/// is judged by its own contract, if it has one, and followed no further.
+/// Callers authorize the caller for the session first.
+pub(crate) async fn refuse_source_leaving_repositories_out(
+    db: &Database,
+    tenant: &ah_local_db::TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let store = ah_local_db::SessionStore::for_database(db, tenant);
+    let org_id = tenant.org_id().as_str();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec![session_id.to_string()];
+    while let Some(session) = pending.pop() {
+        if !visited.insert(session.clone()) {
+            continue;
+        }
+        let record = store.get(&session).await?;
+        let task_id = record.as_ref().and_then(|record| record.task_id.as_deref());
+        let admitted = contract_for_launch(db, org_id, &session, task_id)
+            .await
+            .map_err(ServerError::Internal)?;
+        refuse_leaving_repositories_out(admitted.as_ref())?;
+        if let Some(record) = &record {
+            pending.extend(recorded_lineage(record).map_err(ServerError::Internal)?);
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to start, or to let go on, session `session_id` itself when it
+/// leaves repositories of its starting point out. A session with a contract,
+/// its own or its task's, is judged by that contract, as its launch on this
+/// server judges it; one without, such as a continuation, by the sessions it
+/// descends from ([`refuse_source_leaving_repositories_out`]).
+pub(crate) async fn refuse_session_leaving_repositories_out(
+    db: &Database,
+    tenant: &ah_local_db::TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let record = ah_local_db::SessionStore::for_database(db, tenant).get(session_id).await?;
+    let task_id = record.as_ref().and_then(|record| record.task_id.as_deref());
+    let admitted = contract_for_launch(db, tenant.org_id().as_str(), session_id, task_id)
+        .await
+        .map_err(ServerError::Internal)?;
+    if admitted.is_some() {
+        return refuse_leaving_repositories_out(admitted.as_ref());
+    }
+    refuse_source_leaving_repositories_out(db, tenant, session_id).await
+}
+
+/// Refuse a task that starts from `snapshot` (`fromSnapshot`, or its
+/// profile's `starting-point`) when that is a snapshot of a session no other
+/// session is started from ([`refuse_source_leaving_repositories_out`]): one
+/// of the server's own snapshots, or one recorded on a session's timeline.
+/// Any other value (`auto`, `clean`, `dirty`, a recorded starting point) names
+/// no session.
+pub(crate) async fn refuse_snapshot_leaving_repositories_out(
+    state: &AppState,
+    tenant: &ah_local_db::TenantContext,
+    snapshot: &str,
+) -> ServerResult<()> {
+    if matches!(snapshot, "auto" | "clean" | "dirty") {
+        return Ok(());
+    }
+    let mut sources = ah_local_db::FsSnapshotStore::new(state.db.as_ref(), tenant)
+        .sessions_of_ref(snapshot)
+        .await?;
+    let held = state.agentharborfs_snapshots.list_snapshots_for_tenant(
+        &ah_rest_api_contract::ListSnapshotsQuery::default(),
+        tenant.org_id().as_str(),
+        true,
+    )?;
+    sources.extend(
+        held.snapshots
+            .into_iter()
+            .filter(|held| held.id == snapshot || held.content_id == snapshot)
+            .filter_map(|held| held.session_id),
+    );
+    for session in sources {
+        refuse_source_leaving_repositories_out(state.db.as_ref(), tenant, &session).await?;
+    }
+    Ok(())
 }
 
 /// The future of [`named_starting_point_contraction`], built on the heap in
@@ -1475,7 +1674,7 @@ async fn launch_history(
 ///
 /// `Err` when `parent_session_ids` holds something other than a JSON array
 /// of session ids: an undecodable lineage is never read as none.
-fn recorded_lineage(record: &ah_local_db::SessionRecord) -> Result<Vec<String>, String> {
+pub(crate) fn recorded_lineage(record: &ah_local_db::SessionRecord) -> Result<Vec<String>, String> {
     let mut lineage = Vec::new();
     if let Some(raw) = record.parent_session_ids.as_deref().filter(|raw| !raw.trim().is_empty()) {
         let parents: Option<Vec<String>> = serde_json::from_str(raw).map_err(|_| {
@@ -2133,6 +2332,10 @@ impl ah_delegated_agent_session::SessionAdmission for DelegatedAgentAdmission {
 }
 
 #[cfg(test)]
+#[path = "admission_left_out_tests.rs"]
+pub(crate) mod left_out_tests;
+
+#[cfg(test)]
 mod tests {
     //! The account derivation and the lineage reading of NSP-AREQ12, on real
     //! `Account`, `ExecutionContract` and `SessionRecord` values: no mocks.
@@ -2273,6 +2476,52 @@ mod tests {
             session_exposure("s-granted", Some(&granted), &[]).expect("known"),
             vec!["alpha", "beta"]
         );
+    }
+
+    /// A contraction that leaves a repository out is refused, and
+    /// the refusal names the starting point, the repository, why it is left
+    /// out and what to do; one that leaves nothing out is not.
+    ///
+    /// Falsifying mutation: answering `None` for every record.
+    #[test]
+    fn a_contraction_that_leaves_a_repository_out_is_refused() {
+        let contraction = |removed: serde_json::Value, reasons: serde_json::Value| {
+            serde_json::from_value::<ah_rest_api_contract::ContractContraction>(serde_json::json!({
+                "startingPoint": "trio",
+                "artifact": "sha256:artifact",
+                "cacheMode": "composable",
+                "remainingRepositories": ["alpha", "beta"],
+                "removedRepositories": removed,
+                "removalReasons": reasons,
+            }))
+            .expect("a contraction")
+        };
+        let message = leaves_repositories_out(&contraction(
+            serde_json::json!(["gamma"]),
+            serde_json::json!({ "gamma": "admits acp:company only" }),
+        ))
+        .expect("a contraction that leaves gamma out is refused");
+        for part in [
+            "starting point trio",
+            "leave out gamma (admits acp:company only)",
+            "Use an account",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        // A record that gives no reason is refused all the same.
+        assert!(
+            leaves_repositories_out(&contraction(
+                serde_json::json!(["gamma"]),
+                serde_json::json!({})
+            ))
+            .is_some_and(|message| message.contains("leave out gamma."))
+        );
+        // Negative control: the full selection.
+        assert_eq!(
+            leaves_repositories_out(&contraction(serde_json::json!([]), serde_json::json!({}))),
+            None
+        );
+        assert!(refuse_leaving_repositories_out(None).is_ok());
     }
 
     /// The lineage the server records of a session: every parent, the

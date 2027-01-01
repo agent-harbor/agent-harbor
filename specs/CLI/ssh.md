@@ -31,6 +31,7 @@ OPTIONS
 BEHAVIOR:
 
 - **Default Mode**: Operates in-place on the target host filesystem without sandboxing.
+- **Not available**: Where a handed-over sandbox spec is refused ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)), no remote session is started (exit code `2`).
 - **PTY Forwarding**: Allocates an interactive remote PTY by default, handling terminal resizing (SIGWINCH) and raw input passthrough.
 - **Recording**: Transparently multiplexes remote execution into the local session recorder.
 

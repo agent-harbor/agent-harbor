@@ -96,6 +96,10 @@ existing session event stream and [AHR](Session-Lifecycle.md) recording.
 | **Suggest**          | Live                | Everything View can, **plus** compose messages that go to an authorized driver's approval queue rather than to the agent | [Moderated Driving](#moderated-driving-suggest-and-approve)                      |
 | **Drive**            | Live (or resumable) | Everything View can, **plus** send attributed messages to the agent                                                      | [Multi-Participant Sessions](Multi-Participant-Sessions.md) + `Session::deliver` |
 
+A grantee whose role in the organization only reads (`viewer`, `billing_admin`)
+can View; Suggest and Drive need another role
+([Organizations and Teams](Organizations-and-Teams.md#roles-that-only-read)).
+
 A single permalink is minted for a chosen mode. **View** and **completed** are the
 same link before and after the run ends: while the session is live it streams;
 once it ends it serves the recording. A **Drive** link implies View, and a

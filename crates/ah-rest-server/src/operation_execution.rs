@@ -69,6 +69,8 @@ use ah_rest_api_contract::workflow::{
 use serde_json::Value;
 
 use crate::operation_registry::{OperationsConfig, program_digest};
+
+pub mod hub_key_file_setting;
 use crate::task_operations::{
     EXECUTION_LABEL, ExecutionOutcome, ExecutionReport, MAX_EXECUTION_RESULT_BYTES,
     OPERATION_ATTEMPT_LABEL, OPERATION_LABEL, StoredOperation, settle_from_report,
@@ -888,15 +890,43 @@ pub fn build_command(
 /// default profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile
 /// Selection and Shared Flags, decided 2026-12-01), and so its operations
 /// (decided 2026-12-02).
+///
+/// Every start of an operation takes its sandbox from here, on this server
+/// ([`sandbox_for`]) and on an organization's executor (the hosted
+/// `ExecuteOperation` command), so this is the one place that decides which
+/// of the task's settings reach the program, and refuses one that does not.
+///
+/// # Errors
+///
+/// The task's sandbox hides or overlays a place
+/// (`ah_config_types::sandbox::path_lists_refusal`, the rule every launch asks
+/// for the two lists), names a profile the server does not support
+/// (`ah_core::agent_executor::server_sandbox_profile_refusal`), or names another
+/// setting the program would run without (`settings_an_operation_drops`). One
+/// answer names all of them. Nothing has been started.
 pub fn sandbox_spec(
     session: &Session,
     envelope: Option<&ah_rest_api_contract::SubSessionLaunchEnvelope>,
-) -> Option<OperationSandbox> {
+) -> Result<Option<OperationSandbox>, String> {
     let from_session = session.sandbox.as_ref();
     let disabled = from_session.and_then(|config| config.profile.as_deref())
         == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE);
+    if let Some(config) = from_session {
+        let lists = ah_config_types::sandbox::path_lists_refusal(
+            ah_config_types::sandbox::PathListLauncher::Neither("a run of a task's operation"),
+            &config.blacklist_paths,
+            &config.overlay_paths,
+        )
+        .map(|(_, why)| why);
+        let others = settings_an_operation_drops(config);
+        // One answer for all of them, so that every refused setting is named.
+        let refused: Vec<String> = others.into_iter().chain(lists).collect();
+        if !refused.is_empty() {
+            return Err(refused.join("; "));
+        }
+    }
     if disabled || envelope.is_some_and(|envelope| !envelope.sandbox) {
-        return None;
+        return Ok(None);
     }
     let mut flags = Vec::new();
     if let Some(config) = from_session {
@@ -917,18 +947,57 @@ pub fn sandbox_spec(
             }
         }
     }
-    Some(OperationSandbox {
+    Ok(Some(OperationSandbox {
         sandbox_type: envelope
             .and_then(|envelope| envelope.sandbox_type.clone())
             .unwrap_or_else(|| "local".to_string()),
         flags,
-    })
+    }))
+}
+
+/// Why a task's sandbox settings that do not reach an operation's launcher are
+/// refused, naming each one set, or `None`. `ah sandbox` is given none of `mode`,
+/// `rw-paths`, `ro-paths` and `read-only-workspace`, so the program would run
+/// under another sandbox than the task asked for, and nobody would be told.
+/// `mode = "dynamic"` is what the launcher does unasked, and is what the server
+/// fills in for a task that names no mode, so it is not refused. The same rule
+/// holds when the run is on the host. The two lists of hidden and overlaid
+/// places have their own rule, which [`sandbox_spec`] asks as well.
+fn settings_an_operation_drops(config: &ah_rest_api_contract::SandboxConfig) -> Option<String> {
+    let dropped: Vec<&str> = [
+        (!config.ro_paths.is_empty(), "sandbox.ro-paths"),
+        (!config.rw_paths.is_empty(), "sandbox.rw-paths"),
+        (
+            config.read_only_workspace == Some(true),
+            "sandbox.read-only-workspace",
+        ),
+        (
+            config.mode == Some(ah_rest_api_contract::SandboxMode::Static),
+            "sandbox.mode \"static\"",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    let settings = (!dropped.is_empty()).then(|| {
+        format!(
+            "{} is not supported for an operation: the task sets it, but a script or a registered \
+             workflow command would run without it, so the operation was not started. Do this work \
+             in an agent session of the task, or in a task whose sandbox does not set it",
+            dropped.join(", ")
+        )
+    });
+    let profile = crate::handlers::tasks::sandbox_profile_problem(Some(config));
+    let refused: Vec<String> = settings.into_iter().chain(profile).collect();
+    (!refused.is_empty()).then(|| refused.join("; "))
 }
 
 /// Wrap a sandbox spec with THIS host's `ah` launcher, which provides
 /// `ah sandbox`. `Err` when it cannot be found — the run is then refused
-/// rather than run unsandboxed.
-pub fn sandbox_wrap(spec: &OperationSandbox) -> Result<SandboxWrap, String> {
+/// rather than run unsandboxed — and when this server's settings refuse it
+/// ([`hub_key_file_setting`]).
+fn sandbox_wrap(spec: &OperationSandbox) -> Result<SandboxWrap, String> {
+    hub_key_file_setting::refuse_a_hub_key_file_setting()?;
     let ah_binary = ah_core::agent_executor::ah_full_path().map_err(|reason| {
         format!(
             "the task's sessions run sandboxed, so this execution must too, but the ah launcher \
@@ -942,13 +1011,42 @@ pub fn sandbox_wrap(spec: &OperationSandbox) -> Result<SandboxWrap, String> {
     })
 }
 
+/// The sandbox of a run with `spec`, which another process decided
+/// ([`sandbox_spec`]), or none when it has none, on this host. Every run an
+/// enrolled executor is sent passes here before it starts. `Err` when it must
+/// not start: this process's own places forbid it
+/// ([`crate::server_places::launch_refusal`]), or there is no launcher.
+pub fn sandbox_on_this_host(
+    spec: Option<&OperationSandbox>,
+) -> Result<Option<SandboxWrap>, String> {
+    if let Some(refusal) = crate::server_places::launch_refusal() {
+        return Err(refusal);
+    }
+    spec.map(sandbox_wrap).transpose()
+}
+
 /// The sandbox a run of `session` needs on this host ([`sandbox_spec`],
 /// [`sandbox_wrap`]).
+///
+/// # Errors
+///
+/// The task names a setting the run would lack, this server's own places forbid
+/// the run ([`crate::server_places::launch_refusal`]), or this host has no `ah`
+/// launcher. One answer names every refusal of the first two kinds. The run is
+/// refused.
 pub fn sandbox_for(
     session: &Session,
     envelope: Option<&ah_rest_api_contract::SubSessionLaunchEnvelope>,
 ) -> Result<Option<SandboxWrap>, String> {
-    sandbox_spec(session, envelope).as_ref().map(sandbox_wrap).transpose()
+    let spec = match (
+        sandbox_spec(session, envelope),
+        crate::server_places::launch_refusal(),
+    ) {
+        (spec, None) => spec?,
+        (Ok(_), Some(places)) => return Err(places),
+        (Err(settings), Some(places)) => return Err(format!("{settings}; {places}")),
+    };
+    spec.as_ref().map(sandbox_wrap).transpose()
 }
 
 /// What a finished run produced: its outcome (`None` when it was stopped)
@@ -1448,6 +1546,64 @@ mod tests {
         session
     }
 
+    /// The server's own executor starts no operation, sandboxed or not, when
+    /// one of the server's places forbids it.
+    ///
+    /// The answer names the task's own refused settings too, before the place.
+    ///
+    /// Falsifying mutation: `sandbox_for` does not ask.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_operation_is_refused_for_the_servers_places() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("AH_HOME", home.path());
+        for name in [
+            "XDG_CONFIG_HOME",
+            "AH_USER_CONFIG_LOCATION",
+            "AH_CHAT_HISTORY_KEY_FILE",
+            "AH_RECORDINGS_DIR",
+        ] {
+            std::env::remove_var(name);
+        }
+        let on_the_host = || {
+            session_with(Some(ah_rest_api_contract::SandboxConfig {
+                profile: Some("disabled".into()),
+                ..Default::default()
+            }))
+        };
+        assert_eq!(
+            sandbox_for(&on_the_host(), None),
+            Ok(None),
+            "control: it starts"
+        );
+        std::env::set_var("AH_RECORDINGS_DIR", home.path().join("recordings"));
+        for session in [on_the_host(), session_with(None)] {
+            let refusal = sandbox_for(&session, None).expect_err("the operation is refused");
+            assert!(refusal.starts_with("AH_RECORDINGS_DIR is set"), "{refusal}");
+        }
+        let everything = session_with(Some(ah_rest_api_contract::SandboxConfig {
+            mode: Some(ah_rest_api_contract::SandboxMode::Static),
+            blacklist_paths: vec!["/srv/hidden".into()],
+            ..Default::default()
+        }));
+        let refusal = sandbox_for(&everything, None).expect_err("every refusal is named");
+        let named = [
+            "sandbox.mode \"static\" is not supported",
+            "; sandbox.blacklist-paths names \"/srv/hidden\"",
+            "; AH_RECORDINGS_DIR is set",
+        ]
+        .map(|part| refusal.find(part));
+        assert!(
+            named.iter().all(Option::is_some) && named.is_sorted(),
+            "{refusal}"
+        );
+        assert!(
+            sandbox_spec(&session_with(None), None).is_ok(),
+            "a run on another host is not refused for this server's places"
+        );
+    }
+
     /// SBP-M4 (decided 2026-12-02): an operation runs under the sandbox the
     /// task's agents run under. No request is the launcher's default,
     /// `local`; `disabled`, or an envelope that turns the sandbox off, is the
@@ -1455,7 +1611,9 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn an_operation_runs_under_the_agents_sandbox() {
-        let local = sandbox_spec(&session_with(None), None).expect("no request runs under local");
+        let local = sandbox_spec(&session_with(None), None)
+            .expect("nothing to refuse")
+            .expect("no request runs under local");
         assert_eq!(local.sandbox_type, "local");
         assert!(local.flags.is_empty(), "{:?}", local.flags);
 
@@ -1463,23 +1621,169 @@ mod tests {
             profile: Some("disabled".into()),
             ..Default::default()
         };
-        assert_eq!(sandbox_spec(&session_with(Some(disabled)), None), None);
+        assert_eq!(sandbox_spec(&session_with(Some(disabled)), None), Ok(None));
 
         let off = ah_rest_api_contract::SubSessionLaunchEnvelope {
             sandbox: false,
             ..Default::default()
         };
-        assert_eq!(sandbox_spec(&session_with(None), Some(&off)), None);
+        assert_eq!(sandbox_spec(&session_with(None), Some(&off)), Ok(None));
 
         let restricted = ah_rest_api_contract::SandboxConfig {
             allow_network: Some(false),
             ..Default::default()
         };
-        let wrapped = sandbox_spec(&session_with(Some(restricted)), None).expect("sandboxed");
+        let wrapped = sandbox_spec(&session_with(Some(restricted)), None)
+            .expect("nothing to refuse")
+            .expect("sandboxed");
         assert_eq!(
             wrapped.flags,
             vec!["--allow-network".to_string(), "false".into()]
         );
+    }
+
+    /// An operation's own sandbox takes neither path list, so a run of a task
+    /// that names one is refused, in either mode, naming the setting. Controls:
+    /// a task without a list, and one that runs on the host.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_operation_of_a_task_with_a_path_list_is_refused() {
+        let refusal = |sandbox: serde_json::Value| {
+            let sandbox = serde_json::from_value(sandbox).expect("a sandbox");
+            sandbox_for(&session_with(Some(sandbox)), None)
+                .err()
+                .filter(|why| why.contains(" names "))
+        };
+        for mode in ["static", "dynamic"] {
+            for key in ["blacklist-paths", "overlay-paths"] {
+                let why = refusal(serde_json::json!({ "mode": mode, key: ["/srv/place"] }));
+                assert!(
+                    why.as_deref().is_some_and(|why| why
+                        .contains(&format!("sandbox.{key} names \"/srv/place\""))
+                        && why.contains("a run of a task's operation")),
+                    "{mode} {key}: the run was not refused: {why:?}"
+                );
+            }
+            assert_eq!(refusal(serde_json::json!({ "mode": mode })), None, "{mode}");
+        }
+        let host = serde_json::json!({ "profile": "disabled" });
+        assert_eq!(refusal(host), None);
+    }
+
+    /// The rule itself, for every setting: one the program would run without
+    /// is refused by its name, also when the run is on the host, and what the
+    /// server fills in for an ordinary task is not refused.
+    ///
+    /// Falsifying mutations: `sandbox_spec` does not call
+    /// `settings_an_operation_drops`, or drops the refusals of
+    /// `path_lists_refusal`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_setting_an_operation_would_run_without_is_refused_by_name() {
+        let asked = |sandbox: serde_json::Value| {
+            session_with(Some(serde_json::from_value(sandbox).expect("a sandbox")))
+        };
+        let off = ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: false,
+            ..Default::default()
+        };
+        let unsupported = |keys: &str| {
+            format!(
+                "{keys} is not supported for an operation: the task sets it, but a script or a \
+                 registered workflow command would run without it, so the operation was not started"
+            )
+        };
+        let hidden = "sandbox.blacklist-paths names \"/srv/hidden\"".to_string();
+        let overlaid = "sandbox.overlay-paths names \"/srv/cache\"".to_string();
+        for (sandbox, refusals) in [
+            (
+                serde_json::json!({"mode": "static", "ro-paths": ["/srv/kept"]}),
+                vec![unsupported("sandbox.ro-paths, sandbox.mode \"static\"")],
+            ),
+            (
+                serde_json::json!({"rw-paths": ["/srv/shared"]}),
+                vec![unsupported("sandbox.rw-paths")],
+            ),
+            (
+                serde_json::json!({"read-only-workspace": true}),
+                vec![unsupported("sandbox.read-only-workspace")],
+            ),
+            (
+                serde_json::json!({"mode": "static"}),
+                vec![unsupported("sandbox.mode \"static\"")],
+            ),
+            (
+                serde_json::json!({"mode": "static", "blacklist-paths": ["/srv/hidden"]}),
+                vec![unsupported("sandbox.mode \"static\""), hidden.clone()],
+            ),
+            (
+                serde_json::json!({"overlay-paths": ["/srv/cache"]}),
+                vec![overlaid.clone()],
+            ),
+            (
+                serde_json::json!({
+                    "ro-paths": ["/srv/kept"],
+                    "blacklist-paths": ["/srv/hidden"],
+                    "overlay-paths": ["/srv/cache"],
+                }),
+                vec![unsupported("sandbox.ro-paths"), hidden, overlaid],
+            ),
+        ] {
+            for envelope in [None, Some(&off)] {
+                let decided = sandbox_spec(&asked(sandbox.clone()), envelope);
+                assert!(
+                    matches!(&decided, Err(reason)
+                        if refusals.iter().all(|refusal| reason.contains(refusal))),
+                    "{sandbox} must be refused by name: {decided:?}"
+                );
+            }
+        }
+
+        // Every key the server fills in for a task that names none.
+        let defaults = crate::sandbox_defaults::resolve_sandbox_defaults_for_host(
+            ah_rest_api_contract::SandboxConfig::default(),
+            crate::sandbox_defaults::SandboxHostCapacity::UNKNOWN,
+        );
+        for envelope in [None, Some(&off)] {
+            assert!(
+                sandbox_spec(&session_with(Some(defaults.clone())), envelope).is_ok(),
+                "an ordinary task's operation is not refused"
+            );
+        }
+        let dynamic = asked(serde_json::json!({"mode": "dynamic", "read-only-workspace": false}));
+        assert!(
+            sandbox_spec(&dynamic, None).is_ok(),
+            "the dynamic mode and an unset restriction are not refused"
+        );
+    }
+
+    /// An operation of a task stored with a sandbox profile the server does not
+    /// support is refused by the profile's name, beside every other refused
+    /// setting. Controls: `local` and `disabled`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_operation_under_an_unsupported_sandbox_profile_is_refused() {
+        let decided = |sandbox: serde_json::Value| {
+            let sandbox = serde_json::from_value(sandbox).expect("a sandbox");
+            sandbox_spec(&session_with(Some(sandbox)), None)
+        };
+        let refused = decided(serde_json::json!({
+            "profile": "default-tight",
+            "ro-paths": ["/srv/kept"],
+        }));
+        for named in [
+            "sandbox.profile \"default-tight\" is not supported",
+            "sandbox.ro-paths",
+        ] {
+            assert!(
+                matches!(&refused, Err(why) if why.contains(named)),
+                "the operation must be refused with {named}: {refused:?}"
+            );
+        }
+        for name in ["local", "disabled"] {
+            let supported = decided(serde_json::json!({ "profile": name }));
+            assert!(supported.is_ok(), "{name}: {supported:?}");
+        }
     }
 
     #[test]

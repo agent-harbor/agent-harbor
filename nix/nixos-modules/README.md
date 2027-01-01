@@ -308,7 +308,9 @@ services.agent-harbor.access-point = {
   };
 };
 
-# Optional: Open firewall port
+# Optional: serve other machines. A single-user server binds a non-loopback
+# address only with a credential: set settings.bindAddress = "0.0.0.0:3000",
+# put AH_API_KEY (or AH_JWT_SECRET) in secretsFile, and open the port.
 networking.firewall.allowedTCPPorts = [ 3000 ];
 ```
 
@@ -636,10 +638,10 @@ _Design choice, 2026-12-23._
 
 ### ACP Gateway Settings
 
-| Option                | Type | Default | Description        |
-| --------------------- | ---- | ------- | ------------------ |
-| `settings.acp.enable` | bool | false   | Enable ACP gateway |
-| `settings.acp.port`   | port | 8081    | ACP WebSocket port |
+| Option                | Type | Default | Description                                                |
+| --------------------- | ---- | ------- | ---------------------------------------------------------- |
+| `settings.acp.enable` | bool | false   | Enable ACP gateway (needs `AH_API_KEY` or `AH_JWT_SECRET`) |
+| `settings.acp.port`   | port | 8081    | ACP WebSocket port                                         |
 
 ### Rate Limiting
 

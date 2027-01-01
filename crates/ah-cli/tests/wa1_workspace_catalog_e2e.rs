@@ -304,10 +304,11 @@ impl HostedServer {
         team_id
     }
 
-    /// A user who is an ordinary member (`viewer`) of the organization and
-    /// holds `team_role` in `team`, with a token naming that team.
+    /// A user who is a member of the organization, with a role of its own that
+    /// is no operator's (a `viewer` only reads), and holds
+    /// `team_role` in `team`, with a token naming that team.
     async fn member(&self, label: &str, org_id: &str, team_id: &str, team_role: &str) -> Principal {
-        self.member_with_org_role(label, org_id, team_id, team_role, "viewer").await
+        self.member_with_org_role(label, org_id, team_id, team_role, "member").await
     }
 
     /// A user who holds `org_role` in the organization and `team_role` in

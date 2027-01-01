@@ -116,9 +116,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .settle_deployment_mode()
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
 
+    // An empty value, or one of white space only, is no credential: anyone can
+    // sign a token with such a JWT secret. The daemon reads both names the same
+    // way (`nonempty_env`).
+    let nonempty_secret = |name: &str| {
+        ah_proc_contain::server_secrets::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
     config = config.with_auth_env_fallbacks(
-        ah_proc_contain::server_secrets::var("AH_JWT_SECRET").ok(),
-        ah_proc_contain::server_secrets::var("AH_API_KEY").ok(),
+        nonempty_secret("AH_JWT_SECRET"),
+        nonempty_secret("AH_API_KEY"),
     );
 
     // Inbound Email M2: adapter keys of the inbound message API arrive as
@@ -251,6 +259,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     config.platform.apply_executor_env_overrides();
     // The call engine's settings (`[voice.call]`), the same way.
     config.voice_call.apply_env_overrides();
+
+    // Without a credential the API is served on loopback only, by the rule the
+    // daemon applies (`ah_rest_server::auth::bind_policy`). Checked after every
+    // source of a credential is in: the `--config` file, then the environment.
+    ah_rest_server::auth::bind_policy::refuse_unauthenticated_non_loopback(
+        "REST server",
+        config.bind_addr.ip(),
+        ah_rest_server::auth::listener_auth::rest_requests_must_authenticate(&config),
+        "set AH_API_KEY or AH_JWT_SECRET, or [auth.api_keys] in the --config file (none counts \
+         with [platform] local_identity_fixtures_enabled), or bind REST to 127.0.0.1/::1",
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
 
     tracing::info!(
         bind_addr = %config.bind_addr,

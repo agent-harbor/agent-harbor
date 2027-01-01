@@ -45,7 +45,7 @@
 //! have no prompt) get no assembled prompt, as before. Delegated Agent Layer
 //! sessions never come here: their locked template stays as it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,6 +59,9 @@ use ah_workflows::prompt_program::PromptProgramRuntime;
 use anyhow::Context as _;
 
 use crate::extensions_consume::PromptTaskSet;
+use ah_extensions::floor::ref_identity;
+use ah_extensions::third_party::{self, Help, SetOf};
+use config_core::provenance::Provenance;
 
 /// The file name a session's snapshot is handed to its launcher under.
 pub(crate) const PROMPT_SNAPSHOT_FILE_NAME: &str = "prompt-snapshot.json";
@@ -298,10 +301,16 @@ async fn resolve_session_prompt(
             }),
     };
     let source = match parent_snapshot {
-        Some((parent_id, parent)) => Source::Inherited {
-            parent_id,
-            parent: Box::new(parent),
-        },
+        Some((parent_id, parent)) => {
+            let own = crate::extensions_consume::merged_config_for_session(db, &scope, task, None)
+                .await
+                .context("reading the session's own configuration")?;
+            Source::Inherited {
+                parent_id,
+                parent: Box::new(parent),
+                own: Box::new(own.provenance),
+            }
+        }
         None => {
             let extension_store = extension_store();
             let task = crate::extensions_consume::resolve_prompt_task_set(
@@ -366,6 +375,8 @@ enum Source {
     Inherited {
         parent_id: String,
         parent: Box<PromptSnapshot>,
+        /// Where the session's own configuration names what.
+        own: Box<Provenance>,
     },
     /// Any other session: its own database layers and task set.
     Fresh { task: Box<PromptTaskSet> },
@@ -388,7 +399,11 @@ struct Prepared {
 fn prepare(source: Source, role: String) -> anyhow::Result<Option<Prepared>> {
     let extension_store = extension_store();
     let (extensions, task_extensions) = match &source {
-        Source::Inherited { parent_id, parent } => {
+        Source::Inherited {
+            parent_id,
+            parent,
+            own,
+        } => {
             if ah_prompt_assembly::role::resolve_role(&role, &parent.config).is_err() {
                 return Ok(None);
             }
@@ -428,6 +443,18 @@ fn prepare(source: Source, role: String) -> anyhow::Result<Option<Prepared>> {
                 &inherited_origin,
                 &parent.recorded_versions(),
             )?;
+            // The snapshot doesn't record who named an Extension for a role. The
+            // parent was asked about the task's set and its request.
+            let asked_about =
+                task_set.iter().chain(&selection.with).map(|reference| ref_identity(reference));
+            refuse_third_party_prompt_programs(
+                own,
+                Some(&asked_about.collect()),
+                &task_set,
+                &role_set.effective,
+                &extensions,
+                &extension_store,
+            )?;
             (extensions, Vec::new())
         }
         Source::Fresh { task } => {
@@ -457,6 +484,14 @@ fn prepare(source: Source, role: String) -> anyhow::Result<Option<Prepared>> {
                 &origin,
                 &BTreeMap::new(),
             )?;
+            refuse_third_party_prompt_programs(
+                &task.provenance,
+                None,
+                &task.session_extras,
+                &role_set.effective,
+                &extensions,
+                &extension_store,
+            )?;
             let task_extensions = load_extensions(
                 &task.session_extras,
                 &extension_store,
@@ -474,6 +509,40 @@ fn prepare(source: Source, role: String) -> anyhow::Result<Option<Prepared>> {
         extensions,
         task_extensions,
     }))
+}
+
+/// Refuse to assemble a prompt that a third-party Extension has a program for:
+/// this process would run it, without a sandbox. `extensions` are those of
+/// `role_set`, loaded in its order; `task_set` is the task's own set. When the
+/// sets come from another session, one that neither `resolution` nor
+/// `asked_about` names counts as third-party.
+fn refuse_third_party_prompt_programs(
+    resolution: &Provenance,
+    asked_about: Option<&BTreeSet<String>>,
+    task_set: &[String],
+    role_set: &[String],
+    extensions: &[AssemblyExtension],
+    store: &ah_extensions::builtin::InstalledWithBuiltins,
+) -> anyhow::Result<()> {
+    let mut found = Vec::new();
+    for (reference, extension) in role_set.iter().zip(extensions) {
+        if third_party::has_a_prompt_program(&extension.manifest) {
+            let set = if task_set.contains(reference) {
+                SetOf::Session
+            } else {
+                SetOf::Role
+            };
+            let one = [reference.as_str()];
+            let installed = store.installed();
+            let mut its = third_party::third_party_extensions(resolution, one, set, installed);
+            if let Some(asked_about) = asked_about.filter(|_| its.is_empty()) {
+                its = third_party::extensions_nobody_names(resolution, one, asked_about, installed);
+            }
+            found.extend(its);
+        }
+    }
+    third_party::refuse(found, third_party::PROGRAM_NOT_LIMITED, Help::NewTask)?;
+    Ok(())
 }
 
 /// Describe where a fresh session's Extension `name` came from: the task
@@ -510,7 +579,9 @@ impl Prepared {
         let ah_lib = ah_lib_loader::AhLib::new_quiet(None, None);
         let runtime = PromptProgramRuntime::of_current_process();
         match &self.source {
-            Source::Inherited { parent_id, parent } => {
+            Source::Inherited {
+                parent_id, parent, ..
+            } => {
                 // A virtual file the parent read is inherited as it read it;
                 // one only this role's set names is read now.
                 let mut files = virtual_files;

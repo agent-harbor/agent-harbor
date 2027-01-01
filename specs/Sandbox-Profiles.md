@@ -433,6 +433,51 @@ Before SBP-M3 each command had its own flag, value set and default (`ah agent
 start` and `ah task` ran unsandboxed by default), which is the inconsistency
 SBP-REQ4 removes.
 
+## Third-party grants in this release
+
+This release starts no session under a third-party grant. A launch is refused,
+before anything of its session starts, when:
+
+- a third-party grant is in force for it: `AH_THIRD_PARTY_GRANT`, or the
+  `third-party-no-store` session trust class; or
+- any of its inputs names `third_party_native_minimal_v1` or
+  `third_party_native_minimal_v2`, in any letter case: a flag
+  (`--sandbox-profile`, `--sandbox=`), `AH_SANDBOX_PROFILE`, any key or value of
+  a configuration layer, a handed-over spec (`--resolved-sandbox-spec`), or the
+  `sandbox.profile` of a REST task or session request.
+
+The refusal names the profile in one sentence:
+
+```text
+third_party_launch_refused: third_party_native_minimal_v1: this release can't start a session under a third-party grant.
+```
+
+No other profile is offered, and no setting switches the refusal off.
+
+One decision, `ah_config_types::third_party_launch::admit_launch`, is made at
+every way in:
+
+| Way in                                                                                                                                                                   | Where it is refused                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `ah agent start`, the direct launchers (`ah claude`, …), `ah task`, the TUI, `--supervised`, and the `ah agent start` that a server, a schedule, a fork or a resume runs | the sandbox reduction (`sandbox_selection::resolve_invocation_on`); `ah` exits 2             |
+| `ah agent record`, which `ah session resume --agent` and `--native` run, and a remote executor's `execute_agent`                                                         | the recorder (`PtyRecorder::spawn`, `PassthroughRecorder::start`), before its command starts |
+| a REST server, and with it its tasks, scheduled tasks, forks and resumes                                                                                                 | the server does not start                                                                    |
+| `POST /api/v1/tasks` (which scheduled tasks also take) and `POST /api/v1/sessions`                                                                                       | `400`                                                                                        |
+| `llm-api-proxy raw-tls-mitm-launch`, with or without `--remote-proxy`                                                                                                    | before the launch creates anything                                                           |
+
+This release has no provider credential broker either.
+`llm-api-proxy credential-broker-serve` refuses before it reads its secret file
+or binds anything, and `llm-api-proxy raw-tls-mitm-launch` refuses
+`--credential-broker` and `--credential-broker-dir` in every session trust
+class, before the launch creates anything:
+
+```text
+credential_broker_refused: <command or flag>: this release has no provider credential broker.
+```
+
+The profiles below, their conformance probes and the grant router stay as they
+are specified; no session of this release runs under them.
+
 ## Named, versioned confinement profiles
 
 - `third_party_native_minimal_v1`: with `third_party_native_minimal_v2`, one of the

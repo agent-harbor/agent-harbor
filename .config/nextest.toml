@@ -384,6 +384,10 @@ filter = 'package(=ah-cli) & binary(=agy_screen_parity)'
 setup = 'build-workspace-bin-llm-api-proxy'
 
 [[profile.default.scripts]]
+filter = 'package(=ah-cli) & binary(=shield_mode_refusal)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
 filter = 'package(=acp-client-runs-scenario) & binary(=screen_parity_matrix)'
 setup = 'build-workspace-bin-ah'
 
@@ -733,6 +737,12 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Each test starts `ah` once per launch path, and gives a launch that is not
+# refused up to 20 s.
+filter = 'package(=ah-cli) & binary(=shield_mode_refusal)'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
 # `ah server start` with first-start init (`first_start_init_mints_the_pinned_token_once`)
 # starts a real hub three times and logs in once: about 38 s of CPU time in a

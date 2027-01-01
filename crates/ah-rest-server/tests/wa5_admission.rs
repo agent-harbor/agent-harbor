@@ -393,7 +393,7 @@ async fn e2e_wa5_delegated_agent_admission_parity() {
 
     // Negative control: different settings admit a different contract.
     let mut other = manual.clone();
-    other["sandbox"] = json!({ "profile": "default-tight" });
+    other["sandbox"] = json!({ "profile": "local", "allow-network": true });
     let (status, created) = post(&h.api("/tasks"), &other, None).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let other_record: ExecutionContractRecord = get_json(&h.api(&format!(

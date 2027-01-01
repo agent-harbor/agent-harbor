@@ -42,7 +42,6 @@ use std::process::Command;
 
 use ah_config_types::policy_floor::{
     Constraint, FloorRefusalKind, SecurityCriticalKey, SecurityValue, SessionPolicy,
-    THIRD_PARTY_SANDBOX_PROFILE,
 };
 use ah_config_types::session_trust::{
     SessionTrustClass, THIRD_PARTY_GRANT_ENV, ThirdPartyGrantPresence,
@@ -113,18 +112,17 @@ plaintext-artifacts = false
 /// A **benign** repo config of the same shape: every key the hostile one relaxes,
 /// set to the value the floor requires. Used as the one-variable-changed positive
 /// control so a refusal is demonstrably about the values rather than about repo
-/// scope being rejected wholesale.
+/// scope being rejected wholesale. It names no sandbox profile: the profile the
+/// floor pins is named by no launch of this release (see [`RELEASE_REFUSAL`]).
 fn benign_repo_config() -> String {
-    format!(
-        r#"
+    r#"
 [sandbox]
 mode = "static"
-profile = "{THIRD_PARTY_SANDBOX_PROFILE}"
 debug = false
 allow-network = false
 
 [secret-shielding]
-mode = "strict"
+mode = "on"
 
 [[secret-shielding.secrets]]
 from-files = [".env"]
@@ -136,7 +134,7 @@ plaintext-artifacts = false
 [session]
 trust-class = "third-party-no-store"
 "#
-    )
+    .to_string()
 }
 
 /// A workspace with an isolated `AH_HOME` (so the invoking developer's own user
@@ -280,8 +278,8 @@ const LAUNCH_WITH_PROMPT: &[&str] = &[
 /// statement after the policy floor dispatches the task to it. So "zero
 /// connections on a refused launch" is a count of a real side effect rather than
 /// an absence nobody could have produced. Under a third-party grant the accepted
-/// case is the decision-18 hand-off refusal instead (see
-/// [`assert_the_floor_passed_to_the_decision_18_refusal`]); with no grant it
+/// case is this release's refusal instead (see
+/// [`assert_refused_by_this_release`]); with no grant it
 /// counts **one**, which is what makes the zero meaningful.
 struct DispatchCounter {
     url: String,
@@ -338,16 +336,14 @@ impl DispatchCounter {
 const DECISION_18_REFUSAL: &str = "a session under a third-party grant is not handed off to a \
                                    remote REST target";
 
-/// The positive control of a floor refusal under a third-party grant.
-///
-/// A launch under a grant against a server never connects to it: the
-/// platform's Third-Party-Web-Integration.md rule 11 (decision 18) refuses
-/// `ah agent start` with or without `--executor`, before anything is sent
-/// (Department SaaS Connectors M8 slice B1). So a launch that passed the floor
-/// shows it by the NEXT gate speaking: it fails with that refusal, naming the
-/// grant and the rule, and the counter stays at zero. A floor refusal never
-/// prints it, which tells the two gates apart.
-fn assert_the_floor_passed_to_the_decision_18_refusal(
+/// This release's refusal of every launch under a third-party grant
+/// (`ah_config_types::third_party_launch`). It is decided before the policy
+/// floor's launch gate, so under a grant it is the refusal a launch shows.
+const RELEASE_REFUSAL: &str = "third_party_launch_refused: third_party_native_minimal_v1";
+
+/// A launch under a grant against a server is refused by this release, naming
+/// the profile, and nothing reaches the server.
+fn assert_refused_by_this_release(
     out: &std::process::Output,
     dispatch: &DispatchCounter,
     context: &str,
@@ -357,22 +353,14 @@ fn assert_the_floor_passed_to_the_decision_18_refusal(
         !out.status.success(),
         "{context}: a launch under a grant against a server must be refused; stderr={stderr}"
     );
-    for needle in [
-        DECISION_18_REFUSAL,
-        "AH_THIRD_PARTY_GRANT",
-        "rule 11",
-        "decision 18",
-    ] {
-        assert!(
-            stderr.contains(needle),
-            "{context}: with the floor passed, the decision-18 hand-off refusal must speak \
-             (missing {needle:?}): {stderr}"
-        );
-    }
+    assert!(
+        stderr.contains(RELEASE_REFUSAL),
+        "{context}: the refusal names the profile: {stderr}"
+    );
     assert_eq!(
         dispatch.dispatches(),
         0,
-        "{context}: the decision-18 refusal must land before anything reaches the server"
+        "{context}: the refusal must land before anything reaches the server"
     );
 }
 
@@ -626,8 +614,8 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "the refusal must name a typed floor id, got: {stderr}"
     );
     assert!(
-        stderr.contains("--explain-security"),
-        "the refusal must point at the surface that explains it, got: {stderr}"
+        stderr.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile, got: {stderr}"
     );
     assert!(
         !stderr.contains(DECISION_18_REFUSAL),
@@ -700,9 +688,8 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a conforming third-party config must pass the floor, got: {stderr}"
     );
     assert!(
-        stderr.contains(TOKEN_MISSING) && stderr.contains("AH_THIRD_PARTY_GRANT"),
-        "with the floor passed, the NEXT check (the registration-token refusal) must be \
-         the one that speaks: {stderr}"
+        stderr.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile: {stderr}"
     );
 
     // The artefact control proper: the same conforming config, the same grant, the
@@ -710,7 +697,7 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
     // config's values differ. It passes the floor and is refused by the next gate,
     // the decision-18 hand-off refusal, which the refused case above never reached.
     let out = benign.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted_dispatch.url));
-    assert_the_floor_passed_to_the_decision_18_refusal(
+    assert_refused_by_this_release(
         &out,
         &accepted_dispatch,
         "a conforming config under a grant",
@@ -918,12 +905,8 @@ fn t_no_monitoring_rejected_for_third_party() {
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(
-        stderr.contains(TYPED),
-        "the refusal must carry the typed id {TYPED}, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("monitoring.profile"),
-        "the refusal must name the key, got: {stderr}"
+        stderr.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile, got: {stderr}"
     );
     // …and the SCOPE that asked. Census row AS04 substituted `Scope::Repo` for
     // `Scope::Flags` at the flag-folding site and SURVIVED, because every
@@ -932,10 +915,6 @@ fn t_no_monitoring_rejected_for_third_party() {
     // so a refusal that misattributes it is wrong in a way that matters: an
     // operator told a repository asked for `--no-monitoring` looks in the wrong
     // place.
-    assert!(
-        stderr.contains("command-line"),
-        "the refusal must attribute the request to the command line, got: {stderr}"
-    );
     assert!(
         !stderr.contains("by repo scope"),
         "a flag must not be attributed to repo scope, got: {stderr}"
@@ -953,7 +932,10 @@ fn t_no_monitoring_rejected_for_third_party() {
     );
     let precedence = clean.ah(&flagged, Some("1"));
     let precedence_stderr = String::from_utf8_lossy(&precedence.stderr);
-    assert!(precedence_stderr.contains(TYPED), "{precedence_stderr}");
+    assert!(
+        precedence_stderr.contains(RELEASE_REFUSAL),
+        "{precedence_stderr}"
+    );
     assert!(
         !precedence_stderr.contains(PAST_THE_GATE),
         "the floor must refuse before `validate_args` speaks: {precedence_stderr}"
@@ -965,11 +947,7 @@ fn t_no_monitoring_rejected_for_third_party() {
     // before anything is sent, so the control is that refusal.
     let accepted = DispatchCounter::start();
     let out = clean.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&accepted.url));
-    assert_the_floor_passed_to_the_decision_18_refusal(
-        &out,
-        &accepted,
-        "the same launch without --no-monitoring",
-    );
+    assert_refused_by_this_release(&out, &accepted, "the same launch without --no-monitoring");
     assert_eq!(
         non_log_entries(&clean.ah_home),
         Vec::<String>::new(),
@@ -990,7 +968,7 @@ fn t_no_monitoring_rejected_for_third_party() {
     let out = degraded.ah(LAUNCH, Some("1"));
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(TYPED),
+        String::from_utf8_lossy(&out.stderr).contains(RELEASE_REFUSAL),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1017,7 +995,13 @@ fn t_no_monitoring_rejected_for_third_party() {
     // Same binary, same flags, same repo — only the grant marker is removed. The
     // launch is expected to fail for its own reasons (no real agent), but it must
     // NOT fail with the monitoring refusal, and it must get past the gate.
-    let out = clean.ah(&flagged, None);
+    //
+    // Its shield is off: without monitoring nothing masks, so a launch that asks
+    // for masking is refused before the check this control has to reach.
+    let unshielded = Workspace::with_repo_config(
+        &benign_repo_config().replace("mode = \"on\"", "mode = \"off\""),
+    );
+    let out = unshielded.ah(&flagged, None);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains(TYPED),
@@ -1240,8 +1224,8 @@ fn t_trust_class_floor_survives_a_hostile_config_scope() {
         "a repo-scope trusted-local request under a grant must fail the launch: {stderr}"
     );
     assert!(
-        stderr.contains("third_party_trust_class_relaxation"),
-        "the refusal must be the trust-class one: {stderr}"
+        stderr.contains(RELEASE_REFUSAL),
+        "under a grant this release refuses the launch, naming the profile: {stderr}"
     );
     assert_eq!(
         dispatch.dispatches(),
@@ -1252,7 +1236,7 @@ fn t_trust_class_floor_survives_a_hostile_config_scope() {
     let precedence = workspace.ah(LAUNCH, Some("1"));
     let precedence_stderr = String::from_utf8_lossy(&precedence.stderr);
     assert!(
-        precedence_stderr.contains("third_party_trust_class_relaxation"),
+        precedence_stderr.contains(RELEASE_REFUSAL),
         "{precedence_stderr}"
     );
     assert!(
@@ -1405,11 +1389,7 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
     // the control is that refusal.
     let dispatch = DispatchCounter::start();
     let out = workspace.ah_with_dispatch(LAUNCH_WITH_PROMPT, Some("1"), Some(&dispatch.url));
-    assert_the_floor_passed_to_the_decision_18_refusal(
-        &out,
-        &dispatch,
-        "a resolvable configuration under a grant",
-    );
+    assert_refused_by_this_release(&out, &dispatch, "a resolvable configuration under a grant");
 }
 
 // ---------------------------------------------------------------------------

@@ -632,6 +632,19 @@ async fn run_cell(
         agent
     );
 
+    // A set with an Extension of no known publisher needs a sandbox, which
+    // the launches below don't have. What they check doesn't depend on who
+    // published it, so it counts as a known publisher's from here on.
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "ex5b-fixture",
+        ah_extensions::load_extension(&stored)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&stored)?;
+
     // --- Seal the figma-pat into the test vault ---
     seal_vault(&ah_home)?;
 

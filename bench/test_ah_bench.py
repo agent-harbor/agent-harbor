@@ -353,6 +353,12 @@ class CacheModeTests(LoggedBenchTestCase):
             "--overlay, or the build cannot read through to it. "
             f"argv={argv} {self.failure_hint()}",
         )
+        self.assertEqual(
+            "static" in argv,
+            ah_bench.platform.system() == "Linux",
+            "on Linux only the static mode applies the overlay, and the sandbox "
+            f"refuses it in the other. argv={argv} {self.failure_hint()}",
+        )
         overlay_dir = argv[argv.index("--overlay") + 1]
         self.assertEqual(
             env.get("AH_BENCH_CACHE_DIR"),

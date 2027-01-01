@@ -1115,6 +1115,8 @@ enum Commands {
         /// `third-party-no-store` makes that un-shield **structurally absent**:
         /// `ResponseRehydrator` requires a witness this class cannot produce, so
         /// no rehydrator is built and no code path exists to enable one.
+        /// This release refuses a launch of that class: it starts no session
+        /// under a third-party grant.
         ///
         /// `ah` emits this flag automatically from the executor-propagated
         /// `AH_THIRD_PARTY_GRANT` marker. Making the class non-overridable — so a
@@ -1189,8 +1191,7 @@ enum Commands {
         /// that reads the endpoint out of the broker's own handshake file rather
         /// than taking the launcher's word for it.
         ///
-        /// Unix-only. Elsewhere it is refused
-        /// (`credential_broker_unsupported_on_platform`), never ignored.
+        /// This release refuses it (`credential_broker_refused`).
         #[arg(long = "credential-broker", value_name = "IP:PORT")]
         credential_broker: Option<String>,
 
@@ -1203,8 +1204,7 @@ enum Commands {
         /// kernel reported rather than two the launcher intended, and the launch
         /// proceeds only if they differ.
         ///
-        /// Unix-only. Elsewhere it is refused
-        /// (`credential_broker_unsupported_on_platform`), never ignored.
+        /// This release refuses it (`credential_broker_refused`).
         #[arg(long = "credential-broker-dir", value_name = "DIR")]
         credential_broker_dir: Option<PathBuf>,
 
@@ -1616,6 +1616,7 @@ enum Commands {
         ready_file: Option<PathBuf>,
     },
     /// Run the **credential broker process** (TPWI **M20** / M19 residual 1).
+    /// This release refuses it (`credential_broker_refused`).
     ///
     /// Intended to be started by a privileged launcher under a **dedicated service
     /// account**, before the agent session. It hardens itself
@@ -3507,6 +3508,19 @@ fn breakage_reporter(
     BreakageOutboxCoordinates { base_url, token }.reporter()
 }
 
+/// The one refusal of the provider credential broker in this release:
+/// `credential-broker-serve` and a launch's `--credential-broker` /
+/// `--credential-broker-dir` end here, before anything else they would do.
+fn refuse_credential_broker(named: &str) -> Result<(), Box<dyn std::error::Error>> {
+    Err(Box::new(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "credential_broker_refused: {named}: this release has no provider credential \
+             broker."
+        ),
+    )))
+}
+
 /// Run the credential broker process (TPWI **M20**).
 #[cfg(unix)]
 async fn run_credential_broker_serve(
@@ -3519,6 +3533,9 @@ async fn run_credential_broker_serve(
     use llm_api_proxy::credential_broker::{
         BrokerDaemonConfig, BrokerUpstreamConfig, serve as serve_broker,
     };
+
+    // Before the secret file is read or anything is bound.
+    refuse_credential_broker("credential-broker-serve")?;
 
     let listen_addr: std::net::SocketAddr = listen.parse().map_err(|e| {
         std::io::Error::new(
@@ -3949,8 +3966,12 @@ async fn run_remote_relay_launch(
     };
     // The trust-class floor is resolved first here too, so a refused class
     // (a relaxation under a third-party grant) stops this launch the same way.
-    resolve_trust_class_from_flag_and_env(session_trust_class.as_deref())
+    let session_trust = resolve_trust_class_from_flag_and_env(session_trust_class.as_deref())
         .map_err(|refusal| invalid(refusal.to_string()))?;
+    // No session under a third-party grant in this release
+    // (`ah_config_types::third_party_launch`).
+    ah_config_types::third_party_launch::admit_trust_class(&session_trust)
+        .map_err(|refused| invalid(refused.to_string()))?;
     let remote = ah_config_types::llm_proxy::LlmProxyUrl::parse(&args.remote_proxy)
         .map_err(|error| invalid(format!("--remote-proxy: {error}")))?;
     let ca_path = args.ca.ok_or_else(|| invalid("--remote-proxy-ca is required".into()))?;
@@ -4136,6 +4157,29 @@ async fn run_raw_tls_mitm_launch(
             e.to_string(),
         ))
     })?;
+    // This release starts no session under a third-party grant
+    // (`ah_config_types::third_party_launch`): a third-party class, from the
+    // flag or the grant marker, ends the launch here, before any effect.
+    ah_config_types::third_party_launch::admit_trust_class(&session_trust).map_err(
+        |refused| -> Box<dyn std::error::Error> {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                refused.to_string(),
+            ))
+        },
+    )?;
+    // No launch is handed to a provider credential broker in this release, in
+    // any trust class: a broker flag ends the launch here, before any effect.
+    let broker_flags: Vec<&str> = [
+        data_handling.credential_broker.as_ref().map(|_| "--credential-broker"),
+        data_handling.credential_broker_dir.as_ref().map(|_| "--credential-broker-dir"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !broker_flags.is_empty() {
+        refuse_credential_broker(&broker_flags.join(" and "))?;
+    }
     // Department SaaS Connectors M7f: the connectors' department patterns are
     // resolved in the registry here, beside the trust class and before any side
     // effect, so an unknown name refuses the launch instead of running a
@@ -4396,8 +4440,8 @@ async fn run_raw_tls_mitm_launch(
     // (`resolve_credential_broker`'s second row). This build has no broker, so a
     // launcher that ignored the flag would keep the credential in-process while the
     // operator believed it was brokered: a silent downgrade of an explicit request.
-    // Checked before the grant refusal below, so a granted session that names a
-    // broker is told about the broker it asked for, not only about co-location.
+    // In this release `refuse_credential_broker` above refuses every broker flag
+    // first, so this check is a second line behind it.
     #[cfg(not(unix))]
     {
         let named: Vec<&str> = [

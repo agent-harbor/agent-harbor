@@ -1014,6 +1014,7 @@ impl WorkspacePrepareArgs {
                     task_branch,
                     branch_id: None,
                     interpose: None,
+                    skipped_hooks: Vec::new(),
                 },
             });
         }
@@ -1156,6 +1157,7 @@ impl WorkspacePrepareArgs {
                         task_branch,
                         branch_id: None,
                         interpose,
+                        skipped_hooks: Vec::new(),
                     },
                 });
             }
@@ -1494,6 +1496,7 @@ impl WorkspacePrepareArgs {
                 task_branch,
                 branch_id: None,
                 interpose,
+                skipped_hooks: Vec::new(),
             },
         })
     }

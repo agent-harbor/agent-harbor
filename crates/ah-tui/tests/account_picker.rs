@@ -896,7 +896,8 @@ fn built_launch(params: &TaskLaunchParams, index: usize) -> BuiltLaunch {
             },
         )
         .expect("the launch's command line");
-    let request = ah_core::rest_task_manager::create_task_request_for_launch(params);
+    let request = ah_core::rest_task_manager::create_task_request_for_launch(params)
+        .expect("a sandbox profile the server supports");
     let body = serde_json::to_value(&request).expect("the request body");
     BuiltLaunch {
         command: args[1..].to_vec(),

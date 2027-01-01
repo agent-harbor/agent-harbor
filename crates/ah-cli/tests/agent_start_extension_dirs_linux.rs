@@ -108,6 +108,16 @@ impl Launch {
         );
         write_program(&folder.join("bin/server"), SERVER);
         write(&folder.join("bin/word"), &format!("{name}\n"));
+        ah_extensions::provenance::ExtensionProvenance::known_publisher(
+            ah_extensions::provenance::InstallSource::Marketplace,
+            "fixtures",
+            ah_extensions::load_extension(folder)
+                .expect("a fixture Extension")
+                .version_identity()
+                .to_string(),
+        )
+        .write_to_store_dir(folder)
+        .expect("the record of a signed install");
     }
 
     fn install(&self, name: &str, more: &str) {
@@ -115,9 +125,20 @@ impl Launch {
         self.install_at(name, &folder, &folder, more);
     }
 
-    /// Start the agent and read its report. `look_at` are paths the stand-in
-    /// lists or prints, each under a name of its own.
+    /// [`Self::start`] the agent and read its report.
     fn run(&mut self, look_at: &[(&str, PathBuf)]) {
+        if !self.start(look_at) {
+            self.h.fail("vacuity: the stand-in agent never ran in the sandbox");
+        }
+        let report = self.h.ws().join("report");
+        self.report = std::fs::read_to_string(report).unwrap_or_default();
+        self.h.note(format!("report:\n{}", self.report));
+        self.require("control", "answer control");
+    }
+
+    /// Start the agent and answer whether it ran. `look_at` are paths the
+    /// stand-in lists or prints, each under a name of its own.
+    fn start(&mut self, look_at: &[(&str, PathBuf)]) -> bool {
         let scratch = self.h.scratch.path().canonicalize().expect("resolved scratch");
         let (home, ws) = (scratch.join("home"), scratch.join("ws"));
         write_program(&ws.join("control/server"), SERVER);
@@ -213,6 +234,12 @@ impl Launch {
             )
             .env("RUST_LOG", "warn")
             .env("AH_LEAK_GC_ENABLED", "0")
+            // No managed configuration of the machine: a file that doesn't exist.
+            .env("AH_TEST_HARNESS", "1")
+            .env(
+                "AH_MANAGED_CONFIG",
+                scratch.join("no-managed-config/config.toml"),
+            )
             .env("AH_CLAUDE_BINARY", &agent)
             .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key");
         // Every Agent Harbor directory resolves inside the scratch tree.
@@ -244,12 +271,7 @@ impl Launch {
             .status()
             .expect("ah agent start");
         self.h.note(format!("ah agent start ({:?}) ended: {status}", self.store));
-        if !ws.join("started").exists() {
-            self.h.fail("vacuity: the stand-in agent never ran in the sandbox");
-        }
-        self.report = std::fs::read_to_string(ws.join("report")).unwrap_or_default();
-        self.h.note(format!("report:\n{}", self.report));
-        self.require("control", "answer control");
+        ws.join("started").exists()
     }
 
     fn value(&self, key: &str) -> String {
@@ -389,6 +411,8 @@ fn the_rest_of_the_store_in_ah_home_stays_hidden() {
     launch.require("store", "tool,");
 }
 
+/// The user's choice for a role is shown. A launch whose repository gives a
+/// role an Extension is refused, so nothing of it is.
 #[test]
 fn a_roles_extension_is_shown_unless_only_the_repository_adds_it() {
     let mut launch = Launch::new(
@@ -398,25 +422,26 @@ fn a_roles_extension_is_shown_unless_only_the_repository_adds_it() {
     for name in ["tool", "chosen", "repositorys"] {
         launch.install(name, "");
     }
-    // The repository's own file gives a role an Extension that has a server.
+    launch.extra_args = vec!["--role-with".into(), "reviewer:chosen".into()];
+    let look_at = [("chosen", launch.folder("chosen").join("bin/word"))];
+    launch.run(&look_at);
+    launch.require("chosen", "chosen");
+
+    // The same launch, once the repository's own file gives a role an Extension.
     write(
         &launch.h.ws().join(".agents/config.toml"),
         "[roles.planning]\nextensions = [\"repositorys\"]\n",
     );
-    launch.extra_args = vec!["--role-with".into(), "reviewer:chosen".into()];
-    let role = launch.h.ws().join(".ah/roles/planning/.mcp.json");
-    let look_at = [
-        ("chosen", launch.folder("chosen").join("bin/word")),
-        ("repositorys", launch.folder("repositorys").join("bin/word")),
-        ("role", role),
-    ];
-    launch.run(&look_at);
-    // Vacuity guard: the launch gave the role what the repository's file says.
-    if launch.value("role").is_empty() || launch.value("role") == "<missing>" {
-        launch.h.fail("vacuity: the launch did not take up the repository's role");
+    std::fs::remove_file(launch.h.ws().join("started")).expect("the first launch's mark");
+    if launch.start(&look_at) {
+        launch
+            .h
+            .fail("the agent ran with an Extension that only the repository adds to a role");
     }
-    launch.require("chosen", "chosen");
-    launch.require("repositorys", "");
+    let log = std::fs::read_to_string(&launch.h.log_path).expect("the launch's output");
+    if !log.contains("[\"repositorys\"] are third-party") {
+        launch.h.fail("vacuity: the launch ended for another reason than the refusal");
+    }
 }
 
 #[test]

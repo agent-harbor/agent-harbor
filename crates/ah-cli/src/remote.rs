@@ -92,9 +92,10 @@ pub struct RemoteTaskArgs {
 
     /// Server-backend mode for the remote session (in-place by default).
     ///
-    /// Not parsed as `ah task --remote` flags (the bare `--sandbox`/`--agentharborfs`
-    /// names belong to `ah ssh`/`ah winrm`, and `ah task`'s `--sandbox` already
-    /// means the *local* sandbox). It is populated programmatically by `ah ssh`
+    /// Not parsed as `ah task --remote` flags (`--agentharborfs` belongs to
+    /// `ah ssh`/`ah winrm`, and `ah task` parses its `--sandbox` itself: with a
+    /// remote target it is refused, as `ah ssh --sandbox` is). It is populated
+    /// programmatically by `ah ssh`
     /// / `ah winrm` from their `--agentharborfs`/`--sandbox` knobs so both entry points
     /// share one launch path. Left at its default (in-place, no sandbox) for the
     /// plain `ah task --remote` alias.
@@ -287,8 +288,9 @@ pub struct RemoteModeArgs {
     /// daemon's sandboxed backend (the AgentHarborFS overlay plus the named
     /// profile).
     ///
-    /// NOTE: applying the profile *on the remote* is not yet implemented
-    /// (tracked as remote-side hardening); the profile is plumbed through, see
+    /// NOTE: applying the profile *on the remote* is not yet implemented, so a
+    /// launch that asks for one is refused
+    /// (`TaskCreateArgs::refuse_sandbox_elsewhere`); the profile is carried in
     /// [`ResolvedRemoteMode::sandbox_profile`].
     #[command(flatten)]
     pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
@@ -343,8 +345,8 @@ impl Default for ResolvedRemoteMode {
 
 impl ResolvedRemoteMode {
     /// `true` when `--sandbox <profile>` was selected but the remote-side profile
-    /// application is not yet implemented (the caller should surface a clear
-    /// not-yet-applied note rather than silently dropping the request).
+    /// application is not yet implemented. A launch refuses such a request
+    /// (`TaskCreateArgs::refuse_sandbox_elsewhere`).
     pub fn sandbox_not_yet_applied(&self) -> bool {
         self.sandbox_profile.is_some()
     }
@@ -576,6 +578,15 @@ pub fn parse_connection_spec(spec: &str) -> Result<(String, String, Option<u16>)
     Ok((user.to_string(), host.to_string(), port))
 }
 
+/// The `user@host[:port]` a launch runs against: `--remote`, else the
+/// configured default; `None` for a local task.
+pub fn remote_target_spec<'a>(
+    args: &'a RemoteTaskArgs,
+    defaults: &'a RemoteConfigDefaults,
+) -> Option<&'a str> {
+    args.remote.as_deref().or(defaults.target.as_deref())
+}
+
 /// Resolve the remote target from CLI flags layered over config defaults.
 ///
 /// Returns `Ok(None)` when neither `--remote` nor a config default target is
@@ -590,13 +601,11 @@ pub fn resolve_remote_target(
     defaults: &RemoteConfigDefaults,
     password_from_env: Option<String>,
 ) -> Result<Option<ResolvedRemoteTarget>> {
-    let target = args.remote.clone().or_else(|| defaults.target.clone());
-    let target = match target {
-        Some(t) => t,
-        None => return Ok(None),
+    let Some(target) = remote_target_spec(args, defaults) else {
+        return Ok(None);
     };
 
-    let (username, host, port) = parse_connection_spec(&target)?;
+    let (username, host, port) = parse_connection_spec(target)?;
 
     let os = args.remote_os.or(defaults.os).unwrap_or(OperatingSystem::Linux);
 

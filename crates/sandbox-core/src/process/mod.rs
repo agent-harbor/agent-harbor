@@ -66,6 +66,7 @@ mod copy_roots;
 /// place for a launch to work in or be given.
 pub mod credential_folders;
 mod fs_policy;
+pub use fs_policy::led_into;
 /// A linked worktree's commits come back from the home layer
 /// (Local-Sandboxing-on-Linux §5.4.3, "A linked Git worktree").
 pub mod git_take_back;
@@ -103,6 +104,8 @@ mod supervised;
 /// `newgidmap`): found in fixed, root-controlled directories only, never on
 /// `PATH`, and executed by absolute path with a fixed environment.
 mod trusted_helpers;
+/// No sandbox is given `/`, by its name or through a link.
+pub mod whole_tree;
 /// Trusted workload lifecycle observation before namespace teardown.
 pub mod workload_observation;
 /// Covers the ZFS snapshot directories the sandbox could see.
@@ -246,6 +249,8 @@ struct LaunchOptions {
     /// A folder of the session's own copy and the host folder it is the copy
     /// of (see [`ProcessManager::with_own_copy_origin`]).
     own_copy_origin: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// What only the host view hides (see [`ProcessManager::with_host_view_hidden`]).
+    host_view_hidden: Vec<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
     /// Place the workload in a delegated cgroup subtree with its own cgroup
@@ -264,6 +269,9 @@ enum SyscallFilter {
     DenyRisky,
     /// See [`ProcessManager::with_namespace_creation_denied`].
     NamespaceCreation,
+    /// The terminal rules alone, on every launch that asks for neither
+    /// filter above (see [`ProcessManager::syscall_filter`]).
+    TerminalInjection,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1800,6 +1808,14 @@ impl ProcessManager {
         self
     }
 
+    /// Name those of `FilesystemConfig::hidden_paths` that are hidden only
+    /// because the host view leaves them out. An ephemeral overlay that lies in
+    /// one of them by its own name is shown, wherever in them a link leads it.
+    pub fn with_host_view_hidden(mut self, paths: Vec<std::path::PathBuf>) -> Self {
+        self.launch_options.host_view_hidden = paths;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1823,8 +1839,8 @@ impl ProcessManager {
     /// namespace, which is what a sandbox whose `containers` setting is off
     /// denies (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9).
     ///
-    /// It is the deny-risky filter's namespace rules alone, not that whole
-    /// filter: `containers` governs namespaces, and the rest of what the
+    /// It is the deny-risky filter's namespace and terminal rules, not that
+    /// whole filter: `containers` governs namespaces, and the rest of what the
     /// deny-risky filter denies (`ptrace` among it, which `debug` governs)
     /// keeps its default. The setup before the `execve` is not affected: it
     /// creates the sandbox's own namespaces before the filter goes in. The
@@ -1834,6 +1850,23 @@ impl ProcessManager {
     pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
         self.launch_options.deny_namespace_creation = deny;
         self
+    }
+
+    /// The seccomp filter this launch installs on its workload. There is
+    /// always one: a launch that asks for neither filter above gets the
+    /// terminal filter, `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` with `EPERM`
+    /// (`sandbox_seccomp::build_terminal_injection_seccomp_program`), which
+    /// the other two hold as well. Nothing turns it off; without
+    /// sandbox-core's `seccomp` feature every launch fails closed
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §10).
+    fn syscall_filter(&self) -> SyscallFilter {
+        if self.launch_options.deny_risky_syscalls {
+            SyscallFilter::DenyRisky
+        } else if self.launch_options.deny_namespace_creation {
+            SyscallFilter::NamespaceCreation
+        } else {
+            SyscallFilter::TerminalInjection
+        }
     }
 
     /// Run in a new session and die with the supervisor. Used by the
@@ -2267,13 +2300,8 @@ impl ProcessManager {
             ));
         }
 
-        if self.launch_options.deny_risky_syscalls {
-            prepared.syscall_filter = Some(Self::compile_syscall_filter(SyscallFilter::DenyRisky)?);
-        } else if self.launch_options.deny_namespace_creation {
-            prepared.syscall_filter = Some(Self::compile_syscall_filter(
-                SyscallFilter::NamespaceCreation,
-            )?);
-        }
+        // Every launch: the terminal rules hold whatever else is asked for.
+        prepared.syscall_filter = Some(Self::compile_syscall_filter(self.syscall_filter())?);
 
         if self.launch_options.nested_cgroup.is_some() {
             self.check_nested_delegation_preconditions()?;
@@ -2324,6 +2352,7 @@ impl ProcessManager {
         if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
             && self.mount_namespace_scope == MountNamespaceScope::Sandbox
         {
+            self.refuse_grants_of_the_whole_tree()?;
             self.refuse_credential_folders(&credential_folders::credential_homes()?)?;
             prepared.copy_root_covers = self.plan_copy_root_covers()?;
             let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
@@ -2437,6 +2466,9 @@ impl ProcessManager {
             SyscallFilter::NamespaceCreation => {
                 sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
             }
+            SyscallFilter::TerminalInjection => {
+                sandbox_seccomp::build_terminal_injection_seccomp_program()
+            }
         }
         .and_then(|program| program.instructions())
         .map_err(|e| {
@@ -2446,13 +2478,13 @@ impl ProcessManager {
         })
     }
 
-    /// Without the `seccomp` feature there is no filter compiler, so a launch
-    /// that requested the filter fails closed.
+    /// Without the `seccomp` feature there is no filter compiler, so every
+    /// launch fails closed: each one installs a filter.
     #[cfg(not(feature = "seccomp"))]
     fn compile_syscall_filter(_filter: SyscallFilter) -> Result<Vec<nix::libc::sock_filter>> {
         Err(Error::Execution(
-            "seccomp filtering requested but sandbox-core was built without the `seccomp` \
-             feature; refusing to launch an unfiltered sandbox"
+            "every sandbox installs a seccomp filter, but sandbox-core was built without the \
+             `seccomp` feature; refusing to launch an unfiltered sandbox"
                 .to_string(),
         ))
     }
@@ -4213,10 +4245,10 @@ impl ProcessManager {
             // would land on the same place, and carry nothing that the launch
             // was given in it, since what is carried is matched by its path.
             // The place stays covered: a cover is a mount, and carrying a
-            // folder clones the mounts below it too. In a folder that was
-            // carried to a link's name, that name is no link any more, so it
-            // resolves to itself and is covered here. A path that exists and
-            // cannot be resolved is covered as it is named.
+            // folder clones the mounts below it too. A link that the launch
+            // was given stays a link (`fs_policy::kept_below`), so its name
+            // resolves to the covered place. A path that exists and cannot be
+            // resolved is covered as it is named.
             let resolved = path.canonicalize().ok();
             if resolved.as_ref().is_some_and(|place| covered.contains(place)) {
                 continue;
@@ -4695,6 +4727,7 @@ impl ProcessManager {
     /// This is crucial for environments like NixOS where binaries live in /nix/store.
     /// Without this, executables won't be accessible in the isolated mount namespace.
     fn setup_filesystem_bind_mounts(&self) -> Result<()> {
+        use std::os::fd::AsFd as _;
         use std::path::Path;
 
         let fs_config = match &self.filesystem_config {
@@ -4779,14 +4812,28 @@ impl ProcessManager {
 
             info!("Creating bind mount: {} -> {}", source, target);
 
-            match mount(
-                Some(source.as_str()),
-                target.as_str(),
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REC,
-                None::<&str>,
-            ) {
-                Ok(()) => {
+            // Each end is opened once and mounted from that descriptor (a folder
+            // bound onto itself is opened once in all), so what is mounted is
+            // what was judged: a link that leads to `/` ends the launch. A
+            // branch view covers nothing and may lie anywhere.
+            let sandbox = self.mount_namespace_scope == MountNamespaceScope::Sandbox;
+            let bound = whole_tree::open_grant(source_path, sandbox).and_then(|from| {
+                let onto = (source_path != target_path)
+                    .then(|| whole_tree::open_grant(target_path, sandbox))
+                    .transpose()?;
+                Ok((from, onto))
+            });
+            let (from, onto) = match bound {
+                Ok(opened) => opened,
+                Err(refusal @ Error::Config(_)) => return Err(refusal),
+                Err(e) => {
+                    warn!("Failed to open {} or {}: {}", source, target, e);
+                    continue;
+                }
+            };
+            let onto = onto.as_ref().unwrap_or(&from);
+            match sandbox_fs::mount_api::bind_opened(from.as_fd(), onto.as_fd()) {
+                Ok(_) => {
                     debug!("Successfully created bind mount: {} -> {}", source, target);
                 }
                 Err(e) => {
@@ -4813,6 +4860,7 @@ impl ProcessManager {
     /// the host filesystem (this runs before the tree is sealed) and no
     /// symbolic link redirects the mount onto another file.
     fn setup_readonly_bind_mounts(&self, fs_config: &sandbox_fs::FilesystemConfig) -> Result<()> {
+        use std::os::fd::AsFd as _;
         use std::path::Path;
 
         for (source, target) in &fs_config.readonly_bind_mounts {
@@ -4845,7 +4893,10 @@ impl ProcessManager {
                     canonical.display()
                 )));
             }
-            sandbox_fs::mount_api::bind_readonly(source_path, target_path)
+            // Only sandboxes have read-only binds. The source is mounted from
+            // the descriptor that was looked at, as above.
+            let from = whole_tree::open_grant(source_path, true)?;
+            sandbox_fs::mount_api::bind_opened_readonly(from.as_fd(), source_path, target_path)
                 .map_err(|e| fail(e.to_string()))?;
             info!("Created read-only bind mount: {} -> {}", source, target);
         }
@@ -5645,6 +5696,65 @@ impl ProcessManager {
 
 #[cfg(test)]
 mod tests {
+
+    /// Every launch prepares a seccomp filter that holds the terminal rules:
+    /// the terminal program when neither the namespace-creation nor the
+    /// deny-risky filter is asked for (a sandbox whose `containers` setting
+    /// is on), else the one asked for. Nothing in the manager turns it off.
+    #[cfg(feature = "seccomp")]
+    #[test]
+    fn every_launch_prepares_a_filter_with_the_terminal_rules() {
+        type Words = Vec<(u16, u8, u8, u32)>;
+        let words = |program: &[nix::libc::sock_filter]| -> Words {
+            program.iter().map(|i| (i.code, i.jt, i.jf, i.k)).collect()
+        };
+        let compiled =
+            |program: sandbox_seccomp::Result<sandbox_seccomp::DenyRiskySeccompProgram>| {
+                words(&program.expect("builds").instructions().expect("reads back"))
+            };
+        let terminal = compiled(sandbox_seccomp::build_terminal_injection_seccomp_program());
+        let namespace = compiled(sandbox_seccomp::build_deny_namespace_creation_seccomp_program());
+        let full = compiled(sandbox_seccomp::build_deny_risky_seccomp_program());
+        let user_ns = || NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            ..NamespaceConfig::default()
+        };
+        for (label, manager, wanted) in [
+            ("a bare launch", ProcessManager::new(), &terminal),
+            (
+                "a launch in a user namespace, containers allowed",
+                ProcessManager::new().with_namespace_config(user_ns()),
+                &terminal,
+            ),
+            (
+                "namespace creation denied",
+                ProcessManager::new()
+                    .with_namespace_config(user_ns())
+                    .with_namespace_creation_denied(true),
+                &namespace,
+            ),
+            (
+                "risky syscalls denied",
+                ProcessManager::new()
+                    .with_namespace_config(user_ns())
+                    .with_risky_syscalls_denied(true),
+                &full,
+            ),
+            (
+                "both asked for: the deny-risky filter holds the namespace rules",
+                ProcessManager::new()
+                    .with_namespace_config(user_ns())
+                    .with_namespace_creation_denied(true)
+                    .with_risky_syscalls_denied(true),
+                &full,
+            ),
+        ] {
+            let prepared = manager.prepare_launch().expect(label);
+            let filter = prepared.syscall_filter.unwrap_or_else(|| panic!("{label}: no filter"));
+            assert!(words(&filter) == *wanted, "{label}: another filter");
+        }
+    }
 
     /// A pinned bind only replaces how a configured bind of a directory onto
     /// itself is made, in a mount namespace. Without such a bind, with a bind

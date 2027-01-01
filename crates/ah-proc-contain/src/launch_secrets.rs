@@ -229,6 +229,18 @@ static HELD: OnceLock<LaunchSecrets> = OnceLock::new();
 /// token removes it.
 static REGISTRATION: Mutex<Option<SessionRegistration>> = Mutex::new(None);
 
+/// The shield's value lists this process took out of its own environment, as
+/// (name, value), each name one of [`SHIELD_ENV_VARS`].
+static WITHHELD_SHIELD_VALUES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The shield's value lists a launch took out of its own environment, so that
+/// nothing it starts inherits them. A re-run gets them from here
+/// ([`handed_on`]), before what a server handed over under the same name.
+pub fn withheld_shield_values() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    // The list holds plain data, so a panic elsewhere cannot leave it torn.
+    WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The values this process received, if any. Never carries the registration
 /// token, which [`take_session_registration`] gives out once.
 pub fn held() -> Option<&'static LaunchSecrets> {
@@ -253,13 +265,19 @@ pub fn take_session_registration() -> Option<SessionRegistration> {
 }
 
 /// What this process hands to the next process of the launch: everything it
-/// received, with the registration token if it still holds it, which then
-/// leaves this process. `None` when it received nothing.
+/// received, with the shield's lists it withheld from its environment
+/// ([`withheld_shield_values`]) and the registration token if it still holds
+/// it, which then leaves this process. `None` when it holds nothing.
 pub fn handed_on() -> Option<LaunchSecrets> {
     let registration = take_session_registration();
     let mut values = held().cloned();
     if registration.is_some() {
         values.get_or_insert_with(LaunchSecrets::default).session_registration = registration;
+    }
+    for (name, value) in withheld_shield_values().iter() {
+        let shield = &mut values.get_or_insert_with(LaunchSecrets::default).shield;
+        shield.retain(|(held, _)| held != name);
+        shield.push((name.clone(), value.clone()));
     }
     values
 }
@@ -317,15 +335,37 @@ pub fn take_at_process_start() {
 /// Keep what this returns until the command has been spawned, then drop it, so the
 /// read end closes in this process. An unspent registration token goes to the
 /// re-run and leaves this process ([`handed_on`]); a spent one is not handed on.
+/// The shield's lists this process withheld are not in the environment of the
+/// re-run either, also when `command` was given one from before.
+///
+/// A re-run that is not started from a [`std::process::Command`] gets the same
+/// from [`hand_to_forked_rerun`].
 #[cfg(unix)]
 pub fn hand_to_rerun(
     command: &mut std::process::Command,
 ) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    for (name, _) in withheld_shield_values().iter() {
+        command.env_remove(name);
+    }
     let Some(values) = handed_on() else {
         return Ok(None);
     };
     let read = open_descriptor(&values)?;
     attach_descriptor(command, &read);
+    Ok(Some(read))
+}
+
+/// [`hand_to_rerun`] for a re-run this process forks itself, as the branch view
+/// does: the read end, which every child inherits until it is dropped. The
+/// caller names it to the re-run alone, in [`FD_ENV`], and drops it as soon as
+/// the re-run has been forked.
+#[cfg(unix)]
+pub fn hand_to_forked_rerun() -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    let Some(values) = handed_on() else {
+        return Ok(None);
+    };
+    let read = open_descriptor(&values)?;
+    unix::keep_across_exec(&read)?;
     Ok(Some(read))
 }
 
@@ -348,7 +388,8 @@ mod unix {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the launch's secrets are larger than the limit",
+                "the launch's secrets and the secret shield's lists together are larger than \
+                 the 32 KiB a launch can hand on",
             ));
         }
         Ok(payload)
@@ -383,6 +424,15 @@ mod unix {
             }
         }
         Ok(pair)
+    }
+
+    /// Let the programs this process starts from now on inherit `read`.
+    pub(super) fn keep_across_exec(read: &OwnedFd) -> io::Result<()> {
+        // SAFETY: an open descriptor and a valid command.
+        if unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Have `command`, and only it, inherit `read`, named by [`FD_ENV`]. Keep `read`
@@ -678,6 +728,48 @@ mod tests {
         let again = handed_on().expect("the other values are still handed on");
         assert_eq!(again.session_registration, None, "handed on once");
         assert_eq!(take_session_registration(), None);
+    }
+
+    /// The shield's lists a launch withheld from its environment go to its
+    /// re-run on the descriptor, before those of the server under the same
+    /// name, and are not in its environment.
+    /// Runs in a process of its own (nextest), so the statics are this test's.
+    #[test]
+    #[serial_test::serial]
+    fn withheld_shield_lists_go_to_a_rerun_outside_its_environment() {
+        hold(LaunchSecrets {
+            platform_token: Some("t".into()),
+            shield: vec![
+                ("AH_SHIELD_SECRET".into(), "of-the-server".into()),
+                ("AH_SHIELD_FROM".into(), "/f".into()),
+            ],
+            ..Default::default()
+        });
+        withheld_shield_values().push(("AH_SHIELD_SECRET".into(), "withheld".into()));
+        let mut command = std::process::Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"cat "/dev/fd/$AH_LAUNCH_SECRETS_FD"; echo; echo "environment=$AH_SHIELD_SECRET""#,
+            ])
+            .env("AH_SHIELD_SECRET", "from-before");
+        let read = hand_to_rerun(&mut command).unwrap();
+        let output = command.reliable_output().unwrap();
+        drop(read);
+        let seen = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            seen.contains(r#"["AH_SHIELD_SECRET","withheld"]"#),
+            "what was withheld: {seen}"
+        );
+        assert!(!seen.contains("of-the-server"), "one list a name: {seen}");
+        assert!(
+            seen.contains(r#""platform_token":"t""#) && seen.contains(r#"["AH_SHIELD_FROM","/f"]"#),
+            "the rest of the server's: {seen}"
+        );
+        assert!(
+            seen.ends_with("environment=\n"),
+            "the environment of the re-run: {seen}"
+        );
     }
 
     /// A pipe carrying only a registration token is a launch that needs

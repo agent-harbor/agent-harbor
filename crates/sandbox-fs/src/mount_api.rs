@@ -143,18 +143,24 @@ pub fn set_readonly_recursive(path: &Path, readonly: bool) -> Result<()> {
 /// point that is gone) is skipped: nothing is changed through it. The
 /// area's own mount must be reachable and must become writable, or this
 /// fails. Returns the mount points left read-only.
-pub fn reopen_writable(path: &Path) -> Result<Vec<PathBuf>> {
+///
+/// `area` is the descriptor of the area's own mount, as [`bind_opened`]
+/// returns it.
+pub fn reopen_writable(area: BorrowedFd<'_>) -> Result<Vec<PathBuf>> {
     let fail = |e: std::io::Error, at: &Path| {
         Error::Mount(format!(
             "mount_setattr(clear RDONLY) on {}: {e}",
             at.display()
         ))
     };
-    match mount_setattr_readonly(path, false, AT_RECURSIVE) {
+    match mount_setattr_readonly_fd(area, false, AT_RECURSIVE) {
         Ok(()) => return Ok(Vec::new()),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => {}
-        Err(e) => return Err(fail(e, path)),
+        Err(e) => return Err(fail(e, &descriptor(area))),
     }
+    // Where the area lies now, as the kernel names it: no link is in it.
+    let path = place_of(area)?;
+    let path = path.as_path();
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| Error::Mount(format!("read /proc/self/mountinfo: {e}")))?;
     let mut kept_read_only = Vec::new();
@@ -177,7 +183,7 @@ pub fn reopen_writable(path: &Path) -> Result<Vec<PathBuf>> {
                     continue;
                 }
             };
-        match mount_setattr_readonly_fd(fd.as_fd(), false) {
+        match mount_setattr_readonly_fd(fd.as_fd(), false, 0) {
             Ok(()) => area_reopened |= is_area,
             Err(e) if !is_area && e.raw_os_error() == Some(libc::EPERM) => {
                 kept_read_only.push(mount_point);
@@ -329,8 +335,13 @@ pub(crate) fn open_listed_mount(mount_point: &Path, mount_id: u64) -> std::io::R
 }
 
 /// `mount_setattr(fd, "", AT_EMPTY_PATH)` setting or clearing the read-only
-/// flag of the one mount `fd` is on.
-fn mount_setattr_readonly_fd(fd: BorrowedFd<'_>, readonly: bool) -> std::io::Result<()> {
+/// flag of the mount `fd` is on, and of every mount below it when `flags`
+/// holds `AT_RECURSIVE`.
+fn mount_setattr_readonly_fd(
+    fd: BorrowedFd<'_>,
+    readonly: bool,
+    flags: libc::c_uint,
+) -> std::io::Result<()> {
     let attr = MountAttr {
         attr_set: if readonly { MOUNT_ATTR_RDONLY } else { 0 },
         attr_clr: if readonly { 0 } else { MOUNT_ATTR_RDONLY },
@@ -343,7 +354,7 @@ fn mount_setattr_readonly_fd(fd: BorrowedFd<'_>, readonly: bool) -> std::io::Res
             libc::SYS_mount_setattr,
             fd.as_raw_fd(),
             c"".as_ptr(),
-            libc::AT_EMPTY_PATH as libc::c_uint,
+            flags | libc::AT_EMPTY_PATH as libc::c_uint,
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )
@@ -638,6 +649,71 @@ pub fn bind_directory_onto_itself(dir: BorrowedFd<'_>, writable: Option<bool>) -
     Ok(())
 }
 
+/// A path that leads to what `fd` refers to, whatever has happened to the path
+/// it was opened by.
+fn opened_path(fd: BorrowedFd<'_>) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// Where what `fd` refers to lies now, as the kernel names it: no link is in
+/// that path.
+pub fn place_of(fd: BorrowedFd<'_>) -> Result<PathBuf> {
+    Ok(std::fs::read_link(opened_path(fd))?)
+}
+
+/// How a descriptor is named in an error.
+fn descriptor(fd: BorrowedFd<'_>) -> PathBuf {
+    PathBuf::from(format!("descriptor {}", fd.as_raw_fd()))
+}
+
+/// [`clone_tree`] of what `source` refers to, without resolving a path.
+pub fn clone_opened(source: BorrowedFd<'_>) -> Result<OwnedFd> {
+    // SAFETY: valid fd and an empty NUL-terminated path (AT_EMPTY_PATH);
+    // returns a new fd or -1.
+    let tree = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            source.as_raw_fd(),
+            c"".as_ptr(),
+            OPEN_TREE_CLONE
+                | OPEN_TREE_CLOEXEC
+                | AT_RECURSIVE
+                | libc::AT_EMPTY_PATH as libc::c_uint,
+        )
+    };
+    if tree < 0 {
+        return Err(last_error(
+            "open_tree(CLONE|RECURSIVE|EMPTY_PATH)",
+            &descriptor(source),
+        ));
+    }
+    // SAFETY: the kernel returned a fresh file descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(tree as libc::c_int) })
+}
+
+/// Recursively bind-mount what `source` refers to onto what `target` refers
+/// to, two descriptors opened in the current mount namespace, without
+/// resolving a path. Both are directories, or neither is. Returns the new
+/// mount.
+pub fn bind_opened(source: BorrowedFd<'_>, target: BorrowedFd<'_>) -> Result<OwnedFd> {
+    let tree = clone_opened(source)?;
+    // SAFETY: valid fds and empty NUL-terminated paths.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    if rc != 0 {
+        return Err(last_error("move_mount onto", &descriptor(target)));
+    }
+    Ok(tree)
+}
+
 /// Attach a read-only recursive clone of the mount tree at `source` onto
 /// `target`, like `bwrap --ro-bind`. The read-only flag is set on the
 /// detached clone before it is attached, so the new mount is never writable,
@@ -647,7 +723,16 @@ pub fn bind_directory_onto_itself(dir: BorrowedFd<'_>, writable: Option<bool>) -
 /// a caller that must not bind over a link's destination checks that
 /// `target` is canonical first.
 pub fn bind_readonly(source: &Path, target: &Path) -> Result<()> {
-    let tree = clone_tree(source)?;
+    attach_readonly(&clone_tree(source)?, source, target)
+}
+
+/// [`bind_readonly`] of what `source` refers to, opened from `named`, without
+/// resolving that path again.
+pub fn bind_opened_readonly(source: BorrowedFd<'_>, named: &Path, target: &Path) -> Result<()> {
+    attach_readonly(&clone_opened(source)?, named, target)
+}
+
+fn attach_readonly(tree: &OwnedFd, source: &Path, target: &Path) -> Result<()> {
     let attr = MountAttr {
         attr_set: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
@@ -670,7 +755,7 @@ pub fn bind_readonly(source: &Path, target: &Path) -> Result<()> {
             source,
         ));
     }
-    attach_tree(&tree, target)
+    attach_tree(tree, target)
 }
 
 /// Recreate `target` (as a directory, or an empty file when `like_file`) so a
@@ -736,15 +821,21 @@ pub fn hide_file(target: &Path) -> Result<()> {
     .map_err(|e| Error::Mount(format!("hide {} behind /dev/null: {e}", target.display())))
 }
 
-/// Mount an overlay at `target` whose lower layer is `target` itself and
-/// whose upper/work directories live in `scratch` (a tmpfs). The overlay
-/// clones the upper mount privately, so `scratch` may be unmounted afterwards.
-pub fn mount_ephemeral_overlay(target: &Path, scratch: &Path, index: usize) -> Result<()> {
+/// Mount an overlay on what `target`, opened from `named`, refers to. Its lower
+/// layer is that place itself, and its upper/work directories live in `scratch`
+/// (a tmpfs). The overlay clones the upper mount privately, so `scratch` may be
+/// unmounted afterwards. The path `named` is not resolved again.
+pub fn mount_ephemeral_overlay(
+    target: BorrowedFd<'_>,
+    named: &Path,
+    scratch: &Path,
+    index: usize,
+) -> Result<()> {
     let upper = scratch.join(format!("upper{index}"));
     let work = scratch.join(format!("work{index}"));
     std::fs::create_dir_all(&upper)?;
     std::fs::create_dir_all(&work)?;
-    mount_overlay_on_itself(target, &upper, &work)
+    mount_overlay(&opened_path(target), named, &upper, &work)
 }
 
 /// Mount an overlay at `target` whose lower layer is `target` itself, with
@@ -754,7 +845,13 @@ pub fn mount_ephemeral_overlay(target: &Path, scratch: &Path, index: usize) -> R
 /// a locked mount (one the sandbox's user namespace inherited) lies below
 /// `target`.
 pub fn mount_overlay_on_itself(target: &Path, upper: &Path, work: &Path) -> Result<()> {
-    for p in [target, upper, work] {
+    mount_overlay(target, target, upper, work)
+}
+
+/// Mount an overlay on `place`, which is its lower layer too. An error calls it
+/// `named`.
+fn mount_overlay(place: &Path, named: &Path, upper: &Path, work: &Path) -> Result<()> {
+    for p in [named, upper, work] {
         // overlayfs splits its option string on ',' and ':'.
         if p.as_os_str().as_bytes().iter().any(|b| matches!(b, b',' | b':' | b'\\')) {
             return Err(Error::Overlay(format!(
@@ -769,18 +866,18 @@ pub fn mount_overlay_on_itself(target: &Path, upper: &Path, work: &Path) -> Resu
     // behavior" / userxattr.
     let options = format!(
         "userxattr,lowerdir={},upperdir={},workdir={}",
-        target.display(),
+        place.display(),
         upper.display(),
         work.display()
     );
     mount(
         Some("overlay"),
-        target,
+        place,
         Some("overlay"),
         MsFlags::empty(),
         Some(options.as_str()),
     )
-    .map_err(|e| Error::Overlay(format!("mount overlay on {}: {e}", target.display())))
+    .map_err(|e| Error::Overlay(format!("mount overlay on {}: {e}", named.display())))
 }
 
 /// Lazily unmount `target` and remove its (now empty) mountpoint directory.
@@ -937,8 +1034,9 @@ mod tests {
     #[test]
     fn overlay_rejects_option_string_separators() {
         let scratch = tempfile::tempdir().unwrap();
+        let opened = std::fs::File::open(scratch.path()).unwrap();
         for bad in ["/a,b", "/a:b", "/a\\b"] {
-            let err = mount_ephemeral_overlay(Path::new(bad), scratch.path(), 0)
+            let err = mount_ephemeral_overlay(opened.as_fd(), Path::new(bad), scratch.path(), 0)
                 .expect_err("separator accepted");
             assert!(
                 err.to_string().contains("unsupported in an overlay option string"),

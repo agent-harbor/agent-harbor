@@ -301,9 +301,12 @@ impl LinuxLocalLowering {
         let Some(mut readable) = self.readable_view() else {
             return Ok(Vec::new());
         };
-        readable.extend(keep.iter().cloned());
-        readable.extend(self.rw_paths.iter().cloned());
-        readable.extend(self.overlay_paths.iter().cloned());
+        // A path that leads through a link keeps the place it leads to: the
+        // sandbox makes a link in its own `/tmp` again, and the link needs it.
+        for kept in keep.iter().chain(&self.rw_paths).chain(&self.overlay_paths) {
+            readable.push(kept.clone());
+            readable.extend(kept.canonicalize().ok().filter(|place| place != kept));
+        }
         sandbox_core::hidden_outside_readable(&readable).map_err(|error| error.to_string())
     }
 

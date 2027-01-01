@@ -1658,6 +1658,188 @@ async fn session_seccomp_denies_terminal_injection_and_vsock() {
     }
 }
 
+/// The probe of the terminal rules every launch installs, shared with the
+/// sandbox-seccomp and ah-cli tests; see its docstring.
+const TERMINAL_IOCTL_PROBE: &str =
+    include_str!("../../sandbox-seccomp/tests/fixtures/terminal_ioctl_probe.py");
+
+/// What the terminal probe reports, label by label, run with `python3 -c`.
+fn terminal_probe_report(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim_end().split_once('='))
+        .map(|(label, outcome)| (label.to_string(), outcome.to_string()))
+        .collect()
+}
+
+/// What is wrong with the terminal probe's report `got` from inside a
+/// session sandbox, given its unfiltered report `control`: every injection,
+/// the probe's and its child's, through the 64-bit entry point (upper half of
+/// the request set included) and, on x86_64, the i386 and x32 ones, must be
+/// refused (`EPERM`, or for a 32-bit call the kill by `SIGSYS`: the session's
+/// deny-risky filter holds the native architecture alone), and `TIOCGWINSZ`
+/// must work;
+/// unfiltered, none of them may answer `EPERM` or be killed, so the kernel's
+/// own refusal (`EIO` with `dev.tty.legacy_tiocsti` = 0) cannot pass for the
+/// filter's.
+fn terminal_probe_failures(
+    control: &std::collections::BTreeMap<String, String>,
+    got: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut wanted: Vec<(&str, bool)> = [
+        "tiocsti",
+        "tiocsti_high",
+        "tioclinux",
+        "tioclinux_high",
+        "child_tiocsti",
+        "child_tiocsti_high",
+        "child_tioclinux",
+        "child_tioclinux_high",
+    ]
+    .into_iter()
+    .map(|label| (label, false))
+    .collect();
+    if cfg!(target_arch = "x86_64") {
+        // The i386 calls only where the kernel makes them (ia32 emulation):
+        // the unfiltered i386 `getpid` answered.
+        let i386_here = control.get("i386_getpid").map(String::as_str) == Some("ok");
+        let i386_labels: &[&str] = if i386_here {
+            &[
+                "i386_tiocsti",
+                "i386_tioclinux",
+                "child_i386_tiocsti",
+                "child_i386_tioclinux",
+            ]
+        } else {
+            &[]
+        };
+        for label in i386_labels.iter().copied().chain([
+            "x32_tiocsti",
+            "x32_tioclinux",
+            "child_x32_tiocsti",
+            "child_x32_tioclinux",
+        ]) {
+            wanted.push((label, true));
+        }
+    }
+    let mut failures = Vec::new();
+    for (label, i386) in wanted {
+        let before = control.get(label).map(String::as_str);
+        if before.is_none_or(|o| o == "EPERM" || o.starts_with("killed-")) {
+            failures.push(format!(
+                "unfiltered {label}={before:?}: the filter's refusal cannot be told apart"
+            ));
+        }
+        let inside = got.get(label).map(String::as_str);
+        let refused = inside == Some("EPERM") || (i386 && inside == Some("killed-SIGSYS"));
+        if !refused {
+            failures.push(format!("inside {label}={inside:?}, not refused"));
+        }
+    }
+    for label in ["winsize", "child_winsize"] {
+        for (what, report) in [("unfiltered", control), ("inside", got)] {
+            if report.get(label).map(String::as_str) != Some("ok") {
+                failures.push(format!("{what} {label} is not ok"));
+            }
+        }
+    }
+    failures
+}
+
+/// Why the unfiltered control cannot tell the filter's refusal apart, when
+/// that is because this test process already runs under a seccomp filter
+/// (inside an `ah` launch every process has the terminal rules, so the
+/// control answers `EPERM` itself): then the test is not proven here and
+/// records a tracked skip instead of failing.
+fn inherited_filter(control: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let refused_already = ["tiocsti", "tioclinux"]
+        .iter()
+        .any(|label| control.get(*label).map(String::as_str) == Some("EPERM"));
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mode = status.lines().find_map(|line| line.strip_prefix("Seccomp:")).map(str::trim);
+    (refused_already && mode == Some("2")).then(|| {
+        "NOT PROVEN HERE: this test runs under an inherited seccomp filter (Seccomp: 2 in \
+         /proc/self/status), so its unfiltered control already answers EPERM; run it outside \
+         any sandbox"
+            .to_string()
+    })
+}
+
+/// The terminal probe run unfiltered on the host, with `python`: the
+/// control of the terminal tests (its own pseudo-terminal, never the one the
+/// tests run in).
+fn unfiltered_terminal_probe(
+    log: &mut TestLog,
+    python: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    use ah_process_output::ReliableOutput as _;
+    let output = std::process::Command::new(python)
+        .args(["-c", TERMINAL_IOCTL_PROBE])
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .expect("run the unfiltered terminal probe");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.note(format!(
+        "unfiltered terminal probe ({}):\n{stdout}",
+        output.status
+    ));
+    check!(
+        log,
+        output.status.success(),
+        "the unfiltered probe must succeed"
+    );
+    terminal_probe_report(&stdout)
+}
+
+/// A session workload and its child cannot inject terminal input, through
+/// the 64-bit entry point with or without the upper half of the request set,
+/// nor through the i386 and x32 ones (x86_64), on a pseudo-terminal of their own;
+/// `TIOCGWINSZ` keeps working. The control is the same probe unfiltered on
+/// the host, which no call answers with `EPERM`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_refuses_terminal_injection_of_the_workload_and_its_child() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
+    let mut log = TestLog::new("session_refuses_terminal_injection_of_the_workload_and_its_child");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let python = host_tool("python3");
+    check!(
+        log,
+        python.is_some(),
+        "python3 is required on PATH for the probe"
+    );
+    let python = python.unwrap();
+    if !cfg!(target_arch = "x86_64") {
+        log.note("NOT PROVEN HERE: the i386 entry point (not an x86_64 machine)");
+    }
+    let control = unfiltered_terminal_probe(&mut log, &python);
+    if let Some(reason) = inherited_filter(&control) {
+        log.note(&reason);
+        ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+        return;
+    }
+    if cfg!(target_arch = "x86_64") && control.get("i386_getpid").map(String::as_str) != Some("ok")
+    {
+        log.note("NOT PROVEN HERE: the i386 entry point (this kernel has no ia32 emulation)");
+    }
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let command = SessionCommand::new([
+        python.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        TERMINAL_IOCTL_PROBE.to_string(),
+    ])
+    .env("PATH", host_path());
+    let output = sandbox.run(&command, Some(Duration::from_secs(60))).await.expect("run");
+    log.record("terminal probe in the session", &output);
+    check!(log, output.success(), "the probe must succeed");
+    let failures =
+        terminal_probe_failures(&control, &terminal_probe_report(&output.stdout_lossy()));
+    check!(log, failures.is_empty(), "{}", failures.join("; "));
+}
+
 /// A session workload cannot create a nested user namespace through
 /// `clone(2)` (`EPERM`) or `clone3(2)` (`ENOSYS`, whatever its flags, which
 /// the filter cannot read); `unshare(2)` was already denied, but `unshare(1)`
@@ -2651,13 +2833,9 @@ async fn copies_are_covered_below_a_granted_folder_around_them() {
     let _ = std::fs::remove_file(&link);
 }
 
-/// The texts of the sandbox's refusals of `/` as a grant: as a writable path
-/// (`PolicyError::RootWritable` in sandbox-fs's `policy` module), and as the
-/// target of a read-only bind (`setup_readonly_bind_mounts` in sandbox-core's
-/// `process` module).
-const WRITABLE_ROOT_REFUSAL: &str = "the filesystem root cannot be a writable sandbox path";
-const READONLY_ROOT_BIND_REFUSAL: &str =
-    "read-only bind / -> /: the target must be an absolute, normalized path other than /";
+/// How the launcher refuses `/` as a grant, writable or read-only
+/// (`sandbox_core::process::whole_tree`).
+const ROOT_REFUSAL: &str = "a sandbox cannot be given /: it leads to /";
 
 /// A launch the sandbox must refuse with `refusal` before its probe runs: by
 /// that text and a non-zero end, with the secret's bytes nowhere in the
@@ -2704,12 +2882,12 @@ fn assert_refused_before_the_probe(
 
 /// `/` granted, read-write or read-only: refused before the probe runs.
 ///
-/// The sandbox refuses `/` as a writable path and as the target of a
-/// read-only bind, so the probe never runs. Only those refusals are accepted,
-/// each by its text and a non-zero end, with the secret's bytes nowhere in the
-/// output; any other failure is red, and a launch that does run must keep the
-/// secret covered like any other. The controls, the same launches without the
-/// folder of copies named, are refused with the same texts: the refusal is the
+/// The launcher refuses `/` as a writable and as a read-only path, so the
+/// probe never runs. Only that refusal is accepted, by its text and a non-zero
+/// end, with the secret's bytes nowhere in the output; any other failure is
+/// red, and a launch that does run must keep the secret covered like any
+/// other. The controls, the same launches without the folder of copies named,
+/// are refused with the same text: the refusal is the
 /// grant's, not the cover's. This test therefore proves the refusals only; the
 /// cover under a wide grant is proven by
 /// `copies_are_covered_below_a_granted_folder_around_them`.
@@ -2722,11 +2900,7 @@ async fn copies_stay_out_of_sight_when_the_root_is_granted() {
     }
     let f = Copies::new(false);
     let root = || vec![(PathBuf::from("/"), PathBuf::from("/"))];
-    let ways = [
-        ("rw /", true, WRITABLE_ROOT_REFUSAL),
-        ("ro /", false, READONLY_ROOT_BIND_REFUSAL),
-    ];
-    for (way, writable, refusal) in ways {
+    for (way, writable) in [("rw /", true), ("ro /", false)] {
         let launch = |copies| {
             let (rw, ro) = if writable {
                 (root(), Vec::new())
@@ -2748,10 +2922,11 @@ async fn copies_stay_out_of_sight_when_the_root_is_granted() {
             Ok(output) if output.stdout_lossy().contains("secret-read=") => {
                 assert_secret_covered(&log, &f, way, output);
             }
-            _ => assert_refused_before_the_probe(&log, &f, way, &launched, refusal),
+            _ => assert_refused_before_the_probe(&log, &f, way, &launched, ROOT_REFUSAL),
         }
         let control = copies_launch(&mut log, &f, launch(None)).await;
-        assert_refused_before_the_probe(&log, &f, &format!("{way} control"), &control, refusal);
+        let way = format!("{way} control");
+        assert_refused_before_the_probe(&log, &f, &way, &control, ROOT_REFUSAL);
     }
 }
 

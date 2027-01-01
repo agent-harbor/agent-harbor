@@ -33,10 +33,11 @@ ah <agent> [AH_FLAGS...] [PROMPT] [-- NATIVE_AGENT_ARGS...]
 # Minimal-Impact Mode: interactive native TUI, local OS sandbox, in-place working copy
 ah claude
 
-# Launch in an instant Copy-on-Write branch with Secret Shielding and dynamic domain approval
+# Launch in an instant Copy-on-Write branch with Secret Shielding and dynamic domain approval.
+# Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
 ah claude \
   --branch feat/stripe-webhooks \
-  --secret-shield \
+  --secret-shield on \
   --allow-dynamic-domains \
   "Implement idempotent Stripe webhook verification"
 

@@ -32,6 +32,11 @@
 //! workload create a user namespace, which it creates under `containers =
 //! true` and on the host.
 //!
+//! `a_hidden_or_overlaid_place_is_refused_in_the_dynamic_mode_before_launching`
+//! and `a_task_that_drops_a_hidden_or_overlaid_place_is_refused` hold the same
+//! for `--blacklist` / `blacklist-paths` and `--overlay` / `overlay-paths`,
+//! which only the static mode applies (`sandbox_keys_conflict`).
+//!
 //! **Mocks, and why.** `ah agent start` launches a stand-in `claude`
 //! (`AH_CLAUDE_BINARY`, a shell script) whose only act is to create the
 //! marker or run a probe, as `agent_start_configured_limits_linux.rs` does:
@@ -309,6 +314,198 @@ fn expect_launched(h: &mut Harness, label: &str, path: Launcher, source: Source<
              command (vacuity)",
             out.status
         ));
+    }
+}
+
+/// `out` is a refusal of `key` for `entry`: exit 2, and stderr names the
+/// setting, the entry and `instead`.
+fn require_path_list_refusal(
+    h: &mut Harness,
+    what: &str,
+    out: &Output,
+    key: &str,
+    entry: &str,
+    instead: &str,
+) {
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.code() != Some(2) {
+        h.fail(format!(
+            "{what}: exit {:?}, not 2 (sandbox_keys_conflict): {stderr}",
+            out.status
+        ));
+    }
+    for needle in [
+        "sandbox_keys_conflict",
+        &format!("sandbox.{key} names {entry:?}"),
+        instead,
+    ] {
+        if !stderr.contains(needle) {
+            h.fail(format!("{what}: stderr does not name {needle:?}: {stderr}"));
+        }
+    }
+}
+
+/// The two lists and their flags.
+const PATH_LISTS: [(&str, &str); 2] = [
+    ("blacklist-paths", "--blacklist"),
+    ("overlay-paths", "--overlay"),
+];
+
+/// A launch in the dynamic mode, the default, whose settings hide or overlay a
+/// place is refused before its command runs, on both launch paths and by the
+/// direct launcher (also a detached one, by the command itself), whether a
+/// flag, the user's configuration or an administrator's file names the place.
+/// Controls: the same launch with an empty list runs its command, and one whose
+/// configuration selects the static mode is not refused for the list.
+#[test]
+fn a_hidden_or_overlaid_place_is_refused_in_the_dynamic_mode_before_launching() {
+    let mut h = Harness::new("path_lists_dynamic");
+    let place = h.scratch.path().join("place");
+    std::fs::create_dir_all(&place).expect("the named place");
+    let place = place.to_str().expect("UTF-8").to_string();
+    for (key, flag) in PATH_LISTS {
+        let config = format!("[sandbox]\n{key} = [{place:?}]\n");
+        let empty = format!("[sandbox]\n{key} = []\n");
+        for path in [Launcher::Sandbox, Launcher::AgentStart] {
+            for (source, given) in [
+                ("flag", Source::Flags(&[flag, &place])),
+                ("config", Source::Config(&config)),
+            ] {
+                let label = format!("{key}-{path:?}-{source}");
+                let (out, launched) = launch(&mut h, &label, path, given);
+                if launched {
+                    h.fail(format!("{label}: the command ran without the setting"));
+                }
+                require_path_list_refusal(&mut h, &label, &out, key, &place, "static mode");
+            }
+            expect_launched(
+                &mut h,
+                &format!("{key}-{path:?}-empty"),
+                path,
+                Source::Config(&empty),
+            );
+            let label = format!("{key}-{path:?}-static");
+            let fixed = format!("[sandbox]\nmode = \"static\"\n{key} = [{place:?}]\n");
+            let (out, _) = launch(&mut h, &label, path, Source::Config(&fixed));
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if stderr.contains("sandbox_keys_conflict") {
+                h.fail(format!(
+                    "{label}: refused in the mode that applies it: {stderr}"
+                ));
+            }
+        }
+
+        // An administrator's file, with no flag and no user configuration.
+        let managed = h.scratch.path().join(format!("managed-{key}.toml"));
+        std::fs::write(&managed, &config).expect("the managed configuration");
+        for path in [Launcher::Sandbox, Launcher::AgentStart] {
+            let what = format!("{key}-{path:?}-managed");
+            let ws = h.workspace(&what);
+            let touch = format!("touch {}", ws.join(MARKER).display());
+            let mut command = match path {
+                Launcher::Sandbox => {
+                    let mut command = h.ah(&ws);
+                    command
+                        .args(["sandbox", "--fs-snapshots", "disable", "--"])
+                        .args(["/bin/sh", "-c"])
+                        .arg(touch);
+                    command
+                }
+                Launcher::AgentStart => agent_start(&h, &ws, &what, &[], &touch),
+            };
+            let out = command.env("AH_MANAGED_CONFIG", &managed).reliable_output().expect("ah");
+            h.record(&what, &out);
+            if ws.join(MARKER).exists() {
+                h.fail(format!("{what}: the command ran without the setting"));
+            }
+            require_path_list_refusal(&mut h, &what, &out, key, &place, "static mode");
+        }
+
+        // The direct launcher, which would detach: the command itself refuses.
+        let ws = h.workspace(&format!("{key}-detached"));
+        let out = h
+            .ah(&ws)
+            .args(["claude", "--detach", "--working-copy", "in-place", flag])
+            .arg(&place)
+            .arg("hi")
+            .env("AH_CLAUDE_BINARY", h.scratch.path().join("no-such-agent"))
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            // Were it not refused, it would start this home's daemon.
+            .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+            .reliable_output()
+            .expect("ah");
+        let what = format!("{key} ah claude --detach");
+        h.record(&what, &out);
+        require_path_list_refusal(&mut h, &what, &out, key, &place, "static mode");
+    }
+}
+
+/// `ah task create` refuses a hidden or an overlaid place its agent's launch
+/// would not apply: on this machine in the dynamic mode; for a server and for
+/// a schedule in every mode, since neither request carries it. Nothing can be
+/// started by this test: the first two print their plan and end (`--dry-run`),
+/// and at the server's address nothing listens. Control: the same plan without
+/// the list, and on this machine with it in the static mode, is printed.
+#[test]
+fn a_task_that_drops_a_hidden_or_overlaid_place_is_refused() {
+    const NOBODY: &str = "http://127.0.0.1:9";
+    let mut h = Harness::new("path_lists_task");
+    let run = |h: &mut Harness, what: &str, more: &[&str]| {
+        let ws = h.workspace(what);
+        let out = h
+            .ah(&ws)
+            .args(["task", "create", "made-by-the-task", "--prompt", "hi"])
+            .args(["--non-interactive", "--agent", "claude"])
+            .args(more)
+            .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+            .reliable_output()
+            .expect("ah");
+        h.record(what, &out);
+        out
+    };
+    for (key, flag) in PATH_LISTS {
+        let list = [flag, "/srv/place"];
+        let here = ["--execution", "local", "--dry-run"];
+        let server = ["--remote-server", NOBODY, "--dry-run"];
+        let schedule = ["--remote-server", NOBODY, "--schedule", "0 3 * * *"];
+        let fixed = ["--sandbox-mode", "static"];
+        for (name, more, instead) in [
+            ("here", [&list[..], &here].concat(), "static mode"),
+            (
+                "here-detached",
+                [&list[..], &here, &["--detach"]].concat(),
+                "static mode",
+            ),
+            (
+                "server",
+                [&list[..], &server, &fixed].concat(),
+                "a task sent to a server",
+            ),
+            (
+                "schedule",
+                [&list[..], &schedule, &fixed].concat(),
+                "a scheduled task",
+            ),
+        ] {
+            let what = format!("{key}-{name}");
+            let out = run(&mut h, &what, &more);
+            require_path_list_refusal(&mut h, &what, &out, key, "/srv/place", instead);
+        }
+        for (name, more) in [
+            ("here-static", [&list[..], &here, &fixed].concat()),
+            ("server-no-list", server.to_vec()),
+            // No sandbox was asked for, so the list is about nothing.
+            (
+                "server-no-sandbox",
+                [&list[..], &server, &["--no-sandbox"]].concat(),
+            ),
+        ] {
+            let what = format!("{key}-{name}");
+            let out = run(&mut h, &what, &more);
+            if !out.status.success() {
+                h.fail(format!("{what}: the control was refused: {:?}", out.status));
+            }
+        }
     }
 }
 
@@ -958,6 +1155,77 @@ fn containers_false_denies_user_namespaces_on_both_paths() {
                 "{label}: [unshare -U, clone(CLONE_NEWUSER), unshare(CLONE_NEWUSER), \
                  ptrace(PTRACE_TRACEME)] gave {seen:?}, not {expected:?}"
             ));
+        }
+    }
+}
+
+/// `ah task create` for a server, and with a schedule, refuses a sandbox
+/// profile the server does not support: exit 2, naming the profile and saying
+/// that nothing was started. Nothing can be started by this test: every launch
+/// but the schedule's prints its plan and ends (`--dry-run`), and at the
+/// server's address nothing listens. Controls: the plan is printed for a server
+/// with the profile `disabled`, and for this machine with the refused one.
+#[test]
+fn a_task_for_a_server_under_an_unsupported_sandbox_profile_is_refused() {
+    let mut h = Harness::new("server_profile_task");
+    let run = |h: &mut Harness, what: &str, flags: &[&str], more: &[&str]| {
+        let ws = h.workspace(what);
+        let out = h
+            .ah(&ws)
+            .args(["task", "create", "made-by-the-task", "--prompt", "hi"])
+            .args(["--non-interactive", "--agent", "claude"])
+            .args(flags)
+            .args(more)
+            .env("AH_DAEMON_CLIENT_NO_AUTOSPAWN", "1")
+            .reliable_output()
+            .expect("ah");
+        h.record(what, &out);
+        out
+    };
+    let here = ["--execution", "local", "--dry-run"];
+    let server = ["--remote-server", "http://127.0.0.1:9", "--dry-run"];
+    let schedule = [
+        "--remote-server",
+        "http://127.0.0.1:9",
+        "--schedule",
+        "0 3 * * *",
+    ];
+    let tight = ["--sandbox-profile", "default-tight"];
+    // A parent's spec for the same profile, as `--print-sandbox-spec` gives it.
+    let printed = run(&mut h, "spec", &tight, &["--print-sandbox-spec"]);
+    if !printed.status.success() {
+        h.fail(format!("the spec was not printed: {:?}", printed.status));
+    }
+    let spec = h.scratch.path().join("handed-over.json");
+    std::fs::write(&spec, &printed.stdout).expect("spec file");
+    let spec = spec.to_string_lossy().into_owned();
+    let handed_over = ["--resolved-sandbox-spec", spec.as_str()];
+    for (what, flags, more) in [
+        ("server", &tight, &server[..]),
+        ("schedule", &tight, &schedule[..]),
+        ("handed-over", &handed_over, &server[..]),
+    ] {
+        let out = run(&mut h, what, flags, more);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.code() != Some(2) {
+            h.fail(format!(
+                "{what}: the profile default-tight: exit {:?}, not 2: {stderr}",
+                out.status
+            ));
+        }
+        for needle in ["sandbox.profile \"default-tight\"", "nothing was started"] {
+            if !stderr.contains(needle) {
+                h.fail(format!("{what}: stderr does not name {needle:?}: {stderr}"));
+            }
+        }
+    }
+    for (what, profile, more) in [
+        ("server-disabled", "disabled", &server[..]),
+        ("here-tight", "default-tight", &here[..]),
+    ] {
+        let out = run(&mut h, what, &["--sandbox-profile", profile], more);
+        if !out.status.success() {
+            h.fail(format!("{what}: the control was refused: {:?}", out.status));
         }
     }
 }

@@ -57,6 +57,13 @@ pub struct CallingUser {
     pub user_id: Option<String>,
 }
 
+/// A mark on a request whose caller may acknowledge only a notification that
+/// is addressed to them as a user. ah-rest-server sets it for the organization
+/// roles that only read (`specs/Organizations-and-Teams.md` § "Roles that only
+/// read").
+#[derive(Debug, Clone, Copy)]
+pub struct OwnNotificationsOnly;
+
 /// Application state held by the notification-routes handlers.
 #[derive(Clone)]
 pub struct NotificationRoutesState {
@@ -882,6 +889,7 @@ async fn acknowledge_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
     person: Option<Extension<PersonCredential>>,
+    own_only: Option<Extension<OwnNotificationsOnly>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     body: Option<Json<AcknowledgeBody>>,
@@ -894,6 +902,23 @@ async fn acknowledge_notification(
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    let is_own = matches!(
+        &notif.recipient,
+        NotificationRecipient::User(user) if caller.user_id.as_ref() == Some(user)
+    );
+    if own_only.is_some() && !is_own {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "acknowledge_of_another_refused",
+            notification_id = %id,
+            "refused a role that only reads to acknowledge another's notification"
+        );
+        return Err(HandlerError::Forbidden(
+            "your role in this organization lets you acknowledge only the notifications \
+             addressed to you"
+                .to_string(),
+        ));
+    }
     // Acknowledging moves a delivery to a terminal state: on a request only
     // the person answers, that would take it out of the person's inbox, so
     // it is the person's to do.

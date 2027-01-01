@@ -906,3 +906,71 @@ async fn ask_and_submit_result_reject_the_same_document_the_same_way() -> anyhow
     server.stop().await;
     Ok(())
 }
+
+/// The session claim narrows `submitResult` (`Task-Orchestration-SDK.md`
+/// §"submitResult"): a token minted for one session's launch writes that
+/// session's result and no other session's of the same task, which keeps its
+/// own result. The Manager's token, which names no session, still writes any.
+#[tokio::test]
+async fn a_token_naming_a_session_submits_only_that_sessions_result() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path(), |_| {}).await?;
+    let http = Client::new();
+    let task_id = create_task(&server, &temp.path().join("workspace")).await?;
+    let manager = server.mint_sdk_token(&task_id);
+
+    let mut children = Vec::new();
+    for prompt in ["the first part", "the second part"] {
+        let child = spawn_sub_session(
+            &http,
+            &server,
+            &manager,
+            &task_id,
+            json!({ "role": "research", "prompt": prompt }),
+        )
+        .await?;
+        let id = child["id"].as_str().expect("sub-session id").to_string();
+        server.mark_running(&id).await;
+        children.push(id);
+    }
+    let (own, other) = (&children[0], &children[1]);
+    let own_token = server
+        .sdk_issuer
+        .mint_session_launch_token(&task_id, None, own)
+        .expect("mint a session-launch token");
+
+    let (status, body) = submit_result(
+        &http,
+        &server,
+        &own_token,
+        other,
+        json!({ "claims": ["elsewhere"] }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let sessions = task_sessions(&http, &server, &task_id).await?;
+    assert_eq!(
+        session_by_id(&sessions, other)["result"],
+        Value::Null,
+        "the other session's result is untouched"
+    );
+
+    let answer = json!({ "claims": ["mine"] });
+    let (status, body) = submit_result(&http, &server, &own_token, own, answer.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let theirs = json!({ "claims": ["theirs"] });
+    let (status, body) = submit_result(&http, &server, &manager, other, theirs.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the Manager's token is unchanged: {body}"
+    );
+
+    let sessions = task_sessions(&http, &server, &task_id).await?;
+    assert_eq!(session_by_id(&sessions, own)["result"], answer);
+    assert_eq!(session_by_id(&sessions, other)["result"], theirs);
+
+    server.stop().await;
+    Ok(())
+}

@@ -56,6 +56,19 @@ view of the same history going forward.
   running session may not see changes made from outside it to files in your
   home, except in the workspace, the agent's own directories, the shared build
   caches and the paths named with `--mount-rw`; start a new session to see them.
+- **No session starts under a third-party grant.** A launch under
+  `AH_THIRD_PARTY_GRANT` or the `third-party-no-store` session trust class is
+  refused, and so is a launch that names `third_party_native_minimal_v1` or
+  `third_party_native_minimal_v2` in a flag, in `AH_SANDBOX_PROFILE`, in a
+  configuration setting or in the `sandbox.profile` of a REST request. The
+  refusal is `third_party_launch_refused` and names the profile. A REST server
+  under a third-party grant does not start. See
+  [Sandbox Profiles](specs/Sandbox-Profiles.md#third-party-grants-in-this-release).
+- **No provider credential broker.** `llm-api-proxy credential-broker-serve`
+  refuses to start, and `llm-api-proxy raw-tls-mitm-launch` refuses
+  `--credential-broker` and `--credential-broker-dir` in every session trust
+  class. The refusal is `credential_broker_refused`. The `llm-api-proxy-musl`
+  package carries only the `llm-api-proxy` binary.
 - **Linux packages have a new signing key.** An APT or DNF/YUM host set up
   with 0.6.19 or earlier does not trust it and stops receiving updates, with
   a signature warning or error. Run the install script once more: it sets up
@@ -76,6 +89,15 @@ view of the same history going forward.
   2026-12-31. The `cloud-jules` agent type is gone and `--cloud` is refused
   for Gemini. A configuration that still lists `cloud-jules` in
   `llm-proxy.direct-agents` keeps loading.
+- **The organization roles `viewer` and `billing_admin` only read.** On a
+  multi-tenant server a member with one of them can look at sessions, usage
+  and invoices, but starts and stops nothing, opens no live terminal, does not
+  connect over ACP and enrolls no machine; such a request answers `403` with a
+  sentence that says so. They still change their own preferences, notifications
+  and push subscriptions, and a `billing_admin` the subscription, the payment
+  methods and the extras. Give a member who starts sessions the role
+  `operator`. A single-user server is not affected. See
+  [Organizations and Teams](specs/Organizations-and-Teams.md#roles-that-only-read).
 - **`ah enroll` is now `ah login`**, also for an unattended host
   (`ah login --bootstrap-token-file`).
 - **`ah extras` is now `ah extensions`**, and the REST routes under
@@ -84,6 +106,14 @@ view of the same history going forward.
 - **`AH_INSECURE_TLS` is ignored.** For a server with an internal or
   self-signed certificate, set `ca_cert_file` to the path of the CA's PEM
   file under `[servers.<name>]` in your configuration.
+- **Some settings of a server stop its sandbox jobs and its `script` and
+  `workflow` operations.** While `AH_USER_CONFIG_LOCATION`,
+  `AH_CHAT_HISTORY_KEY_FILE` or `AH_RECORDINGS_DIR` is set for a server,
+  `XDG_CONFIG_HOME` has another value than `$HOME/.config`, or the host's
+  configuration sets `credentials.storage-path`, the server starts none of
+  them and names the setting. Unset the variable for the server and restart
+  it, or remove the setting. See
+  [Direct Sandbox Launch](specs/REST-Service/Direct-Sandbox-Launch.md).
 - **Telemetry export settings in a repository's `.agents/config.toml` are
   ignored.** Set them in your own configuration.
 - **`[sudo]` and `[sandbox.sudo]` in a workspace's or repository's
@@ -126,6 +156,24 @@ view of the same history going forward.
 - **Unsupported Linux sandbox settings are refused** with exit code 2, for
   example `debug = false` or `vm = false` under `[sandbox]`. Remove the
   setting; the session then runs without that restriction.
+- **Hidden and overlaid places need a sandbox mode that applies them.** A
+  launch with `--blacklist`, `--overlay`, `sandbox.blacklist-paths` or
+  `sandbox.overlay-paths` is refused with exit code 2 where its mode does not
+  apply them, whoever set them. The message names the setting, the entry and
+  the mode to use. On Linux, select the static mode: `mode = "static"` under
+  `[sandbox]`, `ah sandbox --mode static` or
+  `ah agent start --sandbox-mode static`. The dynamic mode is the default: with
+  one of the two settings in your configuration, a plain `ah sandbox` or
+  `ah agent start` no longer starts until you select the static mode or remove
+  the entry. The macOS sandbox, `ah agent start` on Windows and a guest refuse
+  both settings in either mode, and `ah sandbox` on Windows needs
+  `--fs-snapshots agentharborfs`. `ah task create` refuses the two flags for a
+  task sent to a server or given a `--schedule`. The server answers such a
+  task or session with 400, and it no longer branches, resumes or fires a
+  stored one. An orchestrated task, an operation of a task, an approved
+  connector call and a session on a cloud VM image are refused in either mode
+  when one of the two settings applies to them. See
+  [Sandbox](specs/CLI/sandbox.md).
 - **A repository's configuration only tightens the sandbox.** This concerns
   `.agents/config.toml` and `.agents/config.user.toml`. In a sandbox profile
   of yours they can no longer loosen a setting or change `extends`. They can
@@ -142,6 +190,19 @@ view of the same history going forward.
   administrator select one. To keep it from choosing, set `[sandbox] profile`
   in your own configuration file. See
   [Sandbox Profile Catalog](specs/Sandboxing/Sandbox-Profile-Catalog.md#resolution).
+- **A launch that would not get the secret shielding it asks for is refused.**
+  If your configuration, `AH_SECRET_SHIELD_MODE` or `--secret-shield` says
+  `strict`, no agent starts until you set it to `on` or `off`; the message names
+  the place. The same holds with shielding `on` where the agent runs without the
+  proxy that masks, for example with `--no-monitoring`, inside a captured
+  session, on another computer's server or an executor, for `ah ask`, for a cloud
+  session and for the resume of an archived one: set the mode to `off` to go on
+  without it. A `--shield-*` flag that would have no effect ends the
+  launch too, and a task or session request with `secretShielding` other than
+  `off` is answered `400`. Secret shielding is a help against accidental
+  disclosure. It doesn't cover every launch or every request, so don't rely on it
+  to keep a secret from a model provider. See
+  [Outbound Secret Shielding](specs/Outbound-Secret-Shielding.md#launches-that-are-refused).
 - **Cursor asks before it starts an MCP server.** To approve them all for a
   session, pass `--approve-mcps` to the agent after `--`.
 - **The server refuses requests from web pages of other origins** that change
@@ -184,9 +245,117 @@ view of the same history going forward.
   replace the admin token with `--admin-auth none`: every local user can then
   read the metrics. `serve-remote` can still serve the admin routes with a
   token on its TLS listener.
+- **The standalone `ah-rest-server` serves other machines only with a
+  credential**, as `ah server start` already does. With a `--bind` (or a
+  `bind_addr` in its `--config` file) other than a loopback address
+  (`127.0.0.0/8` or `::1`), for example `0.0.0.0`, `::` or a LAN address, a
+  single-user server needs an API key or a JWT secret and stops without one,
+  with an error that says
+  `refusing to bind unauthenticated REST server to non-loopback host`. Set
+  `AH_API_KEY` or `AH_JWT_SECRET` (an empty or blank value counts as unset),
+  add an `[auth.api_keys]` table to the `--config` file, or bind to
+  `127.0.0.1`. A multi-tenant server needs none of them for this. A server
+  with `[platform] local_identity_fixtures_enabled`, on which anyone can sign
+  up, serves loopback only.
+- **The mock server serves loopback only.** `mock_server --bind` takes a
+  loopback address.
+- **The standalone server's ACP gateway listens only with a login.** With
+  `[acp] enabled = true` the server needs one of its credentials, on loopback
+  and in a multi-tenant deployment too, and stops with
+  `refusing to start the ACP gateway without a login` without one. Set
+  `AH_API_KEY` or `AH_JWT_SECRET`, or add an `[auth.api_keys]` table. Over
+  stdio the gateway needs no login and opens no ACP socket.
+- **An empty key in `[auth.api_keys]` is refused.** The standalone server
+  refuses a `--config` file whose `[auth.api_keys]` table has an entry with an
+  empty key (or one of white space only), and names the file: an empty key is
+  no credential. Give the entry a key, or remove it.
+- **Canvas replay bundles built before this release are no longer served**, and
+  a bundle is now read only by the person who built it, while they may still
+  reach each of its sessions. Build them again under a new id, or with none
+  (`POST /api/v1/replay/canvas/build`): a bundle id is built only once, so the
+  id of an earlier bundle is refused.
+- **A server that serves several people starts their tasks on its own account
+  only when its administrator allows it.** That is a server in the
+  `multi_tenant` deployment mode, the default with a PostgreSQL database, or a
+  server whose `[auth.api_keys]` gives keys to people by name. Set
+  `run_tasks_of_other_people = true` under `[execution]` in the server's own
+  configuration file; no environment variable, user's file or repository can set
+  it. With it set, everyone who may start tasks there shares the account the
+  server runs as. A one-person server without `[auth.api_keys]`, and the per-user
+  daemon, are unchanged; a server that lists only its owner's own key in
+  `[auth.api_keys]` needs the setting too. The setting does not concern tasks
+  that run on executors.
+- **A session with a third-party Extension needs the local sandbox.** An
+  Extension is third-party when a repository's configuration or a path names
+  it, or when it is not installed as a known publisher signed it. Its session
+  runs in the local sandbox, with the network off except for the model and
+  Agent Harbor's own local services; on Linux, `--allow-dynamic-domains` still
+  lets you approve single hosts. A launch without a sandbox, in a dev
+  container or a VM, or on an enrolled executor is refused, and so is one
+  where the Extension declares an `http` or `sse` server or a prompt program.
+  `ah agent start` on your own machine also refuses it when only a role adds
+  the Extension, or when any other Extension of the session declares an `http`
+  or `sse` server. A task on a server that selects Extensions itself must name
+  the sandbox profile `local`, turn its network off (`allow-network = false`)
+  and work in a Git worktree of its own (`working_copy_mode` `git_worktree`);
+  there, an Extension named by a path, or an agent connected over ACP, is
+  refused in every case. The message says why and how to start without the
+  Extension. The Extensions built into Agent Harbor are not third-party.
+  Entries that earlier sessions with an Extension wrote to
+  `.codex/config.toml` and `.cursor/mcp.json` in a shared folder stay there;
+  remove those you no longer want.
+- **A server supports the sandbox profiles `local` and `disabled`.** A task,
+  session, sub-session, branch or resume that names another profile is refused,
+  and a schedule's run is rejected; the answer names the profile. The terminal
+  interface and the local daemon say so before they send a task to a server; for
+  `ah task` see the entry on remote hosts and servers. `GET /api/v1/runtimes`
+  lists the two.
+- **A sandbox setting that a run would not be given is refused, by name.** For
+  an agent launched over ACP, `POST /api/v1/sessions` answers `400` to
+  `blacklist-paths`, `overlay-paths`, `ro-paths`, `read-only-workspace`,
+  `mode = "static"`, a limiting `mmap-exec-policy` and an `mmap-exec-allowlist`,
+  and `POST /api/v1/tasks` to `mode = "static"`. A script or workflow operation
+  of a task, and a native task without an agent, support none of
+  `blacklist-paths`, `overlay-paths`, `ro-paths`, `rw-paths`,
+  `read-only-workspace` and `mode = "static"`. `ah acp` hands on no sandbox
+  settings to a server; a `session/new` whose `_meta.sandbox` sets anything
+  beside `profile` is refused.
+- **`ah ssh`, `ah winrm` and `ah task` refuse a sandbox profile on the command
+  line that the other computer would not get.** With a remote host or a
+  server, `--sandbox`, `--sandbox-profile` and `--sandbox-type` end with exit
+  code 2 before anything starts, and the message names the profile. For a
+  server, `ah task` also refuses the flags for single sandbox settings, such
+  as `--allow-network`; for a remote host such a flag is not refused and does
+  not reach it. `--sandbox none` and `--sandbox=disabled` ask for no sandbox,
+  as `--no-sandbox` does; a server still applies its own settings.
+  A sandbox set in your configuration or in an `AH_SANDBOX_*` variable is
+  neither sent nor refused for being left out.
+- **`ah task create` starts no task on this machine where a policy binds the
+  sandbox**: a pin on `[sandbox]` (other than `sandbox.sudo`) or
+  `[sandbox-profiles]` that an administrator, the user or an enrolled
+  workspace set, a system or managed file or a database layer that sets them,
+  a configuration source that can't be read or isn't valid, or a third-party
+  grant. The refusal is `sandbox_spec_handover_refused` and names the reason.
+  Start the agent directly (`ah claude`, `ah agent start`), or use
+  `--execution server`. Remote sessions (`ah ssh`, `ah task --remote`) and
+  `ah repo init` are refused in the same cases; for `ah repo init`, use
+  `--dry-run` or `--template`.
+- **`ah repo check` runs a project's `.devcontainer/ah-healthcheck` in the
+  project's running dev container**, through the Dev Containers CLI. Without
+  the CLI or the script it runs nothing and says what is missing. With `--host`
+  it needs neither and runs on this computer: the script or, if there is none,
+  the project's `just health` or `make health`.
+- **A session's live output is not followed from inside a sandbox.** For
+  example, `ah show-sandbox-execution` doesn't work inside a sandbox.
 
 ### Changed
 
+- **A sandboxed program on Linux cannot put input into a terminal**
+  (`TIOCSTI`) or control a virtual console (`TIOCLINUX`); the call fails with
+  `EPERM`. This holds in every sandbox, also with containers allowed and in a
+  bound branch view (`ah branch exec`, `ah branch enter`, `ah session run`),
+  where `setterm` on a Linux virtual console fails for the settings it makes
+  that way.
 - **A sandbox is not started while the registry's place is unclear.**
   `ah sandbox` and `ah agent start` refuse to start a sandbox, and the
   daemon refuses to read the credential registry, when
@@ -195,12 +364,23 @@ view of the same history going forward.
   `storage-path`. Write `storage-path`
   as an absolute path, or remove it to use the default place. See
   [Credentials Management](specs/Credentials-Management.md).
+- **Operations of sandboxed tasks do not start on a server whose settings
+  sign it in to a hub with a key file**: a `[servers.<name>]` entry with
+  `enroll = true` or `join_vault = true` and `api-key-file`, in any layer. Nor
+  do they start when the settings do not load. The reason names the settings
+  and their files. See
+  [Graph-Workflows.md](specs/Graph-Workflows.md#shared-operation-api).
 - **A voice endpoint recognises its hub by the hub link it is given.** The
   link says how the hub's certificate is checked (`#fp=` or `#public`), and
   an endpoint reaches its hub only that way; the pairing start is signed. An
   `ah voice endpoint` of an earlier version cannot pair with a hub of this
   version, and an endpoint paired before must be given the hub's new link
   once: its key and endpoint id stay. See [Voice Apps](specs/Voice-Apps.md).
+- **An agent's own session is not resumed in place in this release.**
+  `ah session resume --native` and `POST /api/v1/native-sessions/resume` are
+  refused, the route with `503`. Start a new session instead, for example with
+  `ah task create`. `ah session resume <SESSION_ID>` is not concerned. See
+  [Fleet Session Archive](specs/Fleet-Session-Archive.md#5-resume).
 - **A session placed on an enrolled executor is refused when its sandbox
   asks for a restriction that launch does not carry.** A task, session,
   sub-session, branch or continuation placed on an enrolled executor is
@@ -210,6 +390,16 @@ view of the same history going forward.
   `mmap-exec-allowlist` or a `profile` other than `disabled`. Remove the
   key, or run the task on a server that runs sessions itself. See
   [the REST API](specs/REST-Service/API.md).
+- **A task with hidden paths, read-only paths or a tool list starts no work
+  that would run without them.** In a task whose request sets
+  `sandbox.blacklist-paths`, `sandbox.ro-paths`,
+  `sandbox.read-only-workspace` or `allowedTools`, a sub-session, a graph node,
+  an operation, an ask, a branch by the task's token, a VM session launched for
+  the task and a session added to it are refused with `400`, naming the
+  setting; start the work as a task of its own that names it. A continuation
+  on an executor counts the limits of all sessions it comes from. A session
+  added to any task must work inside the task's workspace. See
+  [Task Orchestration SDK](specs/Task-Orchestration-SDK.md#a-task-with-limits-of-its-own).
 - **A launch that names no account starts on the configured default.**
   `ah agent start` and the other local launch paths now read
   `[credentials] default-accounts`. A launch that names no account starts
@@ -219,6 +409,20 @@ view of the same history going forward.
   before `--accounts-strategy`. If you set a default, launches may now
   start on a different account than before. See
   [Configuration](specs/Configuration.md).
+- **A launch is refused when it is given a folder that it also hides.**
+  `ah sandbox` and `ah agent start` do not start when `--mount-rw`,
+  `--mount-ro`, `--overlay` or the settings behind them name a folder that
+  `--blacklist` or `blacklist-paths` hides, or a data source the launch is not
+  granted, also through a link. Such a launch started before. Name a folder
+  below it, do not hide it, or grant the data source to `ah agent start` with
+  `--data-source`. See
+  [Local Sandboxing on Linux](specs/Sandboxing/Local-Sandboxing-on-Linux.md).
+- **A tool cache in a folder you hide stays hidden.** In static mode
+  `ah sandbox` and `ah agent start` no longer show a tool cache
+  (`CARGO_HOME`, `XDG_CACHE_HOME` and the like) that is or lies in a folder
+  that `--blacklist` or `blacklist-paths` hides. If a build needs the cache,
+  hide the folders beside it instead of the folder around it. See
+  [Local Sandboxing on Linux](specs/Sandboxing/Local-Sandboxing-on-Linux.md).
 - **Cursor CLI is started only when `cursor-agent` answers as Cursor CLI.**
   Before a launch, a sign-in, an ACP client or an ACP server starts
   `cursor-agent`, Agent Harbor asks the program for its version, with no
@@ -344,6 +548,42 @@ view of the same history going forward.
   plan that names any other setting is refused when it is submitted, and
   again when it is applied. See
   [specs/Extensions.md](specs/Extensions.md#the-setup-plan-and-its-operations).
+- **A session from a named starting point that leaves repositories of it out
+  is not started in this release.** The server refuses it with the code
+  `named-starting-point-leaves-repositories-out`. The message names each such
+  repository and why it would be left out. Use an account that every
+  repository of the starting point admits, or a starting point that holds only
+  the repositories the session may use. This release does not start, resume,
+  branch, continue or move a session of this kind that was created earlier
+  either, nor start a task from a snapshot of one; one that is running is not
+  stopped. Sessions that leave nothing out work as before.
+  See [Named Starting Points](specs/Named-Starting-Points.md#eligibility-at-admission-nsp5).
+- **A Linux sandbox is not given `/`**, also not through a link, with
+  `--mount-rw`, `--mount-ro`, `--overlay`, `--cwd` or the settings behind them.
+  The launch is refused and the message names the path. Give the folder that
+  the command needs.
+- **A link in `/tmp` that a Linux sandbox is given stays a link in the
+  sandbox's own `/tmp`.** It was a folder there before.
+- **The branch that Agent Harbor makes for a session in a sandbox runs no
+  `[branch]` hook from the repository's `.agents/config.toml` or
+  `.agents/config.user.toml`, or from an `.agents/workspace.toml` that is not at
+  its enrolled revision.** `ah agent start` prints a warning for each skipped
+  hook, a server writes it to the session's log, and `ah branch create --json`
+  lists it in `skipped_hooks`. Hooks from your own configuration file, from the
+  command line and from your administrator run as before.
+- **`ah agent fs branch enter` runs a command only on Linux.** On macOS and
+  every other platform it refuses with exit code 2 and starts nothing.
+- **When an ACP agent's session has a sandbox, its terminal commands run only
+  on Linux and only on this host.** Elsewhere the terminal is not created, and
+  the error the agent gets says why. A session that an ACP client opens with
+  `session/new` at `ah agent access-point` says at its start that its terminal
+  commands run without a sandbox.
+- **`ah agent start` refuses an `agy` launch with `--llm-api` when it can't set
+  up the capture proxy.** `agy` reaches that server only through the proxy. With
+  `--no-monitoring` the launch is refused as well; the message says to drop that
+  flag.
+- A token made for one session's launch submits only that session's result
+  (`POST /api/v1/sessions/{id}/result`).
 
 ### Added
 
@@ -385,6 +625,19 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
 
 ### Fixed
 
+- An agent launch that makes a working copy with the `agentharborfs-interpose`
+  provider is refused, however the provider was chosen: by `--fs-snapshots`, by
+  `AH_FS_SNAPSHOTS` or the `fs-snapshots` configuration key, or by a starting
+  point that is a snapshot of such a branch. This holds for `ah agent start`, for
+  tasks, for sessions of the REST API and for sessions of the ACP access point.
+  The message says what to use instead.
+  `ah branch exec <branch> -- ah <agent>` starts an agent in such a branch. On
+  macOS without FSKit, `--fs-snapshots agentharborfs` is refused for a launch in
+  the same way, and `auto` takes a Git worktree and says so. `ah sandbox`
+  on Linux and macOS, and an agent in a Linux or macOS guest, are refused on such
+  a branch when no mount shows it and the interpose library is missing. A guest
+  agent is also refused when its daemon starts agents through `sudo`. An executor
+  does not resume a session in the daemon's branch view.
 - A protected key and every table that holds one must have a value of their
   kind. A repository's or an unenrolled workspace's configuration file that gives
   another value there contributes nothing; of any other layer only that value is
@@ -409,3 +662,12 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
   line with every hidden character escaped, the interpreter that runs a hook's
   command string, and the folder. A hook of the user, an administrator or an
   Extension runs under the interpreter that the user or an administrator set.
+- The dashboard starts no program to build its list of agents. It lists each
+  installed agent with that agent's own default model, and with the models you
+  stored as defaults or in a draft, and offers no other model of it. A refresh
+  of the list replaces no model of an installed agent in a draft. An agent that
+  is installed but cannot start (a script whose interpreter is missing) is listed
+  too, and fails when it is launched. A Manager agent like that counts as
+  installed as well.
+- First-use onboarding finds the installed agents without starting them, so it
+  no longer shows their versions.

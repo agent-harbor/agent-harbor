@@ -140,8 +140,6 @@ async fn test_comprehensive_sandbox_config_preserved() {
         "vm": true,
         "allow-kvm": true,
         "rw-paths": ["/home/user/project"],
-        "overlay-paths": ["/usr/local"],
-        "blacklist-paths": ["/home/user/.ssh", "/home/user/.gnupg"],
         "tmpfs-size": "512m",
         "limits": {
             "pids-max": 2048,
@@ -406,9 +404,10 @@ async fn test_sandbox_config_resource_limits() {
     );
 }
 
-/// Verifies that sandbox config with path configurations works.
-///
-/// Tests sandbox configuration with various path lists.
+/// `session/new` starts its agent without the sandbox settings of the request,
+/// so a hidden or an overlaid place among them is refused in either mode,
+/// naming the setting, the entry and what applies it. Control: the same block
+/// with empty lists makes the session.
 #[tokio::test]
 #[serial(acp_socket)]
 async fn test_sandbox_config_path_lists() {
@@ -421,34 +420,50 @@ async fn test_sandbox_config_path_lists() {
             .expect("connect");
     initialize_connection(&mut socket).await;
 
-    // Create a session with path configurations
-    socket
-        .send(WsMessage::Text(
-            json!({
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "prompt": "Test path configs sandbox",
-                    "agent": "sonnet",
-                    "_meta": {
-                        "sandbox": {
-                            "rw-paths": ["/home/user/project", "/tmp/work"],
-                            "overlay-paths": ["/usr/local"],
-                            "blacklist-paths": ["/home/user/.ssh", "/home/user/.aws"]
+    let mut id = 1;
+    for key in ["blacklist-paths", "overlay-paths"] {
+        for (mode, entries, refused) in [
+            ("dynamic", json!(["/srv/place"]), true),
+            ("static", json!(["/srv/place"]), true),
+            ("static", json!([]), false),
+        ] {
+            id += 1;
+            let sandbox = json!({ "mode": mode, "rw-paths": ["/tmp/work"], key: entries });
+            socket
+                .send(WsMessage::Text(
+                    json!({
+                        "id": id,
+                        "method": "session/new",
+                        "params": {
+                            "prompt": "Test path configs sandbox",
+                            "agent": "sonnet",
+                            "_meta": { "sandbox": sandbox }
                         }
-                    }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("send session/new");
+            let answer = read_response(&mut socket, id).await;
+            if refused {
+                let error = answer["error"].to_string();
+                assert!(answer.get("result").is_none(), "{key} {mode}: {answer}");
+                for part in [
+                    format!("sandbox.{key} names"),
+                    "/srv/place".to_string(),
+                    "static mode of the Linux sandbox".to_string(),
+                ] {
+                    assert!(error.contains(&part), "{key} {mode}: {part:?}: {answer}");
                 }
-            })
-            .to_string(),
-        ))
-        .await
-        .expect("send session/new");
-
-    let created = read_response(&mut socket, 2).await;
-    assert_eq!(
-        created.pointer("/result/status").and_then(|v| v.as_str()),
-        Some("queued")
-    );
+            } else {
+                assert_eq!(
+                    answer.pointer("/result/status").and_then(|v| v.as_str()),
+                    Some("queued"),
+                    "{key} {mode}: {answer}"
+                );
+            }
+        }
+    }
 }
 
 /// Verifies that sandbox static mode configuration works.
@@ -477,8 +492,7 @@ async fn test_sandbox_config_static_mode() {
                     "agent": "sonnet",
                     "_meta": {
                         "sandbox": {
-                            "mode": "static",
-                            "blacklist-paths": ["/home/user/.ssh"]
+                            "mode": "static"
                         }
                     }
                 }

@@ -127,7 +127,7 @@ See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud
 | [Installation](/getting-started/installation)                                | Install via `install.agent-harbor.com`, APT, DNF, Arch, Alpine, Homebrew, NixOS, or from source             |
 | [Direct Launchers & Minimal-Impact Mode](/features/minimal-impact-mode)      | Use `ah claude`, `ah codex`, `ah agy`, `ah grok`, GUI launchers, empty starts, and `--detach`               |
 | [Sandboxing, Egress & Sudo Brokers](/features/sandboxing)                    | Configure `--sandbox-type`, `--allow-dynamic-domains`, and `--allowed-sudo-commands`                        |
-| [Outbound Secret Shielding](/features/secret-shielding)                      | Tokenize `.env` files, keys, and credentials before requests leave your machine                             |
+| [Outbound Secret Shielding](/features/secret-shielding)                      | Swap declared `.env` values, keys, and credentials for placeholders in requests; a help, not a guarantee    |
 | [Active Proxy & LLM Traffic Inspection](/features/active-proxy)              | Auto-correct commands, auto-fix lint issues in flight, prevent agent halts, and inspect LLM prompts & costs |
 | [CoW Branches & Time Travel](/features/time-travel)                          | Rewind and fork sessions at any point (including mid-turn) while restoring exact session and CoW disk state |
 | [Session Recording & Replay](/features/session-recording)                    | Record, compress, replay, and extract branch points from `.ahr` sessions                                    |
@@ -140,3 +140,5 @@ See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud
 | [Editor Support](/editor-support)                                            | Steer agents from **CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, and **JetBrains**                 |
 | [Using Agent Harbor from an AI Agent](/guides/agent-supervision)             | Supervise child agents programmatically via `IN_AGENT_SHELL`, `--detach`, and `ah session prompt`           |
 | [CLI Reference](/cli)                                                        | Complete reference for `ah` commands, subcommands, and global flags                                         |
+
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.

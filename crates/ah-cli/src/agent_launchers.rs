@@ -1004,13 +1004,11 @@ fn push_third_party_trust_class_flag(args: &mut Vec<String>) {
     }
 }
 
-/// The shield's value lists. Their variables hold the raw values to mask from the
-/// agent, so `ah` takes them out of its environment before anything of the agent
-/// starts ([`withhold_shield_values_from_the_environment`]) and keeps them here.
-static WITHHELD_SHIELD_VALUES: std::sync::Mutex<Vec<(String, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// The variables that hold what the shield must mask.
+/// The variables that hold what the shield must mask: the raw values, so `ah`
+/// takes them out of its environment before anything of the agent starts
+/// ([`withhold_shield_values_from_the_environment`]) and keeps them where a
+/// re-run of the launch gets them too
+/// (`ah_proc_contain::launch_secrets::withheld_shield_values`).
 pub(crate) const SHIELD_VALUE_VARS: [&str; 3] =
     ["AH_SHIELD_SECRET", "AH_SHIELD_FROM", "AH_SHIELD_ENV"];
 
@@ -1019,8 +1017,8 @@ pub(crate) const SHIELD_VALUE_VARS: [&str; 3] =
 /// is one, else the environment's. The proxy's launch flags read the values
 /// through this, so withholding them from the agent does not take them from
 /// the proxy.
-fn shield_values(var: &str) -> Option<String> {
-    let withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+pub(crate) fn shield_values(var: &str) -> Option<String> {
+    let withheld = ah_proc_contain::launch_secrets::withheld_shield_values();
     withheld
         .iter()
         .find(|(name, _)| name == var)
@@ -1051,7 +1049,7 @@ pub(crate) fn secret_shield_mode() -> Option<&'static str> {
 
 /// Keep `value` for the proxy's flags, out of this process's environment.
 pub(crate) fn withhold_shield_value(var: &str, value: String) {
-    let mut withheld = WITHHELD_SHIELD_VALUES.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut withheld = ah_proc_contain::launch_secrets::withheld_shield_values();
     withheld.retain(|(name, _)| name != var);
     withheld.push((var.to_string(), value));
 }
@@ -1789,7 +1787,12 @@ pub fn resolve_effective_secret_shielding(
     // consumed: load the merged config via config-core and read the typed view.
     // The provenance comes from the SAME load, so the consent gate below cannot
     // disagree with the merged document about which scope declared what.
-    let (layered, provenance) = match crate::config::load_config(repo_path, None, None) {
+    // The repository is the one around the launch's folder, as for its other
+    // settings and for the refusals (`crate::shield_refusal`).
+    let root =
+        crate::agent::start::AgentStartArgs::policy_floor_repo_root(repo_path.map(Path::new));
+    let root = root.as_deref().map(Path::to_string_lossy);
+    let (layered, provenance) = match crate::config::load_config(root.as_deref(), None, None) {
         Ok(result) => (
             result.config.secret_shielding().cloned(),
             Some(result.provenance),
@@ -4318,6 +4321,7 @@ impl AgentLaunch {
             }
             self.common.resolved_sandbox = Some(resolved);
         }
+        crate::shield_refusal::check_direct_launch(&self.common)?;
         // `ah session new --seed-from`: refused, and preflighted, before the
         // empty-start and server decisions below and before anything is
         // provisioned or detached, so a refusal writes and starts nothing.
@@ -4516,6 +4520,16 @@ impl AgentLaunch {
             !self.common.no_record,
         )
         .await?;
+
+        // A hidden or an overlaid place this launch's sandbox mode does not
+        // apply is refused HERE as well as when the sandbox is admitted: a
+        // detached launch would otherwise fail only in its child.
+        if let Some(resolved) = &self.common.resolved_sandbox {
+            crate::sandbox_selection::refuse_unapplied_path_lists(
+                resolved,
+                crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
+            )?;
+        }
 
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
@@ -9302,7 +9316,7 @@ mod tests {
         .unwrap();
         assert!(!String::from_utf8_lossy(&child.stdout).contains("a-value"));
         let (args, _secrets_file) = secret_shielding_launch_args();
-        WITHHELD_SHIELD_VALUES.lock().unwrap().clear();
+        ah_proc_contain::launch_secrets::withheld_shield_values().clear();
         assert_eq!(handed_shield_values(&args), vec!["a-value"], "{args:?}");
         assert!(!args.iter().any(|arg| arg.contains("a-value")), "{args:?}");
     }

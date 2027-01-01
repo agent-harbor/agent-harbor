@@ -3044,6 +3044,7 @@
     "setshortname",
     "setsid",
     "setsockopt",
+    "setterm",
     "setuid",
     "setval",
     "setxattr",

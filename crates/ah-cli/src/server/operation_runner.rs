@@ -43,7 +43,7 @@ use ah_executor_control_proto::{
     OperationExecutionRequest, OperationExitPayload, OperationOutcome, PullRpcError,
 };
 use ah_rest_server::operation_execution::{
-    Planned, RunIdentity, plan_remote, remote_outcome, sandbox_wrap, start_run,
+    Planned, RunIdentity, plan_remote, remote_outcome, sandbox_on_this_host, start_run,
 };
 use ah_rest_server::operation_registry::OperationsConfig;
 use tracing::{info, warn};
@@ -170,7 +170,7 @@ impl OperationRunner {
                 cwd.display()
             ));
         }
-        let sandbox = match request.sandbox.as_ref().map(sandbox_wrap).transpose() {
+        let sandbox = match sandbox_on_this_host(request.sandbox.as_ref()) {
             Ok(sandbox) => sandbox,
             Err(reason) => return not_started(reason),
         };
@@ -343,6 +343,54 @@ mod tests {
             .expect("answered");
         assert_eq!(later.outcome, OperationOutcome::Cancelled);
         assert!(!marker.exists(), "a cancelled session's program never runs");
+    }
+
+    /// An executor whose own places forbid it starts no operation, and says
+    /// which setting to change.
+    ///
+    /// Falsifying mutation: the runner wraps the program without asking
+    /// (`sandbox_on_this_host`).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn an_executor_refuses_for_its_own_places() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _profile = crate::test_env::TestUserProfile::enter_with_home();
+        for name in [
+            "XDG_CONFIG_HOME",
+            "AH_USER_CONFIG_LOCATION",
+            "AH_CHAT_HISTORY_KEY_FILE",
+            "AH_RECORDINGS_DIR",
+        ] {
+            std::env::remove_var(name);
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = runner(dir.path());
+        let marker = dir.path().join("ran");
+        let script = format!(
+            "touch {}\nprintf 1 > \"$AH_OPERATION_OUTPUT\"\n",
+            marker.display()
+        );
+        std::env::set_var("AH_CHAT_HISTORY_KEY_FILE", dir.path().join("key"));
+        let refused = runner
+            .execute(request(dir.path(), "s-refused", &script))
+            .await
+            .expect("answered");
+        let OperationOutcome::NotStarted { detail } = &refused.outcome else {
+            panic!("expected a refusal: {refused:?}");
+        };
+        assert!(
+            detail.starts_with("AH_CHAT_HISTORY_KEY_FILE is set"),
+            "{detail}"
+        );
+        assert!(!marker.exists(), "a refused program ran");
+
+        std::env::remove_var("AH_CHAT_HISTORY_KEY_FILE");
+        let ran = runner.execute(request(dir.path(), "s-runs", &script)).await.expect("answered");
+        assert!(
+            matches!(ran.outcome, OperationOutcome::Exited { .. }) && marker.exists(),
+            "control: {ran:?}"
+        );
     }
 
     /// A workflow command must be registered on THIS executor, at the pinned

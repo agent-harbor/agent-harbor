@@ -214,7 +214,10 @@ OVERRIDES (every launching command; applied over the profile under its
   launching command and is what the cross-command parity test drives.
 - `--resolved-sandbox-spec <PATH>` is hidden and internal: a parent process
   passes an already-resolved spec, the child reads and re-validates it and does
-  not resolve again, and it conflicts with every flag above
+  not resolve again, and it conflicts with every flag above. It is refused
+  (exit `2`, `sandbox_spec_handover_refused`) where a pin on the sandbox, an
+  administrator's sandbox configuration, a configuration source that can't
+  be read or isn't valid, or a third-party grant is in force
   ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)).
 - `--configured-paths` is hidden and internal: a program that fills
   `--mount-rw` and `--overlay` from a configuration or a task says so with it.
@@ -294,9 +297,12 @@ as `ah sandbox` documents them.
 - `--mount-rw <PATH>`:
   Bind-mount an additional host directory as writable inside the sandbox. May be specified multiple times. This is how a session keeps a directory of your home on purpose: name it before the launch (for example `--mount-rw ~/notes`), and its writes reach the host.
 - `--overlay <PATH>`:
-  Mount a path with copy-on-write overlay protection, preserving the host path while recording writes to a per-session temporary scratch directory. May be specified multiple times.
+  Mount a path with copy-on-write overlay protection, preserving the host path while recording writes to a per-session temporary scratch directory. May be specified multiple times. ☐ Proposed (pending the operator's review): applied as `--blacklist` is, below.
 - `--blacklist <PATH>`:
   Explicitly block/hide paths inside the sandbox view. Added to the platform-default blacklists (`~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, etc.).
+
+  ☐ Proposed (pending the operator's review): a launch whose sandbox does not apply a hidden or an overlaid place is refused before anything is made, with exit code `2` (`sandbox_keys_conflict`). The refusal names the setting (`sandbox.blacklist-paths` or `sandbox.overlay-paths`), its entries and the mode that applies them. Linux applies both lists in the static mode (`--mode static`, for an agent `--sandbox-mode static`) and neither in the dynamic mode. `ah sandbox` on Windows applies both in either mode with an AgentHarborFS provider (`--fs-snapshots agentharborfs`). The macOS sandbox, `ah agent start` on Windows and a guest apply neither. The rule holds for `ah sandbox`, `ah agent start`, the direct launchers and `ah task` on this machine, whichever source names the place: a flag, a profile or any configuration layer, an administrator's included. An empty list is no refusal, and a launch without a sandbox (`--no-sandbox`) is not refused. `ah task` with a server or `--schedule` refuses the two flags, since its request does not carry them, and so does the ACP route `session/new` for the two lists under `_meta.sandbox`.
+
 - `--tmpfs-size <SIZE>`:
   Size ceiling for isolated `/tmp` tmpfs mount (e.g., `256m`, `1G`, `2G`; `0` mounts no private `/tmp`). Defaults to half the resolved `memory-max`. `ah sandbox` and `ah agent start` (with the launchers built on it) both apply it.
 - `--branch <BRANCH_ID>`:

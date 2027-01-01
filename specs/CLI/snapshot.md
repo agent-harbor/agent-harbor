@@ -172,6 +172,21 @@ plus `branch_id`:
   `exec_path` is where the daemon keeps the branch's upper layer (or the
   source path, when the daemon reports no separate one).
 
+**Working copies of launches.** `ah agent start`, a task and a REST session make
+their working copy with this command and tell it so. The program they start is
+not bound to an interpose branch, so for a launch the command refuses the
+`agentharborfs-interpose` provider, whether `--fs-snapshots`, `AH_FS_SNAPSHOTS`
+or the `fs-snapshots` configuration key names it, and a `--from-snapshot` taken
+of an interpose branch. It refuses before a hook runs or anything is made, and
+says where the choice comes from. On macOS a launch's `agentharborfs` is FSKit;
+without FSKit it is refused, and `auto` takes a Git worktree and says so. A
+launch whose folder lies in the AgentHarborFS daemon's branch view is refused by
+the launcher. A session of the ACP access point follows the same rules, with the notice
+in the access point's log. An executor does not resume a session in the daemon's
+branch view. See
+[AgentHarborFS.md § Interpose Mode: Critical Requirements](../AgentHarborFS/AgentHarborFS.md#interpose-mode-critical-requirements),
+item 4.
+
 **Stacking with `ah sandbox` and `ah <agent>`.** `ah branch` composes with
 process isolation and agent launchers just as `ah agent branch` does — a branch
 (filesystem isolation) + a sandbox (process isolation) + the agent:

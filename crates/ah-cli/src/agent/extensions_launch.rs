@@ -1376,6 +1376,10 @@ pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
 /// | trusted             | unsigned                  | ThirdParty  |
 /// | trusted             | missing (—)               | FirstParty  |
 ///
+/// The launch asks `ah_extensions::third_party` first, for which an *installed*
+/// Extension with a missing or unreadable record is third-party. What is left for
+/// the last row is a built-in, which has no record because nobody installed it.
+///
 /// **Secure default for MISSING provenance.** A pre-existing / hand-placed Extension
 /// with no sidecar preserves the EX7 config-scope signal: it does *not*
 /// independently raise suspicion (so a trusted-scope hand-placed Extension stays

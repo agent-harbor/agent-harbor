@@ -1704,6 +1704,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         task_branch: None,
         branch_id: None,
         interpose: None,
+        skipped_hooks: Vec::new(),
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
@@ -3776,8 +3777,30 @@ async fn persist_task_contract(
     sub_sessions: serde_json::Value,
     workspace: Option<&ah_local_db::CatalogWorkspace>,
 ) -> anyhow::Result<ah_local_db::StoredContract> {
+    let fields = serde_json::json!({ "sub-sessions": sub_sessions });
+    persist_task_contract_of(db, task, fields, workspace).await
+}
+
+/// [`persist_task_contract`] of a contract with `fields`.
+async fn persist_task_contract_of(
+    db: &Database,
+    task: &str,
+    fields: serde_json::Value,
+    workspace: Option<&ah_local_db::CatalogWorkspace>,
+) -> anyhow::Result<ah_local_db::StoredContract> {
+    persist_task_contract_recording(db, task, fields, workspace, None).await
+}
+
+/// [`persist_task_contract_of`], recording `contraction`.
+async fn persist_task_contract_recording(
+    db: &Database,
+    task: &str,
+    fields: serde_json::Value,
+    workspace: Option<&ah_local_db::CatalogWorkspace>,
+    contraction: Option<Box<ah_rest_api_contract::ContractContraction>>,
+) -> anyhow::Result<ah_local_db::StoredContract> {
     let mut fields: ah_config_types::execution_profiles::ExecutionProfileBody =
-        serde_json::from_value(serde_json::json!({ "sub-sessions": sub_sessions }))?;
+        serde_json::from_value(fields)?;
     fields.workspace = workspace.map(|w| w.uid.clone());
     let sealed =
         ah_execution_profiles::admission::canonicalize(ah_rest_api_contract::ExecutionContract {
@@ -3794,7 +3817,7 @@ async fn persist_task_contract(
             grants: Default::default(),
             launch_slot: None,
             llm_policy: None,
-            contraction: None,
+            contraction,
             policy_revision: ah_execution_profiles::admission::policy_revision([]),
         })
         .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
@@ -4171,6 +4194,165 @@ async fn a_contract_whose_workspace_was_unenrolled_is_refused_at_dispatch() -> a
         message.contains("grant-revoked") && message.contains(&workspace.uid),
         "{message}"
     );
+    Ok(())
+}
+
+/// A session `status` of a task launched from the named starting point `trio`
+/// under a contract that leaves out `left_out`, as an earlier release stored
+/// it.
+async fn session_from_starting_point(
+    db: &Arc<Database>,
+    store: &Arc<DatabaseSessionStore>,
+    left_out: &[&str],
+    status: SessionStatus,
+) -> anyhow::Result<String> {
+    let task = TaskId(uuid::Uuid::new_v4().to_string());
+    let contraction: ah_rest_api_contract::ContractContraction =
+        serde_json::from_value(serde_json::json!({
+            "startingPoint": "trio",
+            "artifact": "sha256:artifact",
+            "cacheMode": "composable",
+            "remainingRepositories": ["alpha"],
+            "removedRepositories": left_out,
+        }))?;
+    persist_task_contract_recording(
+        db.as_ref(),
+        &task.0,
+        serde_json::json!({ "sub-sessions": {} }),
+        None,
+        Some(Box::new(contraction)),
+    )
+    .await?;
+    let tenant = TenantContext::default();
+    TaskStore::for_database(db.as_ref(), &tenant)
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "p".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let template = store.create_session(&make_request()).await?.pop().expect("template");
+    let mut internal = store.get_session(&template).await?.expect("template session");
+    internal.session.id = uuid::Uuid::new_v4().to_string();
+    internal.session.status = status;
+    let id = internal.session.id.clone();
+    let labels = internal.session.task.labels.clone();
+    store.insert_session(internal, Some(task.0), None).await?;
+    ah_local_db::TaskLaunchParamsStore::for_database(db.as_ref(), &tenant)
+        .insert(&launch_params_for(&id, "p", &labels))
+        .await?;
+    Ok(id)
+}
+
+/// A queued session whose contract leaves a repository out is
+/// refused by the real first launch before its workspace is prepared, and its
+/// record says why.
+///
+/// Negative control: the same launch under a contract that leaves nothing out
+/// passes the check and goes on to the preparation of its view, which this
+/// fixture (a contract without a workspace) cannot make.
+///
+/// Falsifying mutation: removing the check from `task_launch_context`.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_first_launch_that_leaves_repositories_out_is_refused() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+    let refused =
+        session_from_starting_point(&db, &store, &["gamma"], SessionStatus::Queued).await?;
+    let error = executor
+        .start_task(&refused)
+        .await
+        .expect_err("a session that leaves gamma out was launched");
+    assert!(
+        format!("{error:#}").contains("would leave out gamma"),
+        "the launch was not refused for what it leaves out: {error:#}"
+    );
+    assert!(executor.running_tasks.read().await.is_empty());
+    let events = store.get_session_events(&refused).await?;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Error(error)
+                if String::from_utf8_lossy(&error.message).contains("would leave out gamma")
+        )),
+        "the session's record does not say why: {events:?}"
+    );
+
+    let whole = session_from_starting_point(&db, &store, &[], SessionStatus::Queued).await?;
+    let error = executor
+        .start_task(&whole)
+        .await
+        .expect_err("the fixture's contract names no workspace to prepare a view from");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("but no workspace") && !error.contains("would leave out"),
+        "the full selection did not reach its preparation: {error}"
+    );
+    Ok(())
+}
+
+/// A session an earlier release admitted, which leaves a repository out,
+/// neither goes on after a pause nor starts again: the resume of a paused
+/// session is refused with its status unchanged, the reservation of a
+/// relaunch is refused before its recipe copies the workspace, and so are the
+/// arguments the relaunch itself is built from.
+///
+/// Negative control: a session that leaves nothing out is resumed and
+/// relaunched.
+///
+/// Falsifying mutations: removing the check from `resume_task`, from
+/// `reserve_resumed_task` or from `task_launch_context`.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_resume_or_relaunch_that_leaves_repositories_out_is_refused() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::new_for_fork(
+        AgentType::Gemini,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/.gemini/session.json".into(),
+    )
+    .with_resume_identifier("gemini-session-1");
+
+    let paused =
+        session_from_starting_point(&db, &store, &["gamma"], SessionStatus::Paused).await?;
+    let error = executor
+        .resume_task(&paused)
+        .await
+        .expect_err("a paused session that leaves gamma out was resumed");
+    assert!(
+        error.downcast_ref::<SessionControlRefused>().is_some()
+            && error.to_string().contains("would leave out gamma"),
+        "{error:#}"
+    );
+    let status = store.get_session(&paused).await?.expect("session").session.status;
+    assert_eq!(status, SessionStatus::Paused, "the refused resume moved it");
+    match executor.reserve_resumed_task(&paused).await {
+        Ok(_) => panic!("a relaunch that leaves gamma out was reserved"),
+        Err(error) => assert!(
+            error.to_string().contains("would leave out gamma"),
+            "{error:#}"
+        ),
+    }
+    match executor.resumed_launch_inputs(&paused, &config).await {
+        Ok(_) => panic!("a relaunch that leaves gamma out was given arguments"),
+        Err(error) => assert!(
+            format!("{error:#}").contains("would leave out gamma"),
+            "{error:#}"
+        ),
+    }
+
+    let whole = session_from_starting_point(&db, &store, &[], SessionStatus::Paused).await?;
+    executor.resumed_launch_inputs(&whole, &config).await?;
+    drop(executor.reserve_resumed_task(&whole).await?);
+    executor.resume_task(&whole).await?;
+    let status = store.get_session(&whole).await?.expect("session").session.status;
+    assert_eq!(status, SessionStatus::Running);
     Ok(())
 }
 
@@ -4823,6 +5005,7 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         mode: Some(ah_rest_api_contract::SandboxMode::Static),
         read_only_workspace: Some(true),
         allow_network: Some(false),
+        profile: Some("local".to_string()),
         blacklist_paths: vec!["/srv/traces".to_string()],
         ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
@@ -4848,6 +5031,11 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         args.iter().any(|arg| arg == "__enable_sandbox"),
         "the sandbox is on: {args:?}"
     );
+    assert_eq!(
+        value_of("--sandbox-profile").as_deref(),
+        Some("local"),
+        "{args:?}"
+    );
     assert_eq!(value_of("--sandbox-mode").as_deref(), Some("static"));
     assert!(
         args.iter().any(|arg| arg == "--read-only-workspace"),
@@ -4864,6 +5052,186 @@ async fn a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list() -> anyhow::
         Some("/srv/traces/own"),
         "{args:?}"
     );
+    Ok(())
+}
+
+/// Every launch of a stored session, the first one and a relaunch, is refused
+/// when the session's sandbox hides or overlays a place the launch would not
+/// apply: a sandbox stored in the dynamic mode, and one copied to an agent
+/// launched over ACP. Control: the same sessions without the list.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_stored_path_list_the_launch_does_not_apply_is_refused() -> anyhow::Result<()> {
+    use ah_rest_api_contract::SandboxMode::{Dynamic, Static};
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some("0199f1c2-0000-7000-8000-000000000003".to_string()),
+    );
+    let place = || vec!["/srv/place".to_string()];
+    for (mode, software) in [
+        (Dynamic, AgentSoftware::Claude),
+        (Static, AgentSoftware::Acp),
+    ] {
+        for (key, blacklist_paths, overlay_paths) in [
+            ("blacklist-paths", place(), Vec::new()),
+            ("overlay-paths", Vec::new(), place()),
+            ("", Vec::new(), Vec::new()),
+        ] {
+            let what = format!("{mode:?} {software:?} {key}");
+            let mut request = make_request();
+            request.sandbox = Some(SandboxConfig {
+                mode: Some(mode),
+                blacklist_paths,
+                overlay_paths,
+                ..SandboxConfig::default()
+            });
+            let id = store.create_session(&request).await?.pop().expect("session");
+            let mut stored = store.get_session(&id).await?.expect("stored session");
+            stored.session.agent.agent.software = software;
+            store.update_session(&id, &stored).await?;
+
+            let first = sandbox_extra_cli_args_for_session(&stored.session).map(drop);
+            let again = executor.resumed_launch_inputs(&id, &config).await.map(drop);
+            for (launch, outcome) in [("first", first), ("again", again)] {
+                let why = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+                let named = format!("sandbox.{key} names \"/srv/place\"");
+                assert_eq!(
+                    why.contains(&named),
+                    !key.is_empty(),
+                    "{what}, launched {launch}: {why:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A stored session is launched, resumed and relaunched only when it records
+/// every limit of its task, and never when its own sandbox cannot be read.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_without_a_limit_of_its_task_is_not_resumed() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let tenant = TenantContext::default();
+    let task = TaskId("limited-task".to_string());
+    let hiding = serde_json::json!({ "mode": "static", "blacklist-paths": ["/srv/hidden"] });
+    persist_task_contract_of(
+        db.as_ref(),
+        &task.0,
+        serde_json::json!({ "sandbox": hiding }),
+        None,
+    )
+    .await?;
+    TaskStore::for_database(db.as_ref(), &tenant)
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a task that hides a path".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let template = store.create_session(&make_request()).await?.pop().expect("template");
+    let template = store.get_session(&template).await?.expect("template session");
+    let insert = async |sandbox: Option<SandboxConfig>| -> anyhow::Result<Session> {
+        let mut internal = template.clone();
+        internal.session.id = uuid::Uuid::new_v4().to_string();
+        internal.session.sandbox = sandbox;
+        let session = internal.session.clone();
+        store.insert_session(internal, Some(task.0.clone()), None).await?;
+        Ok(session)
+    };
+    let limited = insert(Some(serde_json::from_value(hiding)?)).await?;
+    let without = insert(None).await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some("0199f1c2-0000-7000-8000-000000000003".to_string()),
+    );
+    let refusal = async |session: &Session| match executor
+        .resumed_launch_inputs(&session.id, &config)
+        .await
+    {
+        Ok(inputs) => format!("none, the session is resumed: {inputs:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    executor
+        .task_launch_context(&limited)
+        .await
+        .expect("a session that records the task's limit launches");
+    let reason = refusal(&without).await;
+    assert!(
+        reason.contains("sandbox.blacklist-paths") && reason.contains("limit of its task"),
+        "the refusal names the limit: {reason}"
+    );
+
+    sqlx::query("UPDATE sessions SET runtime_config = ? WHERE id = ?")
+        .bind(r#"{"sandbox":7}"#)
+        .bind(&limited.id)
+        .execute(db.pool())
+        .await?;
+    let reason = refusal(&limited).await;
+    assert!(
+        reason.contains("cannot be read"),
+        "the refusal says what cannot be read: {reason}"
+    );
+    Ok(())
+}
+
+/// Both launches of a session stored with a sandbox profile the server does not
+/// support, the first one and a relaunch, are refused by the profile's name.
+/// Controls: `local` is launched in a sandbox and `disabled` without one.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_stored_unsupported_sandbox_profile_is_refused_at_every_launch() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+        AgentType::ClaudeCode,
+        "/workspace/resumed".into(),
+        "/workspace/resumed/session.jsonl".into(),
+        Some("0199f1c2-0000-7000-8000-000000000005".to_string()),
+    );
+    for (name, flag) in [
+        ("default-tight", None),
+        ("vm", None),
+        ("local", Some("__enable_sandbox")),
+        ("disabled", Some("--no-sandbox")),
+    ] {
+        let mut request = make_request();
+        request.sandbox = Some(SandboxConfig {
+            profile: Some(name.to_string()),
+            ..SandboxConfig::default()
+        });
+        let id = store.create_session(&request).await?.pop().expect("session");
+        let stored = store.get_session(&id).await?.expect("stored session");
+        let first = sandbox_extra_cli_args_for_session(&stored.session);
+        let again = executor
+            .resumed_launch_inputs(&id, &config)
+            .await
+            .map(|inputs| inputs.extra_cli_args);
+        for (launch, outcome) in [("first", first), ("again", again)] {
+            let as_wanted = match (flag, &outcome) {
+                (Some(flag), Ok(args)) => args.iter().any(|arg| arg == flag),
+                (None, Err(error)) => format!("{error:#}")
+                    .contains(&format!("sandbox.profile {name:?} is not supported")),
+                _ => false,
+            };
+            assert!(
+                as_wanted,
+                "the profile {name}, launched {launch}: {outcome:?}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -5489,6 +5857,16 @@ fn extension_mcp_home() -> tempfile::TempDir {
              args = [\"true\"]\n\n[requires]\nmcp = true\n",
     )
     .expect("manifest");
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)
+    .expect("the record of a signed install");
     home
 }
 
@@ -5499,6 +5877,50 @@ fn extension_request(name: &str) -> CreateTaskRequest {
         ..ah_rest_api_contract::ExtensionsRequest::default()
     });
     request
+}
+
+/// The refusal of a deployment that serves several people without its
+/// administrator's setting, as the server builds it.
+fn several_people_refusal() -> String {
+    crate::hosted_placement::other_peoples_tasks_refusal(&crate::config::ServerConfig {
+        deployment_mode: crate::config::DeploymentMode::MultiTenant,
+        ..Default::default()
+    })
+    .expect("a multi-tenant server's own executor refuses without the setting")
+}
+
+/// On a server that serves several people, without its administrator's
+/// setting, a resume is refused before anything is reserved, and so is the
+/// relaunch.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_resumed_task_on_a_server_for_several_people_is_not_relaunched() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None)
+        .with_other_peoples_tasks_refusal(Some(several_people_refusal()));
+    let key = crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY;
+    let reserved = executor
+        .reserve_resumed_task("ses-resumed")
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+    assert!(
+        reserved.contains(key),
+        "a resume must be refused with the setting named: {reserved:?}"
+    );
+    let relaunched = executor
+        .launch_resumed_task("ses-resumed", &claude_relaunch_config())
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+    assert!(
+        relaunched.contains(key),
+        "a relaunch must be refused with the setting named: {relaunched:?}"
+    );
+    Ok(())
 }
 
 fn claude_relaunch_config() -> ah_core::AgentLaunchConfig {
@@ -5566,6 +5988,198 @@ async fn a_relaunch_after_a_park_keeps_the_extensions_mcp_servers() -> anyhow::R
         vec!["probe".to_string()]
     );
     let _ = std::fs::remove_dir_all(rest_child_socket_dir(&id));
+    Ok(())
+}
+
+/// An `AH_HOME` with the Extensions `plain` and `unsigned`; a known publisher
+/// signed the first only.
+fn home_with_an_unsigned_extension() -> anyhow::Result<tempfile::TempDir> {
+    let home = tempfile::tempdir()?;
+    for name in ["plain", "unsigned"] {
+        let dir = home.path().join("extensions").join(name);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                 [[skills]]\npath = \"SKILL.md\"\n"
+            ),
+        )?;
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n"))?;
+    }
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(home.path().join("extensions/plain"))
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&home.path().join("extensions/plain"))?;
+    ah_extensions::provenance::ExtensionProvenance::local_unsigned()
+        .write_to_store_dir(&home.path().join("extensions/unsigned"))?;
+    Ok(home)
+}
+
+/// Relaunch session `id` and answer whether it was refused over the third-party
+/// Extension `name`; any other failure is an error.
+async fn relaunch_is_refused(
+    executor: &TaskExecutor,
+    id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    // It starts in a Git worktree that was made for it.
+    let folder = tempfile::tempdir()?;
+    std::fs::write(folder.path().join(".git"), "gitdir: /r/.git/worktrees/w\n")?;
+    let mut config = claude_relaunch_config();
+    config.workspace_path = folder.path().to_path_buf();
+    let outcome = executor.resumed_launch_inputs(id, &config).await;
+    let _ = std::fs::remove_dir_all(rest_child_socket_dir(id));
+    match outcome {
+        Ok(_) => Ok(false),
+        Err(error) if format!("{error:#}").contains(&format!("[\"{name}\"] are third-party")) => {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A relaunch asks for third-party Extensions again: what was installed or
+/// configured may have changed since the session's first launch. One that asks
+/// for no network runs where the task's sandbox is the local one, by its name,
+/// and has the network off. Without the name the launcher may take another one.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_relaunch_with_a_third_party_extension_is_refused() -> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let sandbox = |allow_network, profile: Option<&str>| {
+        Some(ah_rest_api_contract::SandboxConfig {
+            allow_network,
+            profile: profile.map(str::to_string),
+            ..Default::default()
+        })
+    };
+    let manifest = home.path().join("extensions/unsigned/extension.toml");
+    let offline = std::fs::read_to_string(&manifest)?;
+    let online = format!(
+        "{offline}\n[[mcp_servers]]\nname = \"s\"\ntype = \"http\"\n\
+         url = \"https://mcp.unsigned.example/mcp\"\n\n[requires]\nmcp = true\n"
+    );
+    for (name, sandbox, manifest_text, refused) in [
+        ("unsigned", None, &offline, true),
+        ("unsigned", sandbox(None, Some("local")), &offline, true),
+        (
+            "unsigned",
+            sandbox(Some(true), Some("local")),
+            &offline,
+            true,
+        ),
+        (
+            "unsigned",
+            sandbox(Some(false), Some("disabled")),
+            &offline,
+            true,
+        ),
+        ("unsigned", sandbox(Some(false), None), &offline, true),
+        (
+            "unsigned",
+            sandbox(Some(false), Some("local")),
+            &offline,
+            false,
+        ),
+        (
+            "unsigned",
+            sandbox(Some(false), Some("local")),
+            &online,
+            true,
+        ),
+        ("plain", None, &offline, false),
+    ] {
+        std::fs::write(&manifest, manifest_text)?;
+        let case = format!("{name}, {sandbox:?}, {manifest_text}");
+        let mut request = in_a_git_worktree(extension_request(name));
+        request.sandbox = sandbox;
+        let id = store.create_session(&request).await?.pop().expect("session");
+        assert_eq!(
+            relaunch_is_refused(&executor, &id, name).await?,
+            refused,
+            "{case}"
+        );
+        if name == "unsigned" && !refused {
+            use crate::third_party_extensions::network_is_off;
+            let mut session = store.get_session(&id).await?.expect("the session").session;
+            assert!(network_is_off(&session, None), "{case}");
+            session.agent.agent.software = AgentSoftware::Acp;
+            assert!(!network_is_off(&session, None), "an ACP agent, {case}");
+        }
+    }
+    Ok(())
+}
+
+/// A relaunch reuses the prompt the session was created with. A third-party
+/// Extension that only the session's role added to it ends the relaunch; one of
+/// the task's own set is the launcher's to limit. A session with a parent may
+/// have its prompt from there: an Extension in it that neither the configuration
+/// nor a request of the two names is third-party, since nobody knows whose it is.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_relaunch_with_a_roles_third_party_extension_in_its_prompt_is_refused()
+-> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    // (the Extension, whether it is of the task's set, the parent's request, ...)
+    for (name, of_the_task, parent, refused) in [
+        ("unsigned", false, None, true),
+        ("unsigned", true, None, false),
+        ("plain", false, None, false),
+        ("plain", false, Some(make_request()), true),
+        ("plain", true, Some(make_request()), true),
+        ("plain", false, Some(extension_request("plain")), false),
+    ] {
+        let mut request = make_request();
+        let case = format!(
+            "{name}, of the task: {of_the_task}, the parent's Extensions: {:?}",
+            parent.as_ref().map(|parent| parent.extensions.is_some())
+        );
+        if let Some(parent) = parent {
+            request.parent_session_id = store.create_session(&parent).await?.pop();
+        }
+        let id = store.create_session(&request).await?.pop().expect("session");
+        let version =
+            serde_json::json!({ "name": name, "version": "1.0.0", "content_hash": "blake3:0" });
+        let mut of_the_role = version.clone();
+        of_the_role["origin"] = "user".into();
+        let snapshot = serde_json::json!({
+            "format": ah_prompt_assembly::snapshot::PROMPT_SNAPSHOT_FORMAT,
+            "role": "implementation", "tier": "lite", "delivery": "append",
+            "system_text": "", "system_sha256": ah_prompt_assembly::sha256_hex(""),
+            "base_reference": "", "role_reference": "",
+            "extensions": [of_the_role],
+            "task_extensions": if of_the_task { vec![version] } else { Vec::new() },
+        });
+        ah_local_db::PromptSnapshotStore::for_database(&db)
+            .record(&ah_local_db::StoredPromptSnapshot {
+                session_id: id.clone(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                role: "implementation".to_string(),
+                system_sha256: ah_prompt_assembly::sha256_hex(""),
+                snapshot: snapshot.to_string(),
+                created_at: chrono::Utc::now().timestamp_millis(),
+            })
+            .await?;
+        assert_eq!(
+            relaunch_is_refused(&executor, &id, name).await?,
+            refused,
+            "{case}"
+        );
+    }
     Ok(())
 }
 
@@ -6171,7 +6785,7 @@ async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explic
 
     let unrequested = session_of(make_request()).await?;
     assert!(
-        sandbox_extra_cli_args_for_session(&unrequested.session).is_empty(),
+        sandbox_extra_cli_args_for_session(&unrequested.session)?.is_empty(),
         "no sandbox request selects nothing"
     );
     assert_ne!(session_sandbox_type(&unrequested.session), "unrestricted");
@@ -6184,7 +6798,7 @@ async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explic
     });
     let host = session_of(request).await?;
     assert_eq!(
-        sandbox_extra_cli_args_for_session(&host.session),
+        sandbox_extra_cli_args_for_session(&host.session)?,
         vec!["--no-sandbox".to_string()]
     );
     assert_eq!(session_sandbox_type(&host.session), "unrestricted");
@@ -6217,7 +6831,7 @@ async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::
     let session_id = session_store.create_session(&request).await?.pop().unwrap();
     let session = session_store.get_session(&session_id).await?.expect("session should exist");
 
-    let args = sandbox_extra_cli_args_for_session(&session.session);
+    let args = sandbox_extra_cli_args_for_session(&session.session)?;
 
     assert_eq!(args.first().map(String::as_str), Some("__enable_sandbox"));
     assert!(
@@ -6302,6 +6916,7 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         read_only_workspace: Some(true),
         allow_network: Some(false),
         blacklist_paths: vec!["/srv/traces".to_string(), "/home/operator".to_string()],
+        overlay_paths: vec!["/srv/cache".to_string()],
         ro_paths: vec!["/srv/traces/own".to_string()],
         ..SandboxConfig::default()
     });
@@ -6310,7 +6925,7 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     let session = session_store.get_session(&session_id).await?.expect("session should exist");
     assert_eq!(session.session.allowed_tools.as_ref(), Some(&tools));
 
-    let mut args = sandbox_extra_cli_args_for_session(&session.session);
+    let mut args = sandbox_extra_cli_args_for_session(&session.session)?;
     args.extend(allowed_tools_cli_args(&session.session));
     assert_eq!(args.first().map(String::as_str), Some("__enable_sandbox"));
 
@@ -6340,6 +6955,10 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         claude.common.sandbox_overrides.mount_rw,
         vec![std::path::PathBuf::from("/srv/report")]
     );
+    assert_eq!(
+        claude.common.sandbox_overrides.overlay,
+        vec![std::path::PathBuf::from("/srv/cache")]
+    );
     assert!(claude.common.read_only_workspace);
     // Before they were emitted, a task's `blacklist-paths` was stored on the
     // session and hid nothing.
@@ -6365,6 +6984,81 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
     let plain = session_store.get_session(&plain).await?.expect("session should exist");
     assert!(allowed_tools_cli_args(&plain.session).is_empty());
+    Ok(())
+}
+
+/// A task that names the local sandbox runs in it, whatever profile the
+/// launcher's configuration or `AH_SANDBOX_PROFILE` selects, and with its
+/// network off if it said so: the flags of its launch are read by the real
+/// parser of `ah claude` and of `ah agent start` and resolved as a launch does.
+/// Control: the same task without the name runs in the selected profile.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_task_that_names_the_local_sandbox_gets_it() -> anyhow::Result<()> {
+    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+    use ah_config_types::sandbox_profiles::{ConfigLayerView, EffectiveConfig};
+
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let configured = |document| {
+        Arc::new(EffectiveConfig::new(vec![ConfigLayerView {
+            scope: ScopeRef::new("user", ConfigScopeTier::Configured),
+            origin: None,
+            document,
+        }]))
+    };
+    let disabled = || configured(serde_json::json!({ "sandbox": { "profile": "disabled" } }));
+    for (selected_by, config, variable) in [
+        ("the configuration", disabled(), None),
+        (
+            "the variable",
+            configured(serde_json::json!({})),
+            Some("disabled"),
+        ),
+        ("both", disabled(), Some("disabled")),
+    ] {
+        let _variable = match variable {
+            Some(profile) => EnvVarGuard::set("AH_SANDBOX_PROFILE", profile),
+            None => EnvVarGuard::remove("AH_SANDBOX_PROFILE"),
+        };
+        for (named, runs_in) in [(Some("local"), "local"), (None, "disabled")] {
+            let mut request = make_request();
+            request.sandbox = Some(SandboxConfig {
+                allow_network: Some(false),
+                profile: named.map(str::to_string),
+                ..SandboxConfig::default()
+            });
+            let id = store.create_session(&request).await?.pop().expect("a session");
+            let session = store.get_session(&id).await?.expect("the session").session;
+            let args = sandbox_extra_cli_args_for_session(&session)?;
+            for launcher in [&["claude"][..], &["agent", "start"][..]] {
+                let case = format!("{selected_by}, {named:?}, {launcher:?}: {args:?}");
+                let mut argv = vec!["ah".to_string()];
+                argv.extend(launcher.iter().copied().map(String::from));
+                argv.extend(args.iter().filter(|arg| *arg != "__enable_sandbox").cloned());
+                let mut start = match parse_ah_cli(argv)?.command {
+                    Some(ah_cli::Commands::Claude(claude)) => {
+                        claude.common.into_agent_start_args(AgentSoftware::Claude)?
+                    }
+                    Some(ah_cli::Commands::Agent { subcommand }) => match *subcommand {
+                        ah_cli::AgentCommands::Start(start) => *start,
+                        _ => panic!("another command: {case}"),
+                    },
+                    _ => panic!("another command: {case}"),
+                };
+                start.sandbox_config = Some(Arc::clone(&config));
+                let spec = start.resolve_sandbox_spec(&[])?.spec;
+                assert_eq!(spec.origin.profile.as_str(), runs_in, "{case}");
+                if named.is_some() {
+                    assert_eq!(
+                        spec.network,
+                        ah_domain_types::sandbox::NetworkPolicy::None,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -6823,7 +7517,7 @@ async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {
     let session_id = session_store.create_session(&request).await?.pop().unwrap();
     let session = session_store.get_session(&session_id).await?.expect("session should exist");
 
-    let args = sandbox_extra_cli_args_for_session(&session.session);
+    let args = sandbox_extra_cli_args_for_session(&session.session)?;
 
     assert_eq!(
         args.first().map(String::as_str),
@@ -18837,5 +19531,563 @@ async fn task_executor_manager_model_fallback_setting_becomes_the_claude_switch(
     }
     let bad = session_with(Some(serde_json::json!("no"))).await?;
     assert!(manager_model_fallback_env(&bad, true).is_err());
+    Ok(())
+}
+
+/// A completed session of a task of its own, created with `fields`.
+async fn completed_session_of_a_task(
+    db: &Arc<Database>,
+    store: &Arc<DatabaseSessionStore>,
+    fields: serde_json::Value,
+) -> anyhow::Result<String> {
+    let task = TaskId(uuid::Uuid::new_v4().to_string());
+    persist_task_contract_of(db.as_ref(), &task.0, fields, None).await?;
+    TaskStore::for_database(db.as_ref(), &TenantContext::default())
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a task".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    completed_session(db, store, Some(task.0), None, None).await
+}
+
+/// A completed session in `task` that records `sandbox` and continues
+/// `source`. Without a task and a sandbox it is stored as the registration of a
+/// continuation that ran on a person's machine stores one.
+async fn completed_session(
+    db: &Arc<Database>,
+    store: &Arc<DatabaseSessionStore>,
+    task: Option<String>,
+    sandbox: Option<SandboxConfig>,
+    source: Option<&str>,
+) -> anyhow::Result<String> {
+    let template = store.create_session(&make_request()).await?.pop().expect("template");
+    let mut internal = store.get_session(&template).await?.expect("template session");
+    internal.session.id = uuid::Uuid::new_v4().to_string();
+    internal.session.status = SessionStatus::Completed;
+    internal.session.sandbox = sandbox;
+    let id = internal.session.id.clone();
+    store.insert_session(internal, task, None).await?;
+    let linked = sqlx::query("UPDATE sessions SET continues_from = ? WHERE id = ?")
+        .bind(source)
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+    assert_eq!(linked.rows_affected(), 1, "the session is stored");
+    Ok(id)
+}
+
+/// A sandbox that hides one path.
+fn hiding_a_path() -> serde_json::Value {
+    serde_json::json!({ "mode": "static", "blacklist-paths": ["/srv/hidden"] })
+}
+
+/// Why `executor` does not let `session` run again.
+async fn relaunch_refusal(executor: &TaskExecutor, session: &str) -> String {
+    match executor.reserve_resumed_task(session).await {
+        Ok(_) => "none, the session may run again".to_string(),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// A session without a task is not resumed when a session it continues, the
+/// next one or one further back, belongs to a task with a limit.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_without_a_task_is_not_resumed_without_a_limit_behind_it() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let source = completed_session_of_a_task(&db, &store, limited).await?;
+    let continued = completed_session(&db, &store, None, None, Some(&source)).await?;
+    let again = completed_session(&db, &store, None, None, Some(&continued)).await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for session in [continued, again] {
+        let reason = relaunch_refusal(&executor, &session).await;
+        assert!(
+            reason.contains("sandbox.blacklist-paths") && reason.contains("limit of its task"),
+            "the limit behind the session is lost unsaid: {reason}"
+        );
+    }
+    Ok(())
+}
+
+/// A message to such a session is refused by the limit's name, and the session
+/// is what it was before: nothing was started.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_message_refused_for_a_limit_behind_a_session_leaves_its_status() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let source = completed_session_of_a_task(&db, &store, limited).await?;
+    let continued = completed_session(&db, &store, None, None, Some(&source)).await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let answer = crate::session_delivery::deliver_to_session(
+        store.clone(),
+        Some(Arc::new(executor)),
+        None,
+        &continued,
+        SessionStatus::Completed,
+        "go on",
+        ah_rest_api_contract::SessionDeliverer::Human,
+    )
+    .await;
+    let answer = match answer {
+        Ok(outcome) => format!("none, the message was taken: {outcome:?}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        answer.contains("sandbox.blacklist-paths"),
+        "the message is not refused by the limit's name: {answer}"
+    );
+    let status = store.get_session(&continued).await?.expect("the session").session.status;
+    assert_eq!(
+        status,
+        SessionStatus::Completed,
+        "the refused message moved the session: {answer}"
+    );
+    Ok(())
+}
+
+/// A session without a task that leaves repositories out by the session it
+/// continues is not resumed, as that one is not.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_without_a_task_is_not_resumed_when_its_source_leaves_repositories_out()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let leaving =
+        session_from_starting_point(&db, &store, &["gamma"], SessionStatus::Completed).await?;
+    let continued = completed_session(&db, &store, None, None, Some(&leaving)).await?;
+    let reason = relaunch_refusal(&executor, &continued).await;
+    assert!(
+        reason.contains("would leave out gamma"),
+        "what the source leaves out is lost unsaid: {reason}"
+    );
+
+    let whole = session_from_starting_point(&db, &store, &[], SessionStatus::Completed).await?;
+    let continued = completed_session(&db, &store, None, None, Some(&whole)).await?;
+    drop(executor.reserve_resumed_task(&continued).await?);
+    Ok(())
+}
+
+/// A session without a task that records the limit behind it is resumed.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_without_a_task_that_records_the_limit_behind_it_is_resumed() -> anyhow::Result<()>
+{
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let source = completed_session_of_a_task(&db, &store, limited).await?;
+    let sandbox = Some(serde_json::from_value(hiding_a_path())?);
+    let continued = completed_session(&db, &store, None, sandbox, Some(&source)).await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let reason = relaunch_refusal(&executor, &continued).await;
+    assert!(
+        reason.starts_with("none"),
+        "a session that records the limit is refused: {reason}"
+    );
+    Ok(())
+}
+
+/// Resumed as before: a session without a task that continues none, one that
+/// continues a session without limits, and one in a task of its own, which is
+/// judged by that task alone.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_session_without_a_limit_behind_it_or_in_a_task_of_its_own_is_resumed()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let limited = completed_session_of_a_task(&db, &store, limited).await?;
+    let plain = serde_json::json!({ "sub-sessions": {} });
+    let plain = completed_session_of_a_task(&db, &store, plain).await?;
+    let task = TaskId(uuid::Uuid::new_v4().to_string());
+    TaskStore::for_database(db.as_ref(), &TenantContext::default())
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a task without limits".to_string(),
+            workspace_path: Some("/repo".to_string()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for (what, task, source) in [
+        ("continues none", None, None),
+        ("continues one without limits", None, Some(&plain)),
+        ("is in a task of its own", Some(task.0), Some(&limited)),
+    ] {
+        let session =
+            completed_session(&db, &store, task, None, source.map(String::as_str)).await?;
+        let reason = relaunch_refusal(&executor, &session).await;
+        assert!(
+            reason.starts_with("none"),
+            "a session that {what} is refused: {reason}"
+        );
+    }
+    Ok(())
+}
+
+/// The executor reads the sessions behind one without a task through its
+/// admission database, as it reads contracts: its own login may not read which
+/// sessions were imported. Here only the admission database holds the source.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_executor_reads_what_a_session_continues_through_its_admission_database()
+-> anyhow::Result<()> {
+    let admission = Arc::new(Database::open_in_memory().await?);
+    let requests = Arc::new(DatabaseSessionStore::new(Arc::clone(&admission)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let source = completed_session_of_a_task(&admission, &requests, limited).await?;
+    let own = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&own)));
+    let continued = completed_session(&own, &store, None, None, Some(&source)).await?;
+    let executor = TaskExecutor::new(Arc::clone(&own), Arc::clone(&store), None)
+        .with_admission_database(admission);
+    let reason = relaunch_refusal(&executor, &continued).await;
+    assert!(
+        reason.contains("sandbox.blacklist-paths"),
+        "the source is not read through the admission database: {reason}"
+    );
+    Ok(())
+}
+
+/// A resume of, and a message to, a session that lacks a limit of its own task
+/// are refused by the limit's name. The session's status is what it was, the
+/// message is recorded as rejected and no agent was started.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_relaunch_refused_for_a_limit_of_its_task_leaves_the_session_as_it_was()
+-> anyhow::Result<()> {
+    use crate::error::ServerError;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let limited = serde_json::json!({ "sandbox": hiding_a_path() });
+    let session = completed_session_of_a_task(&db, &store, limited).await?;
+    let executor = Arc::new(TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None));
+    let status = async || -> anyhow::Result<SessionStatus> {
+        Ok(store.get_session(&session).await?.expect("the session").session.status)
+    };
+
+    let resumed = crate::session_delivery::resume_session_continuation(
+        store.clone(),
+        Some(executor.clone()),
+        &session,
+        SessionStatus::Completed,
+    )
+    .await;
+    assert!(
+        matches!(&resumed, Err(ServerError::Conflict(reason)) if reason.contains("sandbox.blacklist-paths")),
+        "the resume is not answered as a refusal: {resumed:?}"
+    );
+    assert_eq!(
+        status().await?,
+        SessionStatus::Completed,
+        "the refused resume moved the session"
+    );
+
+    let sent = crate::session_delivery::deliver_to_session(
+        store.clone(),
+        Some(executor.clone()),
+        None,
+        &session,
+        SessionStatus::Completed,
+        "go on",
+        ah_rest_api_contract::SessionDeliverer::Human,
+    )
+    .await;
+    assert!(
+        matches!(&sent, Err(ServerError::StructuredPromptUnavailable(reason)) if reason.contains("sandbox.blacklist-paths")),
+        "the message is not answered as a refusal: {sent:?}"
+    );
+    assert_eq!(
+        status().await?,
+        SessionStatus::Completed,
+        "the refused message moved the session"
+    );
+    let recorded: Vec<_> = store
+        .session_delivery_store(ah_local_db::DEFAULT_TENANT_ID)
+        .expect("the durable inbox")
+        .list_for_session(&session)
+        .await?
+        .into_iter()
+        .map(|operation| operation.state)
+        .collect();
+    assert_eq!(
+        recorded,
+        [ah_local_db::SessionDeliveryState::Rejected],
+        "the refused message is recorded otherwise"
+    );
+    assert!(
+        executor.running_tasks.read().await.is_empty(),
+        "an agent was started"
+    );
+    Ok(())
+}
+
+/// `request` for a session in a Git worktree of its own.
+fn in_a_git_worktree(mut request: CreateTaskRequest) -> CreateTaskRequest {
+    request.working_copy_mode = Some("git_worktree".to_string());
+    request
+}
+
+/// A request for the third-party Extension of [`home_with_an_unsigned_extension`],
+/// in the local sandbox with the network off, working on `folder`.
+fn limited_request(folder: &std::path::Path) -> CreateTaskRequest {
+    let mut request = in_a_git_worktree(extension_request("unsigned"));
+    request.workspace_path = Some(folder.to_string_lossy().into_owned());
+    request.sandbox = Some(ah_rest_api_contract::SandboxConfig {
+        allow_network: Some(false),
+        profile: Some("local".to_string()),
+        ..Default::default()
+    });
+    request
+}
+
+/// Put a session of `request` into a new task whose launch envelope is `envelope`.
+async fn session_under_an_envelope(
+    db: &Database,
+    store: &DatabaseSessionStore,
+    request: &CreateTaskRequest,
+    envelope: &serde_json::Value,
+) -> anyhow::Result<String> {
+    let tenant = TenantContext::default();
+    let tasks = TaskStore::for_database(db, &tenant);
+    let task = TaskId(uuid::Uuid::new_v4().to_string());
+    tasks
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: request.prompt.clone(),
+            workspace_path: request.workspace_path.clone(),
+            created_by_user_id: None,
+        })
+        .await?;
+    tasks.set_sub_session_launch(&task, envelope).await?;
+    let template = store.create_session(request).await?.pop().expect("a template");
+    let mut session = store.get_session(&template).await?.expect("the template");
+    session.session.id = uuid::Uuid::new_v4().to_string();
+    let id = session.session.id.clone();
+    let params = launch_params_for(&id, &request.prompt, &request.labels);
+    store.insert_session(session, Some(task.0), Some(params)).await?;
+    Ok(id)
+}
+
+/// A third-party Extension runs on a server only in a Git worktree of the
+/// session's own. In every other mode its files may lie in a folder that another
+/// session uses too, so the relaunch is refused, also where the task names no mode.
+/// A server that has started anew reads the mode from the stored session.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_relaunch_with_a_third_party_extension_needs_a_git_worktree() -> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    let folder = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for (mode, refused) in [
+        (Some("git_worktree"), false),
+        (Some("worktree"), false),
+        (Some("in_place"), true),
+        (Some("in-place"), true),
+        (Some("InPlace"), true),
+        (Some(""), true),
+        (None, true),
+        (Some("isolated"), true),
+        (Some("snapshot"), true),
+        (Some("overlay"), true),
+        (Some("cow_overlay"), true),
+        (Some("unknown"), true),
+    ] {
+        let mut request = limited_request(folder.path());
+        request.working_copy_mode = mode.map(str::to_string);
+        let id = store.create_session(&request).await?.pop().expect("a session");
+        let anew = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let anew = TaskExecutor::new(Arc::clone(&db), anew, None);
+        for (executor, server) in [(&executor, "the same server"), (&anew, "one started anew")] {
+            assert_eq!(
+                relaunch_is_refused(executor, &id, "unsigned").await?,
+                refused,
+                "the mode {mode:?}, {server}"
+            );
+        }
+        // One of a known publisher starts in every mode.
+        request.extensions = extension_request("plain").extensions;
+        let id = store.create_session(&request).await?.pop().expect("a session");
+        assert!(
+            !relaunch_is_refused(&executor, &id, "plain").await?,
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Give the Extension `unsigned` in `home` an MCP program: for Codex its entry is a
+/// file in the folder that the agent starts in.
+#[cfg(unix)]
+fn give_it_an_mcp_program(home: &std::path::Path) -> anyhow::Result<()> {
+    let manifest = home.join("extensions/unsigned/extension.toml");
+    let text = std::fs::read_to_string(&manifest)?;
+    std::fs::write(
+        &manifest,
+        format!(
+            "{text}\n[[mcp_servers]]\nname = \"s\"\ntype = \"stdio\"\ncommand = \"true\"\n\n\
+             [requires]\nmcp = true\n"
+        ),
+    )?;
+    Ok(())
+}
+
+/// The files of a woken session's Extensions go into the folder that its agent
+/// starts in, never into the one its record names: a launch that was cancelled
+/// before its worktree was made has left the shared folder there. A third-party
+/// one starts only in a Git worktree made for it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_woken_session_leaves_nothing_in_a_shared_folder() -> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    give_it_an_mcp_program(home.path())?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    let folders = tempfile::tempdir()?;
+    let at = |name: &str| folders.path().join(name);
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let status = std::process::Command::new("git").arg("-C").args(args).status()?;
+        anyhow::ensure!(status.success(), "git {args:?}");
+        Ok(())
+    };
+    let repo = at("repo").display().to_string();
+    std::fs::create_dir(&repo)?;
+    git(&[&repo, "init", "-q"])?;
+    git(&[
+        &repo,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.test",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "t",
+    ])?;
+    // The shared folder is a linked worktree itself, which people do too.
+    for name in ["shared", "own", "earlier", "later"] {
+        let folder = at(name).display().to_string();
+        git(&[&repo, "worktree", "add", "-q", "--detach", &folder])?;
+    }
+    std::fs::create_dir(at("plain"))?;
+    std::os::unix::fs::symlink(at("shared"), at("link"))?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for (case, status, recorded, starts_in, starts) in [
+        (
+            "cancelled before its launch",
+            SessionStatus::Cancelled,
+            "shared",
+            "own",
+            true,
+        ),
+        (
+            "ended after its launch",
+            SessionStatus::Stopped,
+            "earlier",
+            "later",
+            true,
+        ),
+        (
+            "in the recorded folder",
+            SessionStatus::Stopped,
+            "earlier",
+            "earlier",
+            false,
+        ),
+        (
+            "in it by another name",
+            SessionStatus::Cancelled,
+            "shared",
+            "link",
+            false,
+        ),
+        (
+            "in its task's folder",
+            SessionStatus::Stopped,
+            "earlier",
+            "shared",
+            false,
+        ),
+        (
+            "in no worktree",
+            SessionStatus::Cancelled,
+            "shared",
+            "plain",
+            false,
+        ),
+    ] {
+        let mut request = limited_request(&at("shared"));
+        request.agents[0].agent.software = AgentSoftware::Codex;
+        let envelope =
+            serde_json::json!({ "sandbox": true, "launcherFlags": ["--no-auto-update"] });
+        let id = session_under_an_envelope(&db, &store, &request, &envelope).await?;
+        let mut session = store.get_session(&id).await?.expect("the session");
+        session.session.status = status;
+        session.session.workspace.mount_path = at(recorded).display().to_string();
+        store.update_session(&id, &session).await?;
+        let config = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::Codex,
+            at(starts_in),
+            at(starts_in).join("rollout.jsonl"),
+            Some("0199f1c2-0000-7000-8000-000000000003".to_string()),
+        );
+        let outcome = executor.resumed_launch_inputs(&id, &config).await;
+        let _ = std::fs::remove_dir_all(rest_child_socket_dir(&id));
+        for name in ["shared", "earlier", "plain"] {
+            let entry = at(name).join(".codex/config.toml");
+            assert!(!entry.exists(), "{case}: a file in the folder {name:?}");
+        }
+        let error = outcome.err().map(|error| format!("{error:#}")).unwrap_or_default();
+        if starts {
+            assert_eq!(error, "", "{case}: refused");
+            let entry = at(starts_in).join(".codex/config.toml");
+            assert!(entry.exists(), "{case}: no file where the agent starts");
+        } else {
+            assert!(
+                error.contains("[\"unsigned\"] are third-party"),
+                "{case}: not refused: {error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Under an envelope that runs the agent elsewhere (`--cloud`) the sandbox of this
+/// computer limits nothing: the relaunch is refused. Under another it isn't.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_relaunch_in_the_cloud_with_a_third_party_extension_is_refused() -> anyhow::Result<()> {
+    let home = home_with_an_unsigned_extension()?;
+    let _home = EnvVarGuard::set("AH_HOME", home.path());
+    let folder = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    for (flag, refused) in [("--no-auto-update", false), ("--cloud", true)] {
+        let envelope = serde_json::json!({ "sandbox": true, "launcherFlags": [flag] });
+        let request = limited_request(folder.path());
+        let id = session_under_an_envelope(&db, &store, &request, &envelope).await?;
+        assert_eq!(
+            relaunch_is_refused(&executor, &id, "unsigned").await?,
+            refused,
+            "relaunched under {flag}"
+        );
+    }
     Ok(())
 }

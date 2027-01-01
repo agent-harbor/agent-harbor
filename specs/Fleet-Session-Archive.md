@@ -46,7 +46,7 @@ so the body is in the session that opened the PR.
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                                                                                          |
 | Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                                                                                            |
 | Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5                                                                                    |
-| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5                                                                                 |
+| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; built, not available in this release; see §5                                           |
 | Fleet backfill and periodic import                                     | ☐      | FSA8, in progress: the hourly import is built (paused since 2026-12-05); the backfill is open; see §3 "The backfill's reconciliation" |
 | Session properties in place of the `imported` marker                   | ✓      | FSA10, and FSA10b for the hosted backfill in `ah-migrate`; see §3 "Session properties"                                                |
 | Masked, audited and budgeted session search on a multi-tenant server   | ✓      | FSA11; see §4 "Access on a multi-tenant server"                                                                                       |
@@ -2170,7 +2170,10 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
     command printed, not launched, because `ah agent record` follows only
     Claude Code's and Codex's transcripts. `ah session resume --agent` takes
     only Claude Code and Codex.
-- **Native session in place:**
+- **Native session in place** (not available in this release: the route
+  answers `503` and `ah session resume --native` refuses, both saying to start
+  a new session instead, and nothing is recorded or placed; what follows is
+  for the release that offers it):
   `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>`,
   where `<agent>` is `claude-code` or `codex`. It resumes a native session
   that Agent Harbor never recorded, on the enrolled executor `e` whose

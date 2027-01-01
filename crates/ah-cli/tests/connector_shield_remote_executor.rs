@@ -80,7 +80,12 @@ const PAST_THE_CHECK: &str = "--non-interactive with no prompt";
 /// What the refusal says, whichever executor kind.
 const REFUSAL: &str = "declare shield_patterns";
 
-/// Install a read-only connector `name` declaring `patterns` into `store`. It
+/// This release's refusal of every launch under a third-party grant
+/// (`ah_config_types::third_party_launch`), decided before the policy floor.
+const RELEASE_REFUSAL: &str = "third_party_launch_refused: third_party_native_minimal_v1";
+
+/// Install a read-only connector `name` declaring `patterns` into `store`, as a
+/// signed one: an Extension without a publisher's signature ends these launches. It
 /// declares a skill and no MCP server, so nothing needs the Connector Tool
 /// Gateway.
 fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
@@ -106,6 +111,21 @@ fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
         format!("---\nname: {name}\n---\n# {name}\n"),
     )
     .expect("write the skill");
+    record_as_signed(&dir);
+}
+
+/// Record that a known publisher signed the Extension at `dir` as it is now.
+fn record_as_signed(dir: &Path) {
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(dir)
+    .expect("the record of a signed install");
 }
 
 /// Run `ah agent start --non-interactive --sandbox-profile <kind>
@@ -149,6 +169,12 @@ fn launch_with_grant(
         .current_dir(repo)
         .env("AH_HOME", home)
         .envs(user_profile::user_profile_env(&home.join("profile")))
+        // No managed configuration of the machine: a file that doesn't exist.
+        .env("AH_TEST_HARNESS", "1")
+        .env(
+            "AH_MANAGED_CONFIG",
+            home.with_file_name("no-managed-config").join("config.toml"),
+        )
         .args(args);
     for key in [
         "AH_API_BASE_URL",
@@ -251,6 +277,7 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
          inject_as = { env = \"LEDGER_API_KEY\" }\n",
     );
     fs::write(&manifest, text).expect("add the credential");
+    record_as_signed(&home.join("extensions").join("ledger-keyed"));
     install_connector(&home.join("extensions"), "ledger-plain", &[]);
 
     for kind in ["vm", "devcontainer"] {
@@ -258,8 +285,8 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
             let (ok, stderr) = launch_with_grant(&mut log, &home, &repo, kind, connector, true);
             assert!(!ok, "{kind} {connector}: the launch is refused");
             assert!(
-                stderr.contains("third_party_sandbox_profile_required"),
-                "{kind} {connector}: the policy floor refuses the selection:\n{stderr}"
+                stderr.contains(RELEASE_REFUSAL),
+                "{kind} {connector}: this release refuses the launch, naming the profile:\n{stderr}"
             );
             assert!(
                 !stderr.contains(PAST_THE_CHECK),
@@ -318,8 +345,8 @@ fn a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session() 
             launch_with_grant(&mut log, &home, &repo, kind, "quickbooks-accounting", true);
         assert!(!ok, "{kind}: the launch is refused");
         assert!(
-            stderr.contains("third_party_sandbox_profile_required"),
-            "{kind}: the policy floor refuses the selection:\n{stderr}"
+            stderr.contains(RELEASE_REFUSAL),
+            "{kind}: this release refuses the launch, naming the profile:\n{stderr}"
         );
         assert!(
             !stderr.contains(REFUSAL),
@@ -347,5 +374,77 @@ fn a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session() 
             stderr.contains("connector(s) [\"quickbooks-accounting\"] declare shield_patterns"),
             "{kind}: refused by the shield-pattern check:\n{stderr}"
         );
+    }
+}
+
+/// A devcontainer or VM can't limit the network of a session with a third-party
+/// Extension of any kind (`specs/Extensions.md` § "Network egress for
+/// third-party Extensions"), so the launch is refused before argument
+/// validation: for an install without a publisher's signature, and for one that
+/// the repository's own configuration enables, by the list or by its key. The
+/// same launches pass the check in the local sandbox, and so does one with the
+/// user's own Extension.
+#[test]
+fn a_remote_executor_launch_with_a_third_party_extension_is_refused() {
+    let mut log = TestLog::new("remote-executor-third-party-extension");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let store = home.join("extensions");
+    for name in ["own", "from-the-repo", "unsigned"] {
+        install_connector(&store, name, &[]);
+        fs::write(
+            store.join(name).join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                 [[skills]]\npath = \"SKILL.md\"\n"
+            ),
+        )
+        .expect("write a manifest without a policy");
+        record_as_signed(&store.join(name));
+    }
+    ah_extensions::provenance::ExtensionProvenance::local_unsigned()
+        .write_to_store_dir(&store.join("unsigned"))
+        .expect("record an unsigned install");
+
+    for (index, (config, with, third_party)) in [
+        ("", "own", None),
+        ("", "unsigned", Some("unsigned")),
+        (
+            "[extensions]\ndefault = [\"from-the-repo\"]\n",
+            "own",
+            Some("from-the-repo"),
+        ),
+        (
+            "[extensions.from-the-repo]\nenabled = true\n",
+            "own",
+            Some("from-the-repo"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = temp.path().join(format!("repo-{index}"));
+        fs::create_dir_all(repo.join(".agents")).expect("create the repository");
+        fs::write(repo.join(".agents/config.toml"), config)
+            .expect("write the repository's configuration");
+        for kind in ["vm", "devcontainer", "local"] {
+            let (ok, stderr) = launch(&mut log, &home, &repo, kind, with);
+            let case = format!("{kind}, {config:?}, --with {with}");
+            assert!(!ok, "{case}: no launch here starts an agent");
+            let refused = third_party.filter(|_| kind != "local");
+            if let Some(name) = refused {
+                assert!(
+                    stderr.contains(&format!("[\"{name}\"] are third-party")),
+                    "{case}:\n{stderr}"
+                );
+            } else {
+                assert!(!stderr.contains("are third-party"), "{case}:\n{stderr}");
+            }
+            assert_eq!(
+                stderr.contains(PAST_THE_CHECK),
+                refused.is_none(),
+                "{case}: only a launch that is not refused reaches argument validation:\n{stderr}"
+            );
+        }
     }
 }

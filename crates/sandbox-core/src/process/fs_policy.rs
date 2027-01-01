@@ -25,7 +25,7 @@
 //! Every step of the static-mode path fails closed: an error aborts the launch
 //! rather than running a partially isolated workload.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use nix::mount::{MsFlags, mount};
@@ -33,6 +33,7 @@ use sandbox_fs::mount_api;
 use sandbox_fs::policy::{self, PolicyInputs, WritePlan};
 use tracing::{debug, info, warn};
 
+use super::whole_tree::{open_grant, refuse_whole_tree};
 use super::{ChildEnv, ProcessManager};
 use crate::Result;
 use crate::error::Error;
@@ -108,6 +109,113 @@ pub(crate) fn top_level_under(dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     top
+}
+
+/// What stays visible when an empty mount covers a folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Kept {
+    /// Cloned before the folder is covered and attached again at their paths.
+    trees: Vec<PathBuf>,
+    /// Links that are made again, each with the place it leads to.
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+/// What of `carry` stays visible when `dir` is covered.
+///
+/// A name in `carry` that a link leads elsewhere is kept as a link. A clone of
+/// the place it leads to, attached under that name, would be a second view of
+/// that place without the covers that are laid on the first one afterwards.
+/// So a name counts by the place it leads to as well: one that lies elsewhere
+/// and leads below `dir` keeps that place.
+fn kept_below(dir: &Path, carry: &[PathBuf]) -> Kept {
+    let real_dir = resolved(dir);
+    let mut names = carry.to_vec();
+    for path in carry.iter().filter(|path| path.is_absolute()) {
+        let place = resolved(path);
+        if place != real_dir {
+            names.extend(place.strip_prefix(&real_dir).ok().map(|rest| dir.join(rest)));
+        }
+    }
+    let mut kept = Kept::default();
+    for name in top_level_under(dir, &names) {
+        if !name.exists() {
+            continue;
+        }
+        let real = resolved(&name);
+        let below = name.strip_prefix(dir).unwrap_or(Path::new(""));
+        if real == real_dir.join(below) {
+            kept.trees.push(name);
+            continue;
+        }
+        if let Ok(rest) = real.strip_prefix(&real_dir) {
+            // A link back to the covered folder itself keeps nothing of it.
+            if !rest.as_os_str().is_empty() {
+                kept.trees.push(dir.join(rest));
+            }
+        }
+        kept.links.push((name, real));
+    }
+    kept.trees = top_level_under(dir, &kept.trees);
+    kept
+}
+
+/// Open `target`, which [`kept_below`] found to lie in `dir` with no link below
+/// it. A link that was put there since is not followed to another place.
+fn open_kept(dir: &Path, target: &Path) -> Result<OwnedFd> {
+    let opened = open_grant(target, true)?;
+    let place = resolved(dir).join(target.strip_prefix(dir).unwrap_or(Path::new("")));
+    let found = mount_api::place_of(opened.as_fd()).map_err(|e| fs_err("look at a mount", e))?;
+    // The kernel names a file that was replaced below a mount this way.
+    let mut replaced = place.clone().into_os_string();
+    replaced.push(" (deleted)");
+    if found != place && found.as_os_str() != replaced {
+        return Err(Error::Execution(format!(
+            "the sandbox is not started: {} was replaced while it was set up",
+            target.display()
+        )));
+    }
+    Ok(opened)
+}
+
+/// The first of `hidden` that a link leads `path` into: `path` does not lie at
+/// or below it by its name, and the place it leads to does.
+///
+/// A cover carries such a place across (`kept_below`), which is right for a
+/// mount the launch was given by that name. An ephemeral overlay and a host
+/// mount that the AgentHarborFS overlay attaches again are no such grant: they
+/// stay hidden with the path.
+pub fn led_into<'a>(path: &Path, hidden: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    if hidden.is_empty() {
+        return None;
+    }
+    let place = resolved(path);
+    hidden
+        .iter()
+        .find(|hidden| !path.starts_with(hidden) && place.starts_with(resolved(hidden)))
+}
+
+/// What a launch hides from a path that nobody granted by its name.
+struct HiddenFromUngranted {
+    /// Hidden for what lies there.
+    places: Vec<PathBuf>,
+    /// Hidden only because the host view leaves them out.
+    host_view: Vec<PathBuf>,
+}
+
+impl HiddenFromUngranted {
+    /// The hidden path that a link leads `path` into ([`led_into`]).
+    ///
+    /// What the host view leaves out does not count for a path that lies in it
+    /// by its own name: such a tool cache is shown (`~/.cargo`, kept as a link
+    /// to another disk, with both outside the view).
+    fn led_into(&self, path: &Path) -> Option<&PathBuf> {
+        led_into(path, &self.places).or_else(|| {
+            if self.host_view.iter().any(|left_out| path.starts_with(left_out)) {
+                return None;
+            }
+            led_into(path, &self.host_view)
+        })
+    }
 }
 
 /// `path` with every symbolic link resolved when it exists, else as given.
@@ -228,7 +336,8 @@ impl ProcessManager {
     ///   the workload's `HOME` when it lies inside a root;
     /// - the user configuration files under the root (`$AH_HOME/config.toml`),
     ///   which [`Self::protect_agent_harbor_config`] then seals read-only as
-    ///   before.
+    ///   before. One that is a link stays a link: the file it leads to is
+    ///   sealed, the link itself is in the sandbox's own empty mount.
     ///
     /// Everything else in a root is the daemon's or the launcher's and is
     /// not the workload's to read: databases, keys, recordings, the
@@ -393,6 +502,12 @@ impl ProcessManager {
     /// The sandbox's own mounts, which must stay visible at their paths when
     /// something covers one of their ancestors.
     pub(super) fn sandbox_mount_targets(&self) -> Vec<PathBuf> {
+        self.mount_targets_beside(&[])
+    }
+
+    /// [`Self::sandbox_mount_targets`] without the host mounts that a link
+    /// leads into one of `ipc_dirs`, as into the paths the configuration hides.
+    fn mount_targets_beside(&self, ipc_dirs: &[PathBuf]) -> Vec<PathBuf> {
         let mut targets: Vec<PathBuf> = self
             .filesystem_config
             .as_ref()
@@ -413,10 +528,31 @@ impl ProcessManager {
                 (None, Some(wd)) => targets.push(PathBuf::from(wd)),
                 (None, None) => {}
             }
-            targets.extend(overlay.carried_host_paths.iter().map(PathBuf::from));
+            let hidden = self.hidden_from_ungranted(ipc_dirs);
+            targets.extend(
+                overlay
+                    .carried_host_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|path| hidden.led_into(path).is_none()),
+            );
         }
         targets.retain(|t| t.is_absolute());
         targets
+    }
+
+    /// What this launch hides: `ipc_dirs`, the paths its configuration hides in
+    /// every posture and, in static mode, the blacklist.
+    fn hidden_from_ungranted(&self, ipc_dirs: &[PathBuf]) -> HiddenFromUngranted {
+        let mut places = ipc_dirs.to_vec();
+        let host_view = self.launch_options.host_view_hidden.clone();
+        if let Some(fs) = &self.filesystem_config {
+            let hidden = fs.hidden_paths.iter().map(PathBuf::from);
+            places.extend(hidden.filter(|path| !host_view.contains(path)));
+            let blacklist = fs.blacklist_paths.iter().filter(|_| fs.static_mode);
+            places.extend(blacklist.map(PathBuf::from));
+        }
+        HiddenFromUngranted { places, host_view }
     }
 
     /// Build the write plan for this launch from the process and filesystem
@@ -442,6 +578,8 @@ impl ProcessManager {
         // layer is left out of the seal (§5.4.3, "A linked Git worktree").
         let released = home_layer.map(|layer| layer.released.as_slice()).unwrap_or_default();
         let xdg = xdg_runtime_dir.and_then(std::ffi::OsStr::to_str);
+        let session_runtime_dirs = policy::session_runtime_dirs(host_uid, xdg);
+        let hidden = self.hidden_from_ungranted(&policy::hidden_ipc_dirs(&session_runtime_dirs));
         let inputs = PolicyInputs {
             static_mode: fs.static_mode,
             working_dir: fs
@@ -455,6 +593,19 @@ impl ProcessManager {
                 .iter()
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
+                .filter(|overlay| {
+                    // A default tool cache can be a link (`~/.cargo` kept on
+                    // another disk).
+                    let hidden = hidden.led_into(overlay);
+                    if let Some(hidden) = hidden {
+                        warn!(
+                            overlay = %overlay.display(),
+                            hidden = %hidden.display(),
+                            "no overlay: a link leads it into a hidden path"
+                        );
+                    }
+                    hidden.is_none()
+                })
                 .collect(),
             readonly_paths: fs
                 .readonly_paths
@@ -464,7 +615,7 @@ impl ProcessManager {
                 .collect(),
             blacklist_paths: fs.blacklist_paths.iter().map(PathBuf::from).collect(),
             private_tmp: self.private_tmp_enabled(),
-            session_runtime_dirs: policy::session_runtime_dirs(host_uid, xdg),
+            session_runtime_dirs,
             preserved_ipc_paths: self
                 .config
                 .agentharborfs_interpose_runtime_dir
@@ -482,21 +633,31 @@ impl ProcessManager {
     }
 
     /// Clone every existing path in `carry` that lies under `dir`, and note
-    /// the links under it by which the launch was given a path. One that lies
-    /// in something carried is not noted: it is there, or its folder on the
-    /// host no longer holds it.
+    /// the links under it by which the launch was given a path
+    /// ([`kept_below`]). A path to write to was resolved when it was checked,
+    /// and its link leads there again, wherever the name leads by now. A link
+    /// that lies in something carried is not noted: it is there, or its folder
+    /// on the host no longer holds it.
     pub(super) fn clone_mounts_under(
         &self,
         dir: &Path,
         carry: &[PathBuf],
     ) -> Result<Vec<CarriedMount>> {
-        let mut carried = top_level_under(dir, carry)
+        let Kept {
+            trees,
+            links: found,
+        } = kept_below(dir, carry);
+        let mut carried = trees
             .into_iter()
-            .filter(|p| p.exists())
             .map(|target| {
                 let is_file = !target.is_dir();
-                let tree = mount_api::clone_tree(&target)
-                    .map_err(|e| fs_err("carry sandbox mount across a covering mount", e))?;
+                let tree =
+                    mount_api::clone_opened(open_kept(dir, &target)?.as_fd()).map_err(|e| {
+                        fs_err(
+                            &format!("carry {} across a covering mount", target.display()),
+                            e,
+                        )
+                    })?;
                 Ok(CarriedMount {
                     target,
                     is_file,
@@ -504,21 +665,31 @@ impl ProcessManager {
                 })
             })
             .collect::<Result<Vec<CarriedMount>>>()?;
-        for (name, real) in self.launch_options.granted_paths.links() {
-            if name != dir
-                && name.starts_with(dir)
-                && real.exists()
-                && !carried.iter().any(|other| name.starts_with(&other.target))
-            {
-                carried.push(CarriedMount {
-                    target: name.to_path_buf(),
-                    is_file: true,
-                    what: Carried::Link {
-                        real: real.to_path_buf(),
-                        covered: dir.to_path_buf(),
-                    },
-                });
+        let checked = self.launch_options.granted_paths.links();
+        let found: Vec<(&Path, &Path)> = found
+            .iter()
+            .map(|(name, real)| (name.as_path(), real.as_path()))
+            .filter(|(name, _)| !checked.iter().any(|(known, _)| known == name))
+            .collect();
+        let mut links: Vec<(&Path, &Path)> = checked
+            .into_iter()
+            .filter(|(name, real)| *name != dir && name.starts_with(dir) && real.exists())
+            .chain(found)
+            .collect();
+        // Outermost first: a link is not made below another one.
+        links.sort_by_key(|(name, _)| name.components().count());
+        for (name, real) in links {
+            if carried.iter().any(|other| name.starts_with(&other.target)) {
+                continue;
             }
+            carried.push(CarriedMount {
+                target: name.to_path_buf(),
+                is_file: true,
+                what: Carried::Link {
+                    real: real.to_path_buf(),
+                    covered: dir.to_path_buf(),
+                },
+            });
         }
         Ok(carried)
     }
@@ -711,6 +882,7 @@ impl ProcessManager {
         if plan.overlays.is_empty() {
             return Ok(Vec::new());
         }
+        refuse_whole_tree(&plan.overlays)?;
         if !self.private_tmp_enabled() {
             warn!("no private /tmp for overlay scratch space; overlay paths stay read-only");
             return Ok(Vec::new());
@@ -723,7 +895,15 @@ impl ProcessManager {
             .map_err(|e| fs_err("mount overlay scratch tmpfs", e))?;
         let mut mounted = Vec::new();
         for (index, overlay) in plan.overlays.iter().enumerate() {
-            match mount_api::mount_ephemeral_overlay(overlay, &scratch, index) {
+            let place = match open_grant(overlay, true) {
+                Ok(place) => place,
+                Err(refusal @ Error::Config(_)) => return Err(refusal),
+                Err(e) => {
+                    warn!(path = %overlay.display(), error = %e, "overlay not reachable; skipped");
+                    continue;
+                }
+            };
+            match mount_api::mount_ephemeral_overlay(place.as_fd(), overlay, &scratch, index) {
                 Ok(()) => {
                     debug!(path = %overlay.display(), "mounted ephemeral overlay");
                     mounted.push(overlay.clone());
@@ -827,7 +1007,7 @@ impl ProcessManager {
         plan: &WritePlan,
         mounted_overlays: &[PathBuf],
     ) -> Result<()> {
-        let mut carry = self.sandbox_mount_targets();
+        let mut carry = self.mount_targets_beside(&plan.hidden_ipc_dirs);
         carry.extend(mounted_overlays.iter().cloned());
         for path in &plan.hidden_paths {
             // A blacklisted path inside a sandbox mount is hidden normally; one
@@ -1080,16 +1260,17 @@ impl ProcessManager {
         Ok(())
     }
 
-    fn seal_tree(
+    pub(super) fn seal_tree(
         &self,
         plan: &WritePlan,
         mounted_overlays: &[PathBuf],
         private_areas: &[PathBuf],
     ) -> Result<()> {
         if plan.seal_root {
+            let writable = plan.writable_after_overlays(mounted_overlays, private_areas);
+            refuse_whole_tree(&writable)?;
             mount_api::set_readonly_recursive(Path::new("/"), true)
                 .map_err(|e| fs_err("seal the sandbox mount tree read-only", e))?;
-            let writable = plan.writable_after_overlays(mounted_overlays, private_areas);
             for writable in &writable {
                 // A pinned directory is re-opened through a descriptor
                 // verified to be the validated directory, so a path swapped
@@ -1098,17 +1279,28 @@ impl ProcessManager {
                     bind.bind_onto_itself(Some(true))?;
                     continue;
                 }
-                if !writable.exists() {
-                    debug!(path = %writable.display(), "writable area absent; nothing to re-open");
-                    continue;
-                }
+                // Opened here and not before the loop: an area below another
+                // one lies on the mount that the outer one has just got.
+                let area = match open_grant(writable, true) {
+                    Ok(area) => area,
+                    Err(refusal @ Error::Config(_)) => return Err(refusal),
+                    Err(e) => {
+                        debug!(path = %writable.display(), error = %e, "writable area absent; nothing to re-open");
+                        continue;
+                    }
+                };
                 // Mounts that arrived read-only and locked from an enclosing
                 // sandbox (a nested launcher's hidden state inside the
                 // workspace it hands on, §31.2) stay read-only; everything
                 // else in the area becomes writable.
-                let kept_read_only = mount_api::bind_onto_itself(writable)
-                    .and_then(|()| mount_api::reopen_writable(writable))
-                    .map_err(|e| fs_err("re-open a writable sandbox area", e))?;
+                let kept_read_only = mount_api::bind_opened(area.as_fd(), area.as_fd())
+                    .and_then(|mount| mount_api::reopen_writable(mount.as_fd()))
+                    .map_err(|e| {
+                        fs_err(
+                            &format!("re-open the writable area {}", writable.display()),
+                            e,
+                        )
+                    })?;
                 if !kept_read_only.is_empty() {
                     info!(
                         area = %writable.display(),
@@ -1129,7 +1321,7 @@ impl ProcessManager {
             let mut readonly_paths: Vec<PathBuf> =
                 plan.readonly_paths.iter().map(|path| resolved(path)).collect();
             readonly_paths.sort_by_key(|path| path.components().count());
-            // Each area as named (it is re-opened by that name) and resolved.
+            // Each area as named and resolved.
             let areas: Vec<(&PathBuf, PathBuf)> =
                 writable.iter().map(|area| (area, resolved(area))).collect();
             let holds = |area: &(&PathBuf, PathBuf), path: &Path| {
@@ -1143,13 +1335,15 @@ impl ProcessManager {
                     .and_then(|()| mount_api::set_readonly_recursive(path, true))
                     .map_err(|e| fs_err(&format!("seal {} read-only", path.display()), e))?;
                 debug!(path = %path.display(), "read-only path inside a writable area sealed");
-                // Inside by where the area really lies; re-opened by its name.
+                // Inside by where the area really lies, and re-opened there from
+                // a descriptor: a link put on that path since is not followed.
                 let inside = areas
                     .iter()
                     .filter(|(_, real)| real.starts_with(path) && real != path)
-                    .map(|(named, _)| *named);
+                    .map(|(_, real)| real);
                 for inner in inside {
-                    mount_api::reopen_writable(inner).map_err(|e| {
+                    let area = open_kept(path, inner)?;
+                    mount_api::reopen_writable(area.as_fd()).map_err(|e| {
                         fs_err("re-open a writable area inside a read-only path", e)
                     })?;
                 }
@@ -1296,6 +1490,266 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    /// The link by which the launch was given a path to write to is made again
+    /// to the place that was checked, though it leads elsewhere by the time its
+    /// folder is covered. Any other link is made again to where it leads.
+    /// Nothing but links is carried here, which needs no rights to mount.
+    ///
+    /// Falsifying mutation: leave out the filter of `found`, and chain `found`
+    /// before the checked links.
+    #[test]
+    fn a_covered_link_is_made_again_to_the_place_that_was_checked() {
+        use super::super::ProcessConfig;
+        use super::super::granted_paths::GrantedPaths;
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let [covered, checked, other] = ["covered", "checked", "other"].map(|name| base.join(name));
+        for dir in [&covered, &checked, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let (written, read) = (covered.join("written"), covered.join("read"));
+        symlink(&checked, &written).unwrap();
+        symlink(&other, &read).unwrap();
+        let manager = ProcessManager::with_config(ProcessConfig::default())
+            .with_granted_paths(GrantedPaths::resolve([written.clone()]));
+        std::fs::remove_file(&written).unwrap();
+        symlink(&other, &written).unwrap();
+
+        let carried = manager
+            .clone_mounts_under(&covered, &[written.clone(), read.clone()])
+            .expect("only links");
+        // The empty folder that a cover shows.
+        std::fs::rename(&covered, base.join("aside")).unwrap();
+        std::fs::create_dir(&covered).unwrap();
+        ProcessManager::reattach(carried).expect("the links are made again");
+
+        assert_eq!(std::fs::read_link(&written).unwrap(), checked, "as checked");
+        assert_eq!(std::fs::read_link(&read).unwrap(), other, "as found");
+    }
+
+    /// A granted link is not turned into a second view of the place it leads
+    /// to: it stays a link, and that place is cloned only where it lies in the
+    /// covered folder itself.
+    #[test]
+    fn a_granted_link_below_a_covered_folder_stays_a_link() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let (covered, elsewhere) = (base.join("covered"), base.join("elsewhere"));
+        for dir in [
+            covered.join("own/sub"),
+            covered.join("named"),
+            elsewhere.join("sub"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link = |name: &str, target: &Path| {
+            let link = covered.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let out = link("out", &elsewhere);
+        let inside = link("inside", &covered.join("own/sub"));
+        let back = link("back", &covered);
+        let around = base.join("around");
+        std::os::unix::fs::symlink(&covered, &around).unwrap();
+
+        // (granted, cloned, links). A folder covered under a link's name is
+        // no link below it.
+        let cases = [
+            (
+                vec![out.clone()],
+                vec![],
+                vec![(out.clone(), elsewhere.clone())],
+            ),
+            (
+                vec![out.join("sub")],
+                vec![],
+                vec![(out.join("sub"), elsewhere.join("sub"))],
+            ),
+            (
+                vec![
+                    inside.clone(),
+                    covered.join("named"),
+                    covered.join("missing"),
+                ],
+                vec![covered.join("named"), covered.join("own/sub")],
+                vec![(inside.clone(), covered.join("own/sub"))],
+            ),
+            // Not the covered folder itself: it would lie over its own cover.
+            (
+                vec![back.clone()],
+                vec![],
+                vec![(back.clone(), covered.clone())],
+            ),
+        ];
+        for (granted, trees, links) in cases {
+            let mut kept = kept_below(&covered, &granted);
+            kept.trees.sort();
+            assert_eq!(kept, Kept { trees, links }, "granted: {granted:?}");
+        }
+        assert_eq!(
+            kept_below(&around, &[around.join("named")]),
+            Kept {
+                trees: vec![around.join("named")],
+                links: Vec::new()
+            },
+        );
+        // A name elsewhere that leads into the covered folder keeps the place
+        // it leads to, and one that leads to the folder itself keeps nothing.
+        let into = base.join("into");
+        std::os::unix::fs::symlink(covered.join("own"), &into).unwrap();
+        assert_eq!(
+            kept_below(&covered, &[into.join("sub"), around.clone()]),
+            Kept {
+                trees: vec![covered.join("own/sub")],
+                links: Vec::new()
+            },
+        );
+
+        // What was found is opened, and not another place behind a new link.
+        open_kept(&covered, &covered.join("own/sub")).expect("as it was found");
+        std::fs::rename(covered.join("own"), base.join("moved")).unwrap();
+        link("own", &elsewhere);
+        let said = open_kept(&covered, &covered.join("own/sub")).expect_err("another place");
+        assert!(said.to_string().contains("was replaced"), "{said}");
+    }
+
+    /// What nobody granted does not come back through a link: an ephemeral
+    /// overlay (a default tool cache) and a host mount that the AgentHarborFS
+    /// overlay attaches again are left out when a link leads them, or the
+    /// hidden path itself, to a place at or below a hidden path. It holds for
+    /// a path hidden in every posture and for a blacklisted one. Controls: one
+    /// that a link leads beside the hidden path is kept, and so is everything
+    /// when nothing is hidden.
+    #[test]
+    fn an_overlay_or_a_host_mount_led_into_a_hidden_path_is_left_out() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let (hidden, beside, work) = (base.join("hidden"), base.join("beside"), base.join("work"));
+        for dir in [&hidden.join("cargo"), &beside.join("npm"), &work] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link = |name: &str, target: &Path| {
+            let link = base.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let into = link("into", &hidden.join("cargo"));
+        let onto = link("onto", &hidden);
+        let past = link("past", &beside.join("npm"));
+        let by_link = link("hidden-by-link", &hidden);
+        let text = |paths: &[&PathBuf]| -> Vec<String> {
+            paths.iter().map(|path| path.to_str().unwrap().to_string()).collect()
+        };
+        // (hidden, given, left)
+        let real = hidden.join("cargo");
+        let cases = [
+            (vec![], vec![&into, &onto, &past], vec![&into, &onto, &past]),
+            (vec![&hidden], vec![&into, &onto, &past], vec![&past]),
+            (vec![&by_link], vec![&into, &real, &past], vec![&past]),
+        ];
+        for (hidden, given, left) in cases {
+            for listed_in_every_posture in [true, false] {
+                let (hidden_paths, blacklist_paths) = if listed_in_every_posture {
+                    (text(&hidden), Vec::new())
+                } else {
+                    (Vec::new(), text(&hidden))
+                };
+                let manager = ProcessManager::with_config(super::super::ProcessConfig {
+                    command: vec!["true".to_string()],
+                    working_dir: Some(work.to_str().unwrap().to_string()),
+                    agentharborfs_overlay: Some(super::super::AgentHarborFsOverlayConfig {
+                        fuse_mount_path: "/srv/clone".to_string(),
+                        branch_view_path: "/srv/clone".to_string(),
+                        branch_id: None,
+                        bind_target: None,
+                        carried_host_paths: text(&given),
+                    }),
+                    ..super::super::ProcessConfig::default()
+                })
+                .with_filesystem_config(sandbox_fs::FilesystemConfig {
+                    static_mode: true,
+                    overlay_paths: text(&given),
+                    hidden_paths,
+                    blacklist_paths,
+                    ..sandbox_fs::FilesystemConfig::default()
+                });
+                let case = format!("{hidden:?}, in every posture: {listed_in_every_posture}");
+                let plan = manager.write_plan(1000, None, None).expect("a plan");
+                let left: Vec<PathBuf> = left.iter().map(|path| (*path).clone()).collect();
+                assert_eq!(plan.overlays, left, "overlays, hidden: {case}");
+                assert!(plan.skipped_overlays.is_empty(), "skipped, hidden: {case}");
+                let mut mounts = manager.sandbox_mount_targets();
+                assert_eq!(mounts.remove(0), work, "the working directory");
+                assert_eq!(mounts, left, "mounts, hidden: {case}");
+            }
+        }
+    }
+
+    /// The same for the host's IPC folders, `/run` and the session's runtime
+    /// folder, and the one exception: what only the host view leaves out does
+    /// not count for a cache that lies outside the view by its own name. A
+    /// folder that is hidden for what lies there still does.
+    #[test]
+    fn a_link_into_host_ipc_is_left_out_and_one_within_the_host_views_gaps_is_not() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let (home, disk, runtime) = (base.join("home"), base.join("disk"), base.join("runtime"));
+        for dir in [&home, &disk.join("cargo"), &runtime.join("cache")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link = |at: PathBuf, target: &Path| {
+            std::os::unix::fs::symlink(target, &at).unwrap();
+            at
+        };
+        let to_runtime = link(home.join("to-runtime"), &runtime.join("cache"));
+        let to_run = link(home.join("to-run"), Path::new("/run"));
+        let cargo = link(home.join(".cargo"), &disk.join("cargo"));
+        let outside = link(base.join("outside"), &disk.join("cargo"));
+        let given = [&to_runtime, &to_run, &cargo, &outside];
+        let text = |paths: &[&PathBuf]| -> Vec<String> {
+            paths.iter().map(|path| path.to_str().unwrap().to_string()).collect()
+        };
+        // (hidden in every posture, of these the host view's, blacklisted, left)
+        let cases = [
+            (vec![], vec![], vec![], vec![&cargo, &outside]),
+            (vec![&home, &disk], vec![&home, &disk], vec![], vec![&cargo]),
+            (vec![&home, &disk], vec![&home], vec![], vec![]),
+            (vec![&home], vec![&home], vec![&disk], vec![]),
+        ];
+        for (hidden, host_view, blacklist, left) in cases {
+            let case = format!("{hidden:?}, host view {host_view:?}, blacklist {blacklist:?}");
+            let manager = ProcessManager::with_config(super::super::ProcessConfig {
+                command: vec!["true".to_string()],
+                agentharborfs_overlay: Some(super::super::AgentHarborFsOverlayConfig {
+                    fuse_mount_path: "/srv/clone".to_string(),
+                    branch_view_path: "/srv/clone".to_string(),
+                    branch_id: None,
+                    bind_target: None,
+                    carried_host_paths: text(&given),
+                }),
+                ..super::super::ProcessConfig::default()
+            })
+            .with_filesystem_config(sandbox_fs::FilesystemConfig {
+                static_mode: true,
+                overlay_paths: text(&given),
+                hidden_paths: text(&hidden),
+                blacklist_paths: text(&blacklist),
+                ..sandbox_fs::FilesystemConfig::default()
+            })
+            .with_host_view_hidden(host_view.into_iter().cloned().collect());
+            let plan = manager.write_plan(1000, Some(runtime.as_os_str()), None).expect("a plan");
+            let left: std::collections::BTreeSet<PathBuf> =
+                left.iter().map(|path| (*path).clone()).collect();
+            let overlays = plan.overlays.iter().cloned().collect();
+            assert_eq!(left, overlays, "overlays, hidden: {case}");
+            let mounts = manager.mount_targets_beside(&plan.hidden_ipc_dirs);
+            assert_eq!(left, mounts.into_iter().collect(), "mounts, hidden: {case}");
+        }
     }
 
     /// Only the outermost sandbox mounts under a covered directory are cloned,

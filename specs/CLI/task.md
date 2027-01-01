@@ -293,7 +293,10 @@ When `--schedule` is provided, `ah task create` creates a **Scheduled Task** rec
 (POST `/api/v1/scheduled-tasks`) rather than launching a one-off task. All
 other `ah task` flags (prompt, agent, sandbox profile, workspace, fleet,
 delivery, etc.) carry over to the stored `task_spec` and are reused on each
-scheduled run.
+scheduled run. ☐ The stored task does not carry the sandbox yet. Until it does,
+an explicit sandbox selection or override is refused with exit code 2, as for
+any task that a server runs; beside `--no-sandbox` an override asks for nothing
+([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)).
 
 **SCHEDULING OPTIONS** (S.8 ships the underscored aliases first; the
 short forms are reserved for parity with the spec and will become
@@ -559,7 +562,7 @@ Behavior overview:
 
 - Local vs Remote: With a configured/provided `remote-server`, AH calls the server's REST API to create/manage the task. Otherwise, AH runs locally.
 - Third‑party clouds: Some agents can run on external clouds (e.g., OpenAI Cloud Codex, Antigravity Remote Agents). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
-- Sandbox/runtime: `ah task create` reduces the shared sandbox selection and override flags ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), `AH_SANDBOX_*` and the configuration to one spec before it creates anything, and hands that spec to each agent process it launches (`--resolved-sandbox-spec`, a file in the session directory; the agent does not resolve again). With no selection the spec is the built-in `local` profile (process sandbox using namespaces/seccomp on Linux or Seatbelt profiles on macOS); `--no-sandbox` (`disabled`, policy‑gated) runs the agents directly on the host. Local runs host the `local` and `disabled` kinds; another kind is refused before launch. A task routed to a server does not carry the spec yet. See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
+- Sandbox/runtime: `ah task create` reduces the shared sandbox selection and override flags ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), `AH_SANDBOX_*` and the configuration to one spec before it creates anything, and hands that spec to each agent process it launches (`--resolved-sandbox-spec`, a file in the session directory; the agent does not resolve again). Where a pin on the sandbox, an administrator's sandbox configuration, a configuration source that can't be read or isn't valid, or a third-party grant is in force, the agent would refuse that spec ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)): a task that would start on this machine is refused with exit code `2` before anything is created. Nothing else is started in its place: use `--execution server`, or start the agent directly (`ah claude`). With no selection the spec is the built-in `local` profile (process sandbox using namespaces/seccomp on Linux or Seatbelt profiles on macOS); `--no-sandbox` (`disabled`, policy‑gated) runs the agents directly on the host. Local runs host the `local` and `disabled` kinds; another kind is refused before launch. A task routed to a server does not carry the spec yet. See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - Target branch: `--target-branch` specifies the branch where agent results should be delivered/pushed (used with `--delivery branch` or `--delivery pr` modes).
 
 #### Preserved `agent-task` Behaviors

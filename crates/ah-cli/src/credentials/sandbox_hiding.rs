@@ -206,10 +206,10 @@ impl SandboxHiding {
     /// is given through a hidden one above it, and also one that is hidden
     /// itself, so none of them may be or lie in a hidden place. The exceptions
     /// are the parts of one home that `homes` says. A folder that contains
-    /// hidden places is fine: they are covered on top of it, and once more
-    /// under the name it is given by when that leads through a link, since the
-    /// sandbox can carry the folder to that name. The folder this process
-    /// works in counts like the workspace.
+    /// hidden places is fine: they are covered on top of it. They are named
+    /// under the name it is given by as well when that leads through a link;
+    /// the sandbox covers a place once, whatever names lead to it. The folder
+    /// this process works in counts like the workspace.
     fn paths_beside(
         &self,
         workspace: &Path,
@@ -337,8 +337,9 @@ pub(crate) fn hidden_login_paths(
     SandboxHiding::of_this_host()?.paths_beside(workspace, granted, &HomeGrants::Named(&named))
 }
 
-/// Whether the default tool cache `dir` gets no overlay in static mode, so
-/// that it stays hidden: a sandbox carries its overlays through what it hides.
+/// Whether the default tool cache `dir` gets no overlay in static mode, and is
+/// not shared in the default mode, so that it stays hidden: a sandbox carries
+/// its overlays and its mounts through what it hides.
 ///
 /// It is hidden when it is or lies in a hidden place, by its name or with its
 /// links resolved: a path of `hidden`, or one of the places every sandbox

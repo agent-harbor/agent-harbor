@@ -321,6 +321,40 @@ provider key and token the daemon inherited from whoever started it
 (`GITHUB_TOKEN`, `OPENAI_API_KEY`, …) is removed
 (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
 
+#### A task with limits of its own
+
+A task's **limits** are the hidden paths (`sandbox.blacklist-paths`), the
+read-only paths (`sandbox.ro-paths`, `sandbox.read-only-workspace`) and the
+tool allow-list (`allowedTools`) it was created with. Work that would run
+without one of them is refused with `400`, naming it, and stores no session:
+
+- a sub-session, a task-graph node (the node fails), an operation's session
+  (the operation fails), an `ask` and a branch started with the task's token
+  are refused in every task that has a limit, also in a task that starts no
+  agent itself (`ah exec`, `ah review`);
+- a session added with `POST /api/v1/sessions` and `task_id` is refused in such
+  a task. In every task it is refused when its `workspace_path` is outside the
+  task's workspace;
+- a VM or devcontainer session launched with `POST /api/v1/vm-sessions/launch`
+  and `task_id` is refused in such a task;
+- a continuation launched on an executor is refused when its source's task has
+  a limit, or the task of a session the source comes from. Those are the
+  sessions it continues and, above an imported one, every session the server
+  records it as descending from; one of these above an import that was deleted
+  is refused like a limit;
+- a person's branch, a launch, a resume and a relaunch run under what the
+  stored session records, and are refused when that lacks a limit the task was
+  created with. A stored session without a task, such as a registered
+  continuation or an imported session, is refused when what it records lacks a
+  limit of the task of a session it comes from, found as for a continuation. A
+  resume and a message to a dormant session are refused with `409`; the
+  session's status stays what it was, and the message is recorded as rejected.
+
+The limits are read from the task's execution contract, which outlives the
+task's sessions, and for new work also from every stored session of the task. A
+stored sandbox that cannot be read is refused like a limit. One check decides
+all of them (`ah-rest-server`, `task_limits`).
+
 #### The sub-session's execution contract
 
 ✓ (WA5) A task admitted under an [execution contract](Execution-Profiles.md#admission)
@@ -428,7 +462,10 @@ result. This distinction is load-bearing: see
 `submitResult` is **not** role-gated. It writes only the calling
 session's own record, so a prompt-injected implementer can lie about
 its own result — which it could already do in prose — but cannot
-touch another session's.
+touch another session's. A token whose [session claim](#authentication-and-scope)
+names a session submits that session's result only; for any other
+session of its task the answer is `403 Forbidden` (approval: pending).
+A token without the claim, such as the task Manager's, is unchanged.
 
 #### Reading a result
 
@@ -1015,9 +1052,11 @@ name as their parent), and the dispatch of a placed manager-harness session,
 whose token names that session. Every other token
 carries none: the one `POST /tasks/{id}/sdk-token` returns (an `ah exec`
 workflow loop runs in no session), and an operation execution's token. The
-claim grants nothing and widens no scope; a token without it, including every
-token minted before it existed, verifies exactly as before. Its one reader is
-[`POST /api/v1/ask`](#asking-a-model), which attributes a completed
+claim widens no scope; a token without it, including every token minted before
+it existed, verifies exactly as before. With it,
+[`submitResult`](#submitresult) writes only the claimed session's result
+(approval: pending).
+[`POST /api/v1/ask`](#asking-a-model) reads it to attribute a completed
 deep-research ask to the claimed session. Before doing so the server re-checks
 that the claimed session is a session of the token's `taskId` in the token's
 tenant (the signed claim is not trusted alone); when it is not, nothing is

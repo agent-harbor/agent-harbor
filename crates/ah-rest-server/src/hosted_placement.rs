@@ -76,6 +76,7 @@ use ah_local_db::{
     UpdateTaskParams,
 };
 use ah_rest_api_contract::{ExtensionsRequest, SessionEvent, SessionLogLevel, SessionStatus};
+use std::collections::BTreeSet;
 
 /// How a deployment runs a session that any path creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,48 @@ pub fn session_execution(config: &ServerConfig) -> SessionExecution {
 /// server runs.
 pub fn local_execution_allowed(config: &ServerConfig) -> bool {
     session_execution(config) == SessionExecution::Local
+}
+
+/// Whether this server serves several people: a multi-tenant deployment, or
+/// a single-user one whose `[auth.api_keys]` table gives keys to people by
+/// name (`ServerConfig::api_keys`), which exists to tell them apart. The
+/// server can't tell whether the names in that table are different people,
+/// so any name counts: a server that lists only its owner's own key there
+/// needs the administrator's setting too. The per-user daemon has no such
+/// table: its key, its named keys and the JWT secret it derives all
+/// authenticate its owner.
+pub fn serves_several_people(config: &ServerConfig) -> bool {
+    config.deployment_mode == DeploymentMode::MultiTenant
+        || config.api_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+}
+
+/// The key of the server's own configuration file with which its
+/// administrator lets this server's own executor run the tasks of a
+/// server that serves several people ([`other_peoples_tasks_refusal`]).
+pub const RUN_TASKS_OF_OTHER_PEOPLE_KEY: &str = "execution.run_tasks_of_other_people";
+
+/// Why this server starts no task on its own host, whether created,
+/// scheduled, forked or resumed: it serves several people
+/// ([`serves_several_people`]) and runs their sessions here, and its
+/// administrator has not set [`RUN_TASKS_OF_OTHER_PEOPLE_KEY`]. `None` when it
+/// may: a server with one person, one that runs no session here, or one whose
+/// administrator set the key. Every start passes this one decision: the
+/// executor's (`TaskExecutor::ensure_local_execution_allowed`), and the task
+/// handler's for the orchestrated engines, which it starts itself
+/// (`handlers::tasks::create_task_from_body`).
+pub fn other_peoples_tasks_refusal(config: &ServerConfig) -> Option<String> {
+    if !serves_several_people(config)
+        || session_execution(config) != SessionExecution::Local
+        || config.run_tasks_of_other_people
+    {
+        return None;
+    }
+    Some(format!(
+        "this server serves several people and starts no task on its own executor, because its \
+         administrator has not set {RUN_TASKS_OF_OTHER_PEOPLE_KEY} = true in the server's own \
+         configuration file: with it set, whoever may start tasks here shares the account this \
+         server runs as"
+    ))
 }
 
 /// Refuse to create a session a hosted deployment cannot run anywhere.
@@ -1041,21 +1084,35 @@ pub async fn place_session(
     record.task_id = task_id.clone();
     // The session's prompt, assembled now, from the request that creates it,
     // and recorded below in the transaction that places it.
-    let prompt = placement_prompt(
+    let placement = PromptPlacement {
+        session_id: &session_id,
+        session: &internal.session,
+        request: &request,
+        team: team.as_ref(),
+        task_id: task_id.as_deref(),
+        repo_id: record.repo_id,
+        workspace_uid,
+        extensions_request: extensions_request.as_ref(),
+    };
+    // A request that starts no agent has nothing to shield.
+    if matches!(
+        request,
+        PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ResumeAgent(_)
+    ) {
+        let scope = placement_scope(state, tenant, &placement).await?;
+        crate::shield_refusal::refuse_a_placement(state, &scope).await?;
+    }
+    let asked_about = refuse_third_party_extensions(
         state,
         tenant,
-        &PromptPlacement {
-            session_id: &session_id,
-            session: &internal.session,
-            request: &request,
-            team: team.as_ref(),
-            task_id: task_id.as_deref(),
-            repo_id: record.repo_id,
-            workspace_uid,
-            extensions_request: extensions_request.as_ref(),
-        },
+        &placement,
+        internal.extensions_request.as_ref(),
     )
     .await?;
+    let prompt = placement_prompt(state, tenant, &placement).await?;
+    if let Some(prompt) = &prompt {
+        refuse_third_party_prompt(state, tenant, &placement, prompt, asked_about.as_ref()).await?;
+    }
     if prompt.is_some() {
         require_prompt_snapshot_delivery(state, tenant, &executor_id)
             .await
@@ -1762,6 +1819,159 @@ struct PromptPlacement<'a> {
     extensions_request: Option<&'a ExtensionsRequest>,
 }
 
+/// Refuse to place an agent whose task, or a session it comes from, has a
+/// third-party Extension ([`crate::third_party_extensions`]): nothing in
+/// [`PullRpcRequest`] tells an executor to limit the session's network. `stored`
+/// is the request stored with the session itself. Of a session that comes from
+/// another it returns the names of its requests, for [`refuse_third_party_prompt`].
+///
+/// # Errors
+///
+/// `422 Unprocessable Entity` naming the Extensions, or saying why they can't
+/// be told. Nothing is placed then.
+async fn refuse_third_party_extensions(
+    state: &AppState,
+    tenant: &TenantContext,
+    placement: &PromptPlacement<'_>,
+    stored: Option<&crate::models::StoredExtensionsRequest>,
+) -> ServerResult<Option<BTreeSet<String>>> {
+    use crate::models::StoredExtensionsRequest;
+
+    if !matches!(
+        placement.request,
+        PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ResumeAgent(_)
+    ) {
+        return Ok(None);
+    }
+    let refused = |error| not_placed(placement.session_id, error);
+    let origins = crate::third_party_extensions::origins(placement.session);
+    let comes_from_another = !origins.is_empty();
+    let of_others = crate::third_party_extensions::stored_requests(
+        state.db.as_ref(),
+        tenant,
+        placement.task_id.map(str::to_string),
+        origins,
+    )
+    .await
+    .map_err(refused)?;
+    let placed_with = placement
+        .extensions_request
+        .cloned()
+        .map(|request| StoredExtensionsRequest::Request { request });
+    let own: Vec<&StoredExtensionsRequest> = stored.into_iter().chain(&placed_with).collect();
+    if of_others.is_empty() && own.is_empty() {
+        return Ok(comes_from_another.then(BTreeSet::new));
+    }
+    let configuration = crate::third_party_extensions::Configuration {
+        db: state.db.as_ref(),
+        scope: &placement_scope(state, tenant, placement).await?,
+        task: None,
+        entitlement: &crate::extensions_entitlement::platform_entitlement_source(&state.config),
+        // The executor's launch doesn't carry the sandbox's `allow-network`.
+        network_is_off: false,
+    };
+    let mut asked_about = configuration.refuse_launch(None, &of_others).await.map_err(refused)?;
+    // The server resolves these for the executor, so all of them have to be here.
+    for request in own {
+        asked_about.extend(configuration.refuse_stored(request).await.map_err(refused)?);
+    }
+    Ok(comes_from_another.then_some(asked_about))
+}
+
+/// Refuse to place an agent whose `prompt` has a third-party Extension, whoever
+/// enabled it.
+///
+/// # Errors
+///
+/// As [`refuse_third_party_extensions`].
+async fn refuse_third_party_prompt(
+    state: &AppState,
+    tenant: &TenantContext,
+    placement: &PromptPlacement<'_>,
+    prompt: &ah_local_db::StoredPromptSnapshot,
+    asked_about: Option<&BTreeSet<String>>,
+) -> ServerResult<()> {
+    let refused = |error| not_placed(placement.session_id, error);
+    let snapshot =
+        ah_prompt_assembly::PromptSnapshot::from_json(&prompt.snapshot).map_err(refused)?;
+    crate::third_party_extensions::Configuration {
+        db: state.db.as_ref(),
+        scope: &placement_scope(state, tenant, placement).await?,
+        task: None,
+        entitlement: &crate::extensions_entitlement::platform_entitlement_source(&state.config),
+        // The executor's launch doesn't carry the sandbox's `allow-network`.
+        network_is_off: false,
+    }
+    .refuse_prompt(&snapshot, true, asked_about)
+    .await
+    .map_err(refused)
+}
+
+fn not_placed(session_id: &str, error: anyhow::Error) -> ServerError {
+    match error.downcast::<ah_local_db::Error>() {
+        Ok(error) => ServerError::Database(error),
+        Err(error) => ServerError::UnprocessableEntity(format!(
+            "refusing to run session {session_id} on an executor: {error:#}"
+        )),
+    }
+}
+
+/// Which layers of the database apply to a session about to be placed, whose
+/// row is not there yet.
+pub(crate) async fn placement_config_scope(
+    state: &AppState,
+    tenant: &TenantContext,
+    team: Option<&TeamId>,
+    task_id: Option<&str>,
+    repo_id: Option<i64>,
+    workspace_uid: Option<String>,
+) -> ServerResult<ah_local_db::SessionConfigScope> {
+    let org_id = tenant.org_id().as_ref().to_string();
+    let workspace_uid = match (workspace_uid, task_id) {
+        (Some(uid), _) => Some(uid),
+        (None, Some(task_id)) => {
+            let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+            let uid =
+                ah_local_db::WorkspaceReferences::task_workspace_uid(tx.as_mut(), task_id).await?;
+            tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+            uid
+        }
+        (None, None) => None,
+    };
+    Ok(ah_local_db::SessionConfigScope {
+        org_id,
+        team_id: team.map(|team| team.as_str().to_string()),
+        workspace_uid,
+        repo_key: repo_id.map(|id| id.to_string()),
+    })
+}
+
+/// The configuration scope a session about to be placed will have.
+async fn placement_scope(
+    state: &AppState,
+    tenant: &TenantContext,
+    placement: &PromptPlacement<'_>,
+) -> ServerResult<ah_local_db::SessionConfigScope> {
+    let org_id = tenant.org_id().as_ref().to_string();
+    let workspace_uid = match (&placement.workspace_uid, placement.task_id) {
+        (Some(uid), _) => Some(uid.clone()),
+        (None, Some(task_id)) => {
+            let mut tx = state.db.begin_tenant_tx(&org_id).await?;
+            let uid =
+                ah_local_db::WorkspaceReferences::task_workspace_uid(tx.as_mut(), task_id).await?;
+            tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+            uid
+        }
+        (None, None) => None,
+    };
+    Ok(ah_local_db::SessionConfigScope {
+        org_id,
+        team_id: placement.team.map(|team| team.as_str().to_string()),
+        workspace_uid,
+        repo_key: placement.repo_id.map(|id| id.to_string()),
+    })
+}
+
 /// The prompt snapshot a session about to be placed is recorded with
 /// (`specs/Enabled-Practices.md` § "Prompt assembly": assembly happens once
 /// per session, at creation), or `None` when it gets none:
@@ -1803,24 +2013,7 @@ async fn placement_prompt(
         PullRpcRequest::ExecuteAgent { agent, .. }
             if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT =>
         {
-            let workspace_uid = match (&placement.workspace_uid, placement.task_id) {
-                (Some(uid), _) => Some(uid.clone()),
-                (None, Some(task_id)) => {
-                    let mut tx = state.db.begin_tenant_tx(&org_id).await?;
-                    let uid =
-                        ah_local_db::WorkspaceReferences::task_workspace_uid(tx.as_mut(), task_id)
-                            .await?;
-                    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
-                    uid
-                }
-                (None, None) => None,
-            };
-            let scope = ah_local_db::SessionConfigScope {
-                org_id: org_id.clone(),
-                team_id: placement.team.map(|team| team.as_str().to_string()),
-                workspace_uid,
-                repo_key: placement.repo_id.map(|id| id.to_string()),
-            };
+            let scope = placement_scope(state, tenant, placement).await?;
             let entitlement =
                 crate::extensions_entitlement::platform_entitlement_source(&state.config);
             crate::session_prompt::placement_prompt_snapshot(
@@ -1999,6 +2192,34 @@ async fn dispatched_credentials(
         .collect())
 }
 
+/// Refuse to dispatch placed session `session_id` when it leaves repositories
+/// of its starting point out
+/// ([`crate::admission::refuse_session_leaving_repositories_out`]).
+///
+/// Only while its placement is `assigned`: a dispatch of a `running` one,
+/// recovered after a restart ([`recover_jobs`]), attaches to an agent that is
+/// running already.
+async fn refuse_unstarted_leaving_repositories_out(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let placement = HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .get(session_id)
+        .await?;
+    if placement.is_some_and(|placement| placement.status == "assigned") {
+        // Not on `background_db`: its login signs no organization and has no
+        // grant on `execution_contracts`, so every session would be refused.
+        Box::pin(crate::admission::refuse_session_leaving_repositories_out(
+            state.db.as_ref(),
+            tenant,
+            session_id,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
 /// Dispatch a placed session to its executor through the durable command
 /// queue, and record the executor's result as the SESSION's outcome.
 ///
@@ -2017,7 +2238,12 @@ async fn execute_job(
         return None;
     }
     let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
-    let request = match dispatch_request(state, tenant, &job).await {
+    let prepared =
+        match refuse_unstarted_leaving_repositories_out(state, tenant, &job.session_id).await {
+            Ok(()) => dispatch_request(state, tenant, &job).await,
+            Err(refused) => Err(refused),
+        };
+    let request = match prepared {
         Ok(request) => request,
         Err(err) => {
             tracing::error!(session_id = %job.session_id, error = %err, "failed to prepare the hosted dispatch");
@@ -2998,6 +3224,285 @@ mod tests {
         }
     }
 
+    /// A session placed on an executor runs its agent without the proxy that
+    /// masks: it is refused while the organization's settings have secret
+    /// shielding on, before anything is written. A placed request that starts no
+    /// agent is not.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn place_session_refuses_an_agent_while_secret_shielding_is_on() {
+        const REFUSAL: &str = "nothing was started";
+        let state = mock_state().await;
+        let tenant = TenantContext::default();
+        let shield = ah_local_db::NewConfigFragment {
+            scope: ah_local_db::FragmentScope::Org,
+            scope_key: String::new(),
+            fragment_name: "shield".to_string(),
+            document: serde_json::json!({ "secret-shielding": { "mode": "on" } }),
+            enforced: Vec::new(),
+            updated_by: None,
+        };
+        let place = |request: serde_json::Value| {
+            let internal = session_with(None);
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .expect("a record");
+            let request = serde_json::from_value(request).expect("a request");
+            let placed = PlacedSession {
+                internal,
+                record,
+                launch_params: None,
+                task_id: None,
+                team: None,
+                executor_id: "byo-executor-a".to_string(),
+                request,
+                extensions_request: None,
+                workspace_uid: None,
+            };
+            let (state, tenant) = (&state, &tenant);
+            async move {
+                let result = place_session(state, tenant, placed).await;
+                result.err().map(|error| error.to_string()).unwrap_or_default()
+            }
+        };
+        let agent = PullRpcRequest::ExecuteAgent {
+            session_id: Some("placed".to_string()),
+            agent: "claude".to_string(),
+            prompt: Some("hi".to_string()),
+            cwd: None,
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            credential_reference: None,
+            credential_projection: None,
+            output_files: Vec::new(),
+            prompt_snapshot: None,
+            session_deadline_unix: None,
+        };
+        let agent = serde_json::to_value(agent).expect("encode");
+        let diff = PullRpcRequest::GetSessionDiff {
+            session_id: "placed".to_string(),
+        };
+        let diff = serde_json::to_value(diff).expect("encode");
+
+        let text = place(agent.clone()).await;
+        assert!(!text.contains(REFUSAL), "the control: {text}");
+        ah_local_db::ConfigFragmentsStore::new(state.db.pool())
+            .upsert_fragment(tenant.org_id().as_ref(), &shield)
+            .await
+            .expect("the organization's settings");
+        let text = place(agent).await;
+        assert!(text.contains(REFUSAL), "an agent: {text}");
+        let text = place(diff).await;
+        assert!(!text.contains(REFUSAL), "no agent: {text}");
+    }
+
+    /// An agent whose request, the session's own or the one it is placed with,
+    /// has a third-party Extension is not placed, and nothing is written. One that
+    /// this server doesn't have counts as such: it can't tell whose it is, and
+    /// says so.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn place_session_refuses_a_third_party_extension() {
+        use crate::models::StoredExtensionsRequest;
+        use ah_rest_api_contract::ExtensionsWithEntry;
+
+        let home = tempfile::tempdir().expect("a home");
+        for name in ["own", "unsigned"] {
+            let dir = home.path().join("extensions").join(name);
+            std::fs::create_dir_all(&dir).expect("the Extension's folder");
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                     [[skills]]\npath = \"SKILL.md\"\n"
+                ),
+            )
+            .expect("the manifest");
+            std::fs::write(dir.join("SKILL.md"), "a skill").expect("the skill");
+        }
+        ah_extensions::provenance::ExtensionProvenance::known_publisher(
+            ah_extensions::provenance::InstallSource::Marketplace,
+            "fixtures",
+            ah_extensions::load_extension(home.path().join("extensions/own"))
+                .expect("a fixture Extension")
+                .version_identity()
+                .to_string(),
+        )
+        .write_to_store_dir(&home.path().join("extensions/own"))
+        .expect("the record of a signed install");
+        ah_extensions::provenance::ExtensionProvenance::local_unsigned()
+            .write_to_store_dir(&home.path().join("extensions/unsigned"))
+            .expect("the record of the install");
+        let previous = std::env::var_os("AH_HOME");
+        std::env::set_var("AH_HOME", home.path());
+
+        let state = mock_state().await;
+        let tenant = TenantContext::default();
+        let mut outcomes = Vec::new();
+        for (name, stored) in [
+            ("unsigned", true),
+            ("unsigned", false),
+            ("own", false),
+            ("not-here", false),
+        ] {
+            let request = ExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name(name)],
+                ..ExtensionsRequest::default()
+            };
+            let mut internal = session_with(None);
+            internal.extensions_request =
+                StoredExtensionsRequest::from_task_request(Some(&request)).filter(|_| stored);
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .expect("a record");
+            let id = internal.session.id.clone();
+            let placed = place_session(
+                &state,
+                &tenant,
+                PlacedSession {
+                    internal,
+                    record,
+                    launch_params: None,
+                    task_id: None,
+                    team: None,
+                    executor_id: "byo-executor-a".to_string(),
+                    request: execute_agent_request(&id, "claude", "", "go", None, None, Vec::new()),
+                    extensions_request: (!stored).then_some(request),
+                    workspace_uid: None,
+                },
+            )
+            .await;
+            let written = state.session_store.get_session(&id).await.expect("read").is_some();
+            outcomes.push((name, stored, placed.err(), written));
+        }
+        match previous {
+            Some(home) => std::env::set_var("AH_HOME", home),
+            None => std::env::remove_var("AH_HOME"),
+        }
+
+        for (name, stored, error, written) in outcomes {
+            let case = format!("{name}, stored with the session: {stored}: {error:?}");
+            let said = match name {
+                "not-here" => {
+                    "{\"not-here\"} are not installed on this server, so it can't tell whose they \
+                     are, and they count as third-party. Install them on this server too, or start \
+                     a new task without them"
+                }
+                _ => "[\"unsigned\"] are third-party",
+            };
+            let refused = matches!(&error, Some(ServerError::UnprocessableEntity(text))
+                if text.contains(said));
+            assert_eq!(refused, name != "own", "{case}");
+            assert!(!(refused && written), "{case}: nothing is written");
+        }
+    }
+
+    /// The server assembles the prompt of a session it places, and runs the
+    /// prompt programs for it. One of a third-party Extension that the
+    /// organization enables doesn't run; one of another Extension does.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn placing_a_session_runs_no_prompt_program_of_a_third_party_extension() {
+        let home = tempfile::tempdir().expect("a home");
+        let ran = |name: &str| home.path().join(format!("{name}-ran"));
+        for name in ["own", "unsigned"] {
+            let dir = home.path().join("extensions").join(name);
+            std::fs::create_dir_all(&dir).expect("the Extension's folder");
+            std::fs::write(
+                dir.join("extension.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                     [[prompt_fragments]]\nid = \"p\"\ntarget = \"base\"\n\
+                     program = \"program.sh\"\n"
+                ),
+            )
+            .expect("the manifest");
+            std::fs::write(
+                dir.join("program.sh"),
+                format!("#!/bin/sh\n: > '{}'\necho text\n", ran(name).display()),
+            )
+            .expect("the program");
+        }
+        ah_extensions::provenance::ExtensionProvenance::known_publisher(
+            ah_extensions::provenance::InstallSource::Marketplace,
+            "fixtures",
+            ah_extensions::load_extension(home.path().join("extensions/own"))
+                .expect("a fixture Extension")
+                .version_identity()
+                .to_string(),
+        )
+        .write_to_store_dir(&home.path().join("extensions/own"))
+        .expect("the record of a signed install");
+        ah_extensions::provenance::ExtensionProvenance::local_unsigned()
+            .write_to_store_dir(&home.path().join("extensions/unsigned"))
+            .expect("the record of the install");
+        let previous = std::env::var_os("AH_HOME");
+        std::env::set_var("AH_HOME", home.path());
+
+        let mut outcomes = Vec::new();
+        for name in ["own", "unsigned"] {
+            let state = mock_state().await;
+            ah_local_db::ConfigFragmentsStore::for_database(state.db.as_ref())
+                .upsert_fragment(
+                    ah_local_db::DEFAULT_TENANT_ID,
+                    &ah_local_db::NewConfigFragment {
+                        scope: ah_local_db::FragmentScope::Org,
+                        scope_key: String::new(),
+                        fragment_name: "extensions".to_string(),
+                        document: serde_json::json!({ "extensions": { "default": [name] } }),
+                        enforced: Vec::new(),
+                        updated_by: None,
+                    },
+                )
+                .await
+                .expect("the organization's configuration");
+            let mut internal = session_with(None);
+            internal
+                .session
+                .task
+                .labels
+                .insert("role".to_string(), "implementation".to_string());
+            let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+                .expect("a record");
+            let id = internal.session.id.clone();
+            let placed = place_session(
+                &state,
+                &TenantContext::default(),
+                PlacedSession {
+                    internal,
+                    record,
+                    launch_params: None,
+                    task_id: None,
+                    team: None,
+                    executor_id: "byo-executor-a".to_string(),
+                    request: execute_agent_request(&id, "claude", "", "go", None, None, Vec::new()),
+                    extensions_request: None,
+                    workspace_uid: None,
+                },
+            )
+            .await;
+            outcomes.push((name, placed.err(), ran(name).exists()));
+        }
+        match previous {
+            Some(home) => std::env::set_var("AH_HOME", home),
+            None => std::env::remove_var("AH_HOME"),
+        }
+
+        for (name, error, ran) in outcomes {
+            assert_eq!(
+                ran,
+                name == "own",
+                "whether the program of {name} ran: {error:?}"
+            );
+            let refused = matches!(&error, Some(ServerError::UnprocessableEntity(text))
+                if text.contains("[\"unsigned\"] are third-party"));
+            assert_eq!(refused, name == "unsigned", "{name}: {error:?}");
+        }
+    }
+
     /// Every dispatch, a recovered one and a resume included, refuses a
     /// session whose recorded sandbox asks for a restriction the launch
     /// drops; a session asking for none is not refused for it.
@@ -3039,6 +3544,240 @@ mod tests {
         }
     }
 
+    /// Place session `session` on an executor, its placement `assigned`.
+    async fn assign(state: &AppState, session: &str) {
+        HostedExecutorAssignmentStore::new(state.background_db.pool())
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id: session,
+                org_id: ah_local_db::DEFAULT_TENANT_ID,
+                team_id: None,
+                executor_id: "byo-executor-a",
+                executor_session_id: session,
+                command_id: &format!("command-of-{session}"),
+                request_payload: "{}",
+            })
+            .await
+            .expect("place the session");
+    }
+
+    /// A server with the sessions of
+    /// [`crate::admission::left_out_tests::server_with_sessions`], a
+    /// continuation `continued` of the one that leaves a repository out, and a
+    /// task's session `beside` recorded under that one, all placed and none
+    /// dispatched.
+    async fn server_with_placed_sessions() -> AppState {
+        use crate::admission::left_out_tests::{record_row, record_session, server_with_sessions};
+        let state = server_with_sessions().await;
+        record_row(&state, "continued").await;
+        record_session(&state, "beside", None).await;
+        for sql in [
+            "UPDATE sessions SET continues_from = 'narrowed' WHERE id = 'continued'",
+            "UPDATE sessions SET forked_from_session_id = 'narrowed' WHERE id = 'beside'",
+        ] {
+            sqlx::query(sql).execute(state.db.pool()).await.expect("the session's lineage");
+        }
+        for session in ["narrowed", "continued", "beside", "whole", "ordinary"] {
+            assign(&state, session).await;
+        }
+        state
+    }
+
+    /// A placed session that leaves a repository out is not dispatched, and
+    /// neither is a continuation of one: the session and its placement fail,
+    /// and the session's record says why. Control: a session over the full
+    /// selection, an ordinary one, and a task's own session recorded under
+    /// the first are not refused.
+    ///
+    /// Falsifying mutation: removing the check from `execute_job`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_placed_session_that_leaves_repositories_out_is_not_dispatched() {
+        let state = server_with_placed_sessions().await;
+        let tenant = TenantContext::default();
+        for session in ["narrowed", "continued"] {
+            let job = HostedByoExecutionJob {
+                session_id: session.to_string(),
+                request: PullRpcRequest::GetSessionDiff {
+                    session_id: session.to_string(),
+                },
+                merge_only: false,
+            };
+            // A dispatched one waits for its executor, which never answers.
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                Box::pin(execute_job(&state, &tenant, job)),
+            )
+            .await;
+            assert!(
+                matches!(outcome, Ok(None)),
+                "{session}: dispatched although it leaves gamma out: {outcome:?}"
+            );
+            let placement = HostedExecutorAssignmentStore::new(state.background_db.pool())
+                .get(session)
+                .await
+                .expect("read the placement")
+                .expect("the placement");
+            assert_eq!(placement.status, "failed", "{session}");
+            let status = state
+                .background_session_store
+                .get_session(session)
+                .await
+                .expect("read the session")
+                .expect("the session")
+                .session
+                .status;
+            assert_eq!(status, SessionStatus::Failed, "{session}");
+            let events = state
+                .background_session_store
+                .get_session_events(session)
+                .await
+                .expect("the session's record");
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    SessionEvent::Log(entry)
+                        if String::from_utf8_lossy(&entry.message)
+                            .contains("would leave out gamma")
+                )),
+                "{session}: its record does not say why: {events:?}"
+            );
+        }
+        for session in ["beside", "whole", "ordinary"] {
+            refuse_unstarted_leaving_repositories_out(&state, &tenant, session)
+                .await
+                .unwrap_or_else(|refused| panic!("control: {session}: {refused:#}"));
+        }
+    }
+
+    /// A placed session whose agent is running already is not refused when
+    /// its dispatch is recovered after a restart. Vacuity guard: the same
+    /// session is refused while its placement is `assigned`.
+    ///
+    /// Falsifying mutation: refusing whatever the placement's status.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_running_placement_that_leaves_repositories_out_goes_on() {
+        let state = server_with_placed_sessions().await;
+        let tenant = TenantContext::default();
+        for session in ["narrowed", "continued"] {
+            refuse_unstarted_leaving_repositories_out(&state, &tenant, session)
+                .await
+                .expect_err("an assigned placement is refused");
+            HostedExecutorAssignmentStore::new(state.background_db.pool())
+                .set_status(session, "running")
+                .await
+                .expect("the agent runs");
+            if let Err(refused) =
+                refuse_unstarted_leaving_repositories_out(&state, &tenant, session).await
+            {
+                panic!("{session}: a running session was refused: {refused:#}");
+            }
+        }
+    }
+
+    /// The organization context of the background worker's database login:
+    /// it can sign for no organization.
+    #[derive(Debug)]
+    struct SignsNoOrganization;
+
+    #[async_trait::async_trait]
+    impl ah_local_db::TenantTransactionContext for SignsNoOrganization {
+        async fn establish(
+            &self,
+            _tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+            org_id: &str,
+        ) -> Result<(), sqlx::Error> {
+            Err(sqlx::Error::Protocol(format!(
+                "the worker login signs nothing for {org_id}"
+            )))
+        }
+    }
+
+    /// On a server whose background work has a database login of its own, one
+    /// that signs for no organization, a placed session is dispatched, and
+    /// one that leaves a repository out is refused by that repository's name.
+    /// Vacuity guard: the background login does refuse a tenant transaction.
+    ///
+    /// Falsifying mutation: reading the contract with `background_db`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_dispatch_is_judged_with_the_login_that_signs_for_the_organization() {
+        let mut state = server_with_placed_sessions().await;
+        state.background_db = std::sync::Arc::new(
+            state
+                .db
+                .as_ref()
+                .clone()
+                .with_tenant_transaction_context(std::sync::Arc::new(SignsNoOrganization)),
+        );
+        let tenant = TenantContext::default();
+        state
+            .background_db
+            .begin_tenant_tx(tenant.org_id().as_str())
+            .await
+            .map(|_| ())
+            .expect_err("the background login signs for no organization");
+        for (session, expected) in [("ordinary", "running"), ("narrowed", "failed")] {
+            let job = HostedByoExecutionJob {
+                session_id: session.to_string(),
+                request: PullRpcRequest::GetSessionDiff {
+                    session_id: session.to_string(),
+                },
+                merge_only: false,
+            };
+            let placements = HostedExecutorAssignmentStore::new(state.background_db.pool());
+            let judged = async {
+                loop {
+                    let placement = placements
+                        .get(session)
+                        .await
+                        .expect("read the placement")
+                        .expect("the placement");
+                    if placement.status != "assigned" {
+                        return placement.status;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            // A dispatched session's job goes on waiting for its executor, so
+            // the placement is watched beside it.
+            let execution = async {
+                Box::pin(execute_job(&state, &tenant, job)).await;
+                std::future::pending::<()>().await;
+            };
+            let status = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    status = judged => status,
+                    () = execution => unreachable!("it never ends"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{session}: the dispatch was never judged"));
+            let record: Vec<String> = state
+                .background_session_store
+                .get_session_events(session)
+                .await
+                .expect("the session's record")
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Log(log) => {
+                        Some(String::from_utf8_lossy(&log.message).to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                status, expected,
+                "{session}: judged with the wrong login: {record:?}"
+            );
+            assert_eq!(
+                record.iter().any(|line| line.contains("would leave out gamma")),
+                expected == "failed",
+                "{session}: {record:?}"
+            );
+        }
+    }
+
     fn config(mode: DeploymentMode, enabled: bool, fixtures: bool, byo: bool) -> ServerConfig {
         ServerConfig {
             deployment_mode: mode,
@@ -3050,6 +3789,130 @@ mod tests {
             },
             ..ServerConfig::default()
         }
+    }
+
+    /// A deployment that serves several people and runs their sessions on its
+    /// own executor starts none of them until its administrator sets the key;
+    /// the refusal names the key and says what it means. A deployment whose
+    /// own executor runs nothing is not concerned.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_server_for_several_people_runs_no_task_without_its_administrators_setting() {
+        for (enabled, fixtures) in [(false, false), (true, true)] {
+            let mut several = config(DeploymentMode::MultiTenant, enabled, fixtures, false);
+            let refusal = other_peoples_tasks_refusal(&several)
+                .expect("a server for several people refuses without the setting");
+            assert!(
+                refusal.contains(RUN_TASKS_OF_OTHER_PEOPLE_KEY)
+                    && refusal.contains("shares the account"),
+                "{refusal}"
+            );
+            several.run_tasks_of_other_people = true;
+            assert_eq!(
+                other_peoples_tasks_refusal(&several),
+                None,
+                "the administrator allowed it"
+            );
+        }
+        for byo in [false, true] {
+            let hosted = config(DeploymentMode::MultiTenant, true, false, byo);
+            assert_eq!(other_peoples_tasks_refusal(&hosted), None);
+        }
+    }
+
+    /// A server for several people as it loads its administrator's file
+    /// (`ServerConfig::load_toml_file`) holding `document`.
+    fn several_people_from_file(dir: &std::path::Path, document: &str) -> ServerConfig {
+        let path = dir.join("server.toml");
+        std::fs::write(&path, document).expect("write the administrator's file");
+        let mut loaded = ServerConfig::default()
+            .load_toml_file(path.to_str().expect("a UTF-8 path"))
+            .expect("load the administrator's file");
+        loaded.deployment_mode = DeploymentMode::MultiTenant;
+        loaded
+    }
+
+    const ALLOWING: &str = "[execution]\nrun_tasks_of_other_people = true\n";
+    const SILENT: &str = "[execution]\nsandbox_enabled = true\n";
+
+    /// A variable never sets the administrator's setting: with every name it
+    /// might have set to `true`, the server's own file alone decides.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_variable_never_sets_the_administrators_setting() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        for name in [
+            "AH_RUN_TASKS_OF_OTHER_PEOPLE",
+            "AH_EXECUTION_RUN_TASKS_OF_OTHER_PEOPLE",
+            "RUN_TASKS_OF_OTHER_PEOPLE",
+        ] {
+            std::env::set_var(name, "true");
+        }
+        let dir = tempfile::tempdir().expect("a directory");
+        let loaded = several_people_from_file(dir.path(), SILENT);
+        assert!(
+            other_peoples_tasks_refusal(&loaded).is_some(),
+            "a variable never sets the administrator's setting"
+        );
+        let allowed = several_people_from_file(dir.path(), ALLOWING);
+        assert_eq!(
+            other_peoples_tasks_refusal(&allowed),
+            None,
+            "the administrator's file does"
+        );
+    }
+
+    /// A user's file never sets the administrator's setting: the user
+    /// configuration layer the server reads for its own user allows it, and
+    /// the server still refuses.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_users_file_never_sets_the_administrators_setting() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let users_file = dir.path().join("user.toml");
+        std::fs::write(&users_file, ALLOWING).expect("write the user's file");
+        let mut loaded = several_people_from_file(dir.path(), SILENT);
+        loaded.user_config_path = Some(users_file);
+        assert!(
+            other_peoples_tasks_refusal(&loaded).is_some(),
+            "a user's file never sets the administrator's setting"
+        );
+    }
+
+    /// A single-user server whose `[auth.api_keys]` gives keys to people by
+    /// name serves several people: without the setting it starts no task.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_single_user_server_with_keys_for_people_by_name_serves_several_people() {
+        let mut keyed = config(DeploymentMode::SingleUser, false, false, false);
+        keyed.api_keys = Some(std::collections::HashMap::from([(
+            "key-of-a-colleague".to_string(),
+            "colleague".to_string(),
+        )]));
+        assert!(
+            other_peoples_tasks_refusal(&keyed).is_some(),
+            "keys for people by name make a server for several people"
+        );
+    }
+
+    /// A server with one person notices nothing: a single-user deployment's
+    /// executor, its owner's own key included, starts every task with the
+    /// setting unset.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_server_with_one_person_notices_nothing() {
+        let mut one = config(DeploymentMode::SingleUser, false, false, false);
+        one.api_key = Some("the owner's key".to_string());
+        one.api_keys = Some(std::collections::HashMap::new());
+        assert!(
+            !one.run_tasks_of_other_people,
+            "the setting is off by default"
+        );
+        assert_eq!(
+            other_peoples_tasks_refusal(&one),
+            None,
+            "a server with one person notices nothing"
+        );
     }
 
     #[test]

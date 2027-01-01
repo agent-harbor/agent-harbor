@@ -14135,6 +14135,7 @@ dependencies = [
 name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
+ "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-process-output",

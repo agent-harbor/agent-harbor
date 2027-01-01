@@ -23,8 +23,8 @@
 //! - The other device that sealed and pushed the account's objects is not a
 //!   second `ah` process but the library calls `ah credentials` makes, so the
 //!   relay holds exactly what another machine would have uploaded.
-//! - `claude-code` on `PATH` is a shell script answering `--version`, which is
-//!   all agent detection asks of an installed agent.
+//! - `claude-code` on `PATH` is a shell script. Agent detection only looks for
+//!   it and does not run it.
 //! - `AH_DAEMON_INPROC` makes sign-in's best-effort daemon poke refuse to fork
 //!   a daemon from the test binary. Sign-in never fails on that poke, and fleet
 //!   enrollment after sign-in is covered by `e2e_onboard_sign_in_enrolls_machine`.

@@ -70,6 +70,11 @@ use tokio::process::{Child, Command};
 
 const STEP: Duration = Duration::from_secs(60);
 
+/// How long the notice about terminal commands may take. It follows an answer
+/// that has arrived, and a miss is to be named before the test runner's own
+/// limit ends the test.
+const NOTICE: Duration = Duration::from_secs(10);
+
 /// The test's private world: directories, the stand-in adapter and its record.
 struct World {
     _dir: TempDir,
@@ -139,6 +144,13 @@ impl World {
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
             .env("AH_HOME", &self.ah_home)
+            // This computer's own settings are not read: the marker leaves
+            // out its system file, and the managed file is not there.
+            .env("AH_TEST_HARNESS", "1")
+            .env(
+                "AH_MANAGED_CONFIG",
+                self._dir.path().join("managed/config.toml"),
+            )
             .env("AH_SOCKET_DIR", &self.sockets)
             .env("AH_LOG_LEVEL", "debug")
             .env_remove("AH_SESSION_ID")
@@ -307,12 +319,22 @@ impl Client {
     /// Read messages until one satisfies `wanted`, and return it; every
     /// message read is kept in `seen`.
     async fn read_until(&mut self, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + STEP;
+        self.read_within(STEP, what, wanted).await
+    }
+
+    /// [`Self::read_until`], for at most `limit`.
+    async fn read_within(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + limit;
         loop {
             let mut line = String::new();
             let read = tokio::time::timeout_at(deadline.into(), self.reader.read_line(&mut line))
                 .await
-                .unwrap_or_else(|_| panic!("no {what} within {STEP:?}; seen: {:?}", self.seen))
+                .unwrap_or_else(|_| panic!("no {what} within {limit:?}; seen: {:?}", self.seen))
                 .expect("read from the access point");
             assert!(
                 read > 0,
@@ -538,6 +560,34 @@ async fn an_adapter_that_chooses_its_own_session_ids_is_served() {
     );
 
     drop((first, second));
+    server.kill().await.expect("stop the access point");
+}
+
+/// Terminal commands run in no sandbox yet, and the access point says so to the
+/// client that opens a session and to one that joins it (`specs/ACP.md`
+/// § Sandboxing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_says_at_its_start_that_terminal_commands_have_no_sandbox() {
+    let is_notice = |message: &Value| {
+        message["params"]["update"]["content"]["text"]
+            == "Terminal commands of this session run without a sandbox, with your rights."
+    };
+    let world = World::new();
+    let (mut server, uds) = world.start_access_point(&[&world.adapter]).await;
+
+    let (mut client, session) = Client::open_session(&uds, None).await;
+    let notice = client.read_within(NOTICE, "notice at the start", is_notice).await;
+    assert_eq!(notice["params"]["sessionId"], session);
+
+    let mut joined = Client::connect(&uds).await;
+    let init = json!({"protocolVersion": 1, "clientCapabilities": {}});
+    joined.request(1, "initialize", init).await;
+    let load = json!({"sessionId": session, "mcpServers": []});
+    joined.request(2, "session/load", load).await;
+    let notice = joined.read_within(NOTICE, "notice in the history", is_notice).await;
+    assert_eq!(notice["params"]["sessionId"], session);
+
+    drop((client, joined));
     server.kill().await.expect("stop the access point");
 }
 

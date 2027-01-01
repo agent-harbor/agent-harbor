@@ -133,6 +133,11 @@ impl Scratch {
         std::fs::write(self.repo.join(".agents/config.toml"), text).expect("repo config");
     }
 
+    /// The declaration of the workspace whose root is the repository.
+    fn write_marker(&self, text: &str) {
+        std::fs::write(self.repo.join(".ah-workspace"), text).expect("workspace marker");
+    }
+
     /// `ah` in this scratch tree, with no ambient sandbox or session variable.
     fn ah(&self, args: &[String], env: &BTreeMap<String, String>) -> Command {
         let mut command = Command::new(AH);
@@ -829,6 +834,631 @@ fn e2e_an_ah_core_launch_with_no_request_resolves_local() {
     );
 }
 
+/// The id of the refusal of a spec another process resolved.
+const HANDOVER_REFUSED: &str = "sandbox_spec_handover_refused";
+
+/// A conversation id in Claude Code's format.
+const CONVERSATION: &str = "0b7e6c1e-aaaa-bbbb-cccc-123456789abc";
+
+/// A spec resolved before the launches of a test, in a file, with the
+/// environments of a launch that nothing binds and of one under an
+/// administrator's file.
+struct HandedSpec {
+    path: String,
+    /// What a launch that takes the file prints.
+    taken: Outcome,
+    unbound: BTreeMap<String, String>,
+    administered: BTreeMap<String, String>,
+}
+
+impl HandedSpec {
+    fn new(scratch: &Scratch, log: &mut Log) -> Self {
+        let managed = |name: &str| {
+            let file = scratch.home.join(name).to_string_lossy().into_owned();
+            // The harness marker keeps this machine's own system file out.
+            BTreeMap::from([
+                ("AH_MANAGED_CONFIG".to_string(), file),
+                ("NEXTEST".to_string(), "1".to_string()),
+            ])
+        };
+        std::fs::write(
+            scratch.home.join("managed.toml"),
+            "[sandbox]\ndebug = false\n",
+        )
+        .expect("the administrator's file");
+        let unbound = managed("absent.toml");
+        let resolved = run(
+            scratch,
+            log,
+            &argv("claude", &["--pids-max", "4242"]),
+            &unbound,
+        );
+        assert!(
+            matches!(resolved.outcome, Outcome::Spec(_)),
+            "a spec to hand over: {:?}",
+            resolved.outcome
+        );
+        let path = scratch.home.join("handed-spec.json");
+        std::fs::write(&path, resolved.stdout.trim()).expect("the handed spec");
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            taken: resolved.outcome,
+            unbound,
+            administered: managed("managed.toml"),
+        }
+    }
+
+    fn flags(&self) -> [&str; 2] {
+        ["--resolved-sandbox-spec", &self.path]
+    }
+
+    /// The arguments (after the program) of the agent command the server
+    /// starts for a session, scheduled ones included, with the handed spec
+    /// and then `more` at its end.
+    fn server_command(&self, scratch: &Scratch, more: &[String]) -> Vec<String> {
+        // SAFETY: set before any thread of this test starts; nextest runs each
+        // test in a process of its own.
+        unsafe {
+            std::env::set_var("AH_HOME", &scratch.ah_home);
+            std::env::set_var("AH_BIN", AH);
+        }
+        let mut extra: Vec<String> = self.flags().map(String::from).to_vec();
+        extra.push("--print-sandbox-spec".into());
+        extra.extend_from_slice(more);
+        let full = ah_core::AgentExecutor::new(ah_core::AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        })
+        .prepare_launch_command(
+            "handed-spec-session",
+            "claude",
+            "",
+            "hi",
+            ah_domain_types::WorkingCopyMode::InPlace,
+            Some(&scratch.repo),
+            None,
+            None,
+            None,
+            &[],
+            &extra,
+            true,
+        )
+        .expect("the server's agent command");
+        // The recorder runs the launcher after the first `--`.
+        let at = full.iter().position(|arg| arg == "--").expect("a recorded launch");
+        full[at + 2..].to_vec()
+    }
+
+    /// `args` takes the file where nothing binds the launch (so the refusal
+    /// below is not the command line's), and is refused, naming the file,
+    /// under an administrator's.
+    fn assert_refused_when_administered(
+        &self,
+        scratch: &Scratch,
+        log: &mut Log,
+        launch: &str,
+        args: &[String],
+    ) {
+        assert!(
+            args.iter().any(|arg| arg == "--resolved-sandbox-spec"),
+            "{launch} carries the flag: {args:?}"
+        );
+        let free = run(scratch, log, args, &self.unbound);
+        assert_eq!(
+            free.outcome, self.taken,
+            "{launch}, with nothing in force, takes the spec: {}",
+            free.stderr
+        );
+        let bound = run(scratch, log, args, &self.administered);
+        assert_handover_refused(launch, &bound, "managed.toml");
+    }
+}
+
+/// `launch` was refused for the handed-over spec, says why with `reason`, and
+/// printed no spec.
+fn assert_handover_refused(launch: &str, run: &Run, reason: &str) {
+    assert_eq!(
+        run.outcome,
+        Outcome::Refused(HANDOVER_REFUSED.into()),
+        "{launch} refuses the handed-over spec: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("--resolved-sandbox-spec is not accepted here")
+            && run.stderr.contains(reason),
+        "{launch} names the flag and {reason}: {}",
+        run.stderr
+    );
+    assert_eq!(run.stdout.trim(), "", "{launch} printed no spec");
+}
+
+/// Under an administrator's file, no command takes a spec another process
+/// resolved.
+#[test]
+fn e2e_a_handed_over_spec_is_refused_under_an_administrators_file() {
+    let mut log = Log::new("e2e_a_handed_over_spec_is_refused_under_an_administrators_file");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    for command in COMMANDS {
+        handed.assert_refused_when_administered(
+            &scratch,
+            &mut log,
+            &format!("ah {command}"),
+            &argv(command, &handed.flags()),
+        );
+    }
+}
+
+/// An administrator's file and a pin that are not about the sandbox leave the
+/// spec in use.
+#[test]
+fn e2e_what_is_not_about_the_sandbox_refuses_nothing() {
+    let mut log = Log::new("e2e_what_is_not_about_the_sandbox_refuses_nothing");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    std::fs::write(
+        scratch.home.join("managed.toml"),
+        "enforced = [\"editor\"]\neditor = \"vi\"\n",
+    )
+    .expect("the administrator's file");
+    for command in COMMANDS {
+        let answer = run(
+            &scratch,
+            &mut log,
+            &argv(command, &handed.flags()),
+            &handed.administered,
+        );
+        assert_eq!(
+            answer.outcome, handed.taken,
+            "with a file that is not about the sandbox, ah {command} takes the spec: {}",
+            answer.stderr
+        );
+    }
+}
+
+/// With a key pinned, here by the user's own file, no command takes one.
+#[test]
+fn e2e_a_handed_over_spec_is_refused_under_a_pin() {
+    let mut log = Log::new("e2e_a_handed_over_spec_is_refused_under_a_pin");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    scratch.write_user_config("enforced = [\"sandbox.debug\"]\n[sandbox]\ndebug = false\n");
+    for command in COMMANDS {
+        let answer = run(
+            &scratch,
+            &mut log,
+            &argv(command, &handed.flags()),
+            &handed.unbound,
+        );
+        assert_handover_refused(
+            &format!("under a pin, ah {command}"),
+            &answer,
+            "pins `sandbox.debug`",
+        );
+    }
+}
+
+/// Under a third-party grant, whose policy floor is in force, no agent launch
+/// takes one.
+#[test]
+fn e2e_a_handed_over_spec_is_refused_under_a_grant() {
+    let mut log = Log::new("e2e_a_handed_over_spec_is_refused_under_a_grant");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let mut granted = handed.unbound.clone();
+    granted.insert("AH_THIRD_PARTY_GRANT".into(), "1".into());
+    for command in ["agent start", "claude"] {
+        let answer = run(
+            &scratch,
+            &mut log,
+            &argv(command, &handed.flags()),
+            &granted,
+        );
+        assert_handover_refused(
+            &format!("under a grant, ah {command}"),
+            &answer,
+            "a third-party grant is in force",
+        );
+    }
+}
+
+/// The agent command the server starts for a session refuses one.
+#[test]
+fn e2e_a_server_launch_refuses_a_handed_over_spec() {
+    let mut log = Log::new("e2e_a_server_launch_refuses_a_handed_over_spec");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let args = handed.server_command(&scratch, &[]);
+    handed.assert_refused_when_administered(&scratch, &mut log, "a server launch", &args);
+}
+
+/// `ah task create --schedule` refuses one, so no schedule is made from it.
+/// What a schedule fires is a server launch.
+#[test]
+fn e2e_a_scheduled_launch_refuses_a_handed_over_spec() {
+    let mut log = Log::new("e2e_a_scheduled_launch_refuses_a_handed_over_spec");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let [flag, path] = handed.flags();
+    let args = argv(
+        "task create",
+        &["--prompt", "hi", "--schedule", "0 * * * *", flag, path],
+    );
+    handed.assert_refused_when_administered(&scratch, &mut log, "a scheduled launch", &args);
+}
+
+/// The agent command the server starts for a fork refuses one.
+#[test]
+fn e2e_a_forked_launch_refuses_a_handed_over_spec() {
+    let mut log = Log::new("e2e_a_forked_launch_refuses_a_handed_over_spec");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let fork = ah_core::AgentLaunchConfig::for_resumed_fork(
+        ah_core::AgentType::ClaudeCode,
+        scratch.repo.clone(),
+        scratch.repo.join("session.jsonl"),
+        Some(CONVERSATION.to_string()),
+    );
+    let resumed =
+        ah_rest_server::executor::resumed_agent_cli_args(&fork).expect("the fork's arguments");
+    let args = handed.server_command(&scratch, &resumed);
+    assert!(
+        args.iter().any(|arg| arg == "--resume-session-file"),
+        "a fork's command: {args:?}"
+    );
+    handed.assert_refused_when_administered(&scratch, &mut log, "a forked launch", &args);
+}
+
+/// The arguments of a launch that had the flag, rewritten for a resume, are
+/// refused as well. A runner does not replace itself with such a launch today:
+/// that is refused earlier, for its sandbox.
+#[test]
+fn e2e_a_resumed_launch_refuses_a_handed_over_spec() {
+    let mut log = Log::new("e2e_a_resumed_launch_refuses_a_handed_over_spec");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let launched = handed.server_command(&scratch, &[]);
+    let args = ah_cli::resume_launch::resume_args(&launched, CONVERSATION)
+        .expect("the resumed launch's arguments");
+    assert!(
+        args.iter().any(|arg| arg == CONVERSATION),
+        "a resume's command: {args:?}"
+    );
+    handed.assert_refused_when_administered(&scratch, &mut log, "a resumed launch", &args);
+}
+
+/// `ah task create` says that its agent could not take the spec, before
+/// anything is created. A task for a server hands none over and goes on.
+#[test]
+fn e2e_task_create_says_that_its_spec_would_be_refused() {
+    let mut log = Log::new("e2e_task_create_says_that_its_spec_would_be_refused");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let create = |more: &[&str]| -> Vec<String> {
+        [
+            "task",
+            "create",
+            "--prompt",
+            "hi",
+            "--agent",
+            "claude",
+            "--dry-run",
+        ]
+        .iter()
+        .chain(more)
+        .map(ToString::to_string)
+        .collect()
+    };
+    for (what, args, env) in [
+        ("nothing in force", create(&[]), &handed.unbound),
+        (
+            "a server task",
+            create(&["--execution", "server"]),
+            &handed.administered,
+        ),
+    ] {
+        let planned = run(&scratch, &mut log, &args, env);
+        assert!(
+            planned.stdout.contains("## Execution Route"),
+            "{what}: the task is planned: {:?}",
+            planned.outcome
+        );
+    }
+    let refused = run(&scratch, &mut log, &create(&[]), &handed.administered);
+    assert_eq!(
+        refused.outcome,
+        Outcome::Refused(HANDOVER_REFUSED.into()),
+        "a local task is refused: {}",
+        refused.stdout
+    );
+    assert!(
+        refused.stderr.contains("the task was not started")
+            && refused.stderr.contains("managed.toml"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(refused.stdout.trim(), "", "nothing was planned");
+}
+
+/// An identity a workspace is enrolled under.
+const WORKSPACE_ID: &str = "ws_01J0000000000000000000000A";
+
+/// `ah claude` with the handed spec takes it before `break_it` ran and refuses
+/// it afterwards, naming `reason`. Nothing else is in force.
+fn assert_unreadable_source_refuses(
+    test: &str,
+    prepare: impl FnOnce(&Scratch),
+    break_it: impl FnOnce(&Scratch),
+    reason: &str,
+) {
+    let mut log = Log::new(test);
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let args = argv("claude", &handed.flags());
+    prepare(&scratch);
+    let readable = run(&scratch, &mut log, &args, &handed.unbound);
+    assert_eq!(
+        readable.outcome, handed.taken,
+        "with nothing unread the spec is taken: {}",
+        readable.stderr
+    );
+    break_it(&scratch);
+    let unread = run(&scratch, &mut log, &args, &handed.unbound);
+    assert_handover_refused(reason, &unread, reason);
+}
+
+/// The database layer of an enrolled workspace that cannot be read may hold a
+/// pin. Without a database there is no layer, which is known.
+#[test]
+fn e2e_an_unreadable_database_layer_refuses_a_handed_over_spec() {
+    assert_unreadable_source_refuses(
+        "e2e_an_unreadable_database_layer_refuses_a_handed_over_spec",
+        |scratch| scratch.write_marker(&format!("id = \"{WORKSPACE_ID}\"\n")),
+        |scratch| {
+            // A SQLite header, so that no key is looked for, and no database.
+            let mut broken = b"SQLite format 3\0".to_vec();
+            broken.resize(4096, b'x');
+            std::fs::write(scratch.ah_home.join("daemon.sqlite"), broken).expect("the database");
+        },
+        "the db-workspace configuration (local database",
+    );
+}
+
+/// A server that only the checkout names is not asked for the database layer
+/// of an enrolled workspace, so what that holds is unknown. A workspace that
+/// is not enrolled has no such layer, whatever server its checkout names.
+#[test]
+fn e2e_a_database_layer_that_is_not_read_refuses_a_handed_over_spec() {
+    assert_unreadable_source_refuses(
+        "e2e_a_database_layer_that_is_not_read_refuses_a_handed_over_spec",
+        |scratch| {
+            scratch.write_marker("name = \"unenrolled\"\n");
+            scratch.write_repo_config("remote-server = \"http://127.0.0.1:9\"\n");
+        },
+        |scratch| scratch.write_marker(&format!("id = \"{WORKSPACE_ID}\"\n")),
+        "the db-workspace configuration (server http://127.0.0.1:9",
+    );
+}
+
+/// A workspace whose declaration cannot be read may have a configuration
+/// source, and an identity, that nothing here knows of.
+#[test]
+fn e2e_an_unreadable_workspace_source_refuses_a_handed_over_spec() {
+    assert_unreadable_source_refuses(
+        "e2e_an_unreadable_workspace_source_refuses_a_handed_over_spec",
+        |scratch| scratch.write_marker("name = \"readable\"\n"),
+        |scratch| scratch.write_marker("id = [unterminated"),
+        "the workspace-file configuration (",
+    );
+}
+
+/// A workspace whose declared configuration repository is not checked out, as
+/// in a fresh clone, has a source that is named and cannot be read.
+#[test]
+fn e2e_a_workspace_source_that_is_not_there_refuses_a_handed_over_spec() {
+    assert_unreadable_source_refuses(
+        "e2e_a_workspace_source_that_is_not_there_refuses_a_handed_over_spec",
+        |scratch| scratch.write_marker("name = \"readable\"\n"),
+        |scratch| {
+            scratch.write_marker(&format!(
+                "name = \"readable\"\n[source]\nkind = \"dedicated\"\nrepo = \"settings\"\n\
+                 rev = \"{}\"\npath = \"workspace.toml\"\n",
+                "1".repeat(40)
+            ));
+        },
+        "the workspace-file configuration (dedicated source",
+    );
+}
+
+/// The task's repository decides, not the folder the command runs in: a
+/// repository named by its catalog name is judged before anything is created.
+#[test]
+fn e2e_task_create_judges_the_repository_it_names() {
+    let mut log = Log::new("e2e_task_create_judges_the_repository_it_names");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let named = Scratch::new();
+    let add = [
+        "repo",
+        "add",
+        &named.repo.to_string_lossy(),
+        "--name",
+        "handover-target",
+    ]
+    .map(String::from);
+    let added = run(&scratch, &mut log, &add, &handed.unbound);
+    assert!(
+        added.stdout.contains("handover-target"),
+        "the repository is in the catalog: {}",
+        added.stderr
+    );
+    let args = [
+        "--repo",
+        "handover-target",
+        "task",
+        "create",
+        "--prompt",
+        "hi",
+        "--agent",
+        "claude",
+        "--dry-run",
+    ]
+    .map(String::from);
+    let planned = run(&scratch, &mut log, &args, &handed.unbound);
+    assert!(
+        planned.stdout.contains("this machine"),
+        "with nothing in force the task is planned: {:?}",
+        planned.outcome
+    );
+    named.write_marker("id = [unterminated");
+    let refused = run(&scratch, &mut log, &args, &handed.unbound);
+    assert_eq!(
+        refused.outcome,
+        Outcome::Refused(HANDOVER_REFUSED.into()),
+        "the named repository's workspace decides: {}",
+        refused.stdout
+    );
+}
+
+/// From a folder inside a repository, the server that the repository's
+/// configuration names is seen: such a task is not one for this machine.
+#[test]
+fn e2e_task_create_takes_its_route_from_the_repository_root() {
+    let mut log = Log::new("e2e_task_create_takes_its_route_from_the_repository_root");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    scratch.write_repo_config("remote-server = \"http://127.0.0.1:9\"\n");
+    let inside = scratch.repo.join("inside");
+    std::fs::create_dir_all(&inside).expect("a folder in the repository");
+    let args = [
+        "--repo",
+        &inside.to_string_lossy(),
+        "task",
+        "create",
+        "--prompt",
+        "hi",
+        "--agent",
+        "claude",
+        "--dry-run",
+    ]
+    .map(String::from);
+    let planned = run(&scratch, &mut log, &args, &handed.administered);
+    assert!(
+        planned.stdout.contains("REST server http://127.0.0.1:9"),
+        "the route is the repository's: {:?}",
+        planned.outcome
+    );
+}
+
+/// `--schedule` starts no agent here and hands no spec over, so it is not
+/// refused. Without a prompt it ends before any server is asked.
+#[test]
+fn e2e_a_schedule_without_a_handed_over_spec_is_not_refused() {
+    let mut log = Log::new("e2e_a_schedule_without_a_handed_over_spec_is_not_refused");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let args = ["task", "create", "--schedule", "0 * * * *"].map(String::from);
+    let answer = run(&scratch, &mut log, &args, &handed.administered);
+    assert!(
+        answer.stderr.contains("Scheduled tasks require a prompt"),
+        "a schedule passes the check: {}",
+        answer.stderr
+    );
+}
+
+/// `ah ssh` says that there are no remote sessions here, and names no command
+/// that cannot replace one.
+#[test]
+fn e2e_a_refused_remote_session_says_so() {
+    let mut log = Log::new("e2e_a_refused_remote_session_says_so");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let args = ["ssh", "nobody@host.invalid", "--prompt", "hi"].map(String::from);
+    let refused = run(&scratch, &mut log, &args, &handed.administered);
+    assert_eq!(
+        refused.outcome,
+        Outcome::Refused(HANDOVER_REFUSED.into()),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains("not available under this configuration")
+            && refused.stderr.contains("managed.toml")
+            && !refused.stderr.contains("--execution server"),
+        "ah ssh says that remote sessions are not available: {}",
+        refused.stderr
+    );
+}
+
+/// `ah winrm` answers what it always answers: no such session can be opened
+/// yet.
+#[test]
+fn e2e_winrm_keeps_its_own_answer() {
+    let mut log = Log::new("e2e_winrm_keeps_its_own_answer");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let args = ["winrm", "nobody@host.invalid", "--prompt", "hi"].map(String::from);
+    let answer = run(&scratch, &mut log, &args, &handed.administered);
+    assert!(
+        matches!(answer.outcome, Outcome::Other(_))
+            && answer.stderr.contains("not yet implemented")
+            && !answer.stderr.contains(HANDOVER_REFUSED),
+        "ah winrm keeps its own answer: {}",
+        answer.stderr
+    );
+}
+
+/// `ah repo init` names the two ways that work here. The first is followed:
+/// `--dry-run` prints the prompt under the same administrator's file.
+#[test]
+fn e2e_a_refused_repo_init_names_the_ways_that_work() {
+    let mut log = Log::new("e2e_a_refused_repo_init_names_the_ways_that_work");
+    let scratch = Scratch::new();
+    let handed = HandedSpec::new(&scratch, &mut log);
+    let ah_lib = scratch.home.join("ah-lib");
+    std::fs::create_dir_all(ah_lib.join("workflows")).expect("the ah-lib");
+    std::fs::write(ah_lib.join("workflows/repo-init.md"), "prepare {{VCS}}\n")
+        .expect("the prompt template");
+    let init = |more: &[&str]| -> Vec<String> {
+        ["--ah-lib", &ah_lib.to_string_lossy(), "repo", "init"]
+            .iter()
+            .chain(more)
+            .map(ToString::to_string)
+            .collect()
+    };
+    let refused = run(&scratch, &mut log, &init(&[]), &handed.administered);
+    assert_eq!(
+        refused.outcome,
+        Outcome::Refused(HANDOVER_REFUSED.into()),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        [
+            "managed.toml",
+            "`ah repo init --dry-run`",
+            "`ah claude`",
+            "--template"
+        ]
+        .iter()
+        .all(|part| refused.stderr.contains(part)),
+        "ah repo init names the ways that work: {}",
+        refused.stderr
+    );
+    let printed = run(
+        &scratch,
+        &mut log,
+        &init(&["--dry-run"]),
+        &handed.administered,
+    );
+    assert!(
+        printed.stdout.contains("prepare git"),
+        "the prompt is printed: {:?}",
+        printed.outcome
+    );
+}
+
 /// The stand-in agent: the limits of the cgroup it runs in, into the
 /// workspace.
 #[cfg(target_os = "linux")]
@@ -1106,4 +1736,20 @@ fn session_row(id: &str) -> ah_local_db::SessionRecord {
         workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
+}
+
+/// The refusal where nothing confines a command names the command and the
+/// platform. The platform is a parameter, so every platform runs this.
+#[test]
+fn a_command_no_platform_sandbox_confines_is_refused_by_name() {
+    let refused = ah_cli::sandbox_selection::platform_sandbox_unavailable(
+        "a command in an AgentHarborFS branch",
+        "freebsd",
+    );
+    assert_eq!(refused.ids(), ["sandbox_field_not_enforced"]);
+    let text = refused.to_string();
+    assert!(
+        text.contains("AgentHarborFS branch cannot be confined on freebsd yet"),
+        "{text}"
+    );
 }

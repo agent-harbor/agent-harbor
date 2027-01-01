@@ -12,37 +12,29 @@
 //! - `a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts`:
 //!   "A launch with no token, which includes an `ah agent start` run directly
 //!   by a person, cannot register, and under a third-party grant it is refused
-//!   before the agent starts". The refusal names its id, the stand-in agent
-//!   never ran, and the same launch without the grant starts it.
+//!   before the agent starts". The refusal names its id and the profile, the
+//!   stand-in agent never ran, and the same launch without the grant starts it.
 //! - `a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_grant_launch_first`:
 //!   a launch without a grant handed a token over the launch-secrets
 //!   descriptor registers its record with the server, which already holds it
 //!   when the launch reaches the point where it spawns its agent (the launch
 //!   waits there until the test has looked), the record is the trusted-local
 //!   one an approved call reads, and the token is spent. A launch under a
-//!   grant handed a valid token is refused by the sandbox's backend admission
-//!   before it registers: the refusal names `sandbox_field_not_enforced`, the
-//!   agent never starts, the server holds no record of the session and the
-//!   token still registers.
+//!   grant handed a valid token is refused before it registers: the refusal
+//!   names `third_party_launch_refused` and the profile, the agent never
+//!   starts, the server holds no record of the session and the token still
+//!   registers.
 //! - `a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_launch_first`:
 //!   without a grant, a server that cannot be reached leaves the launch to
 //!   start its agent. Under a grant, a launch whose server cannot be reached,
-//!   or refuses its token, is refused by the sandbox's backend admission,
-//!   naming `sandbox_field_not_enforced` and not
-//!   `session_registration_failed`, before its spawn point.
+//!   or refuses its token, is refused naming `third_party_launch_refused` and
+//!   not `session_registration_failed`, before its spawn point.
 //!
-//! Under a third-party grant the policy floor pins the sandbox profile
-//! `third_party_native_minimal_v1`: brokered network, no host view and a
-//! confinement profile. `ah agent start` lowers none of these, so the
-//! sandbox's backend admission refuses the launch, naming
-//! `sandbox_field_not_enforced` (`specs/Sandboxing/Sandbox-Spec.md`
-//! § Backend admission), until third-party grant launches run through the
-//! grant router (Sandbox-Profiles SBP-M10). `ah agent start` admits its
-//! sandbox after the missing-token refusal and before it registers, so a
-//! launch under a grant that holds a token is refused before it presents it.
-//! The registration under a grant that rule 5 requires is recorded as an open
-//! item in
-//! `issues/2026-12-09-a-third-party-grant-launch-is-refused-at-sandbox-admission-before-it-registers.org`.
+//! This release starts no session under a third-party grant: `ah agent start`
+//! refuses such a launch when it selects its sandbox, before anything else,
+//! naming the profile the grant needs (`specs/Sandbox-Profiles.md`
+//! § "Third-party grants in this release"), so a launch under a grant that
+//! holds a token is refused before it presents it.
 //!
 //! What is real: the `ah` binary this crate builds, run as a person or a
 //! server runs it, against an `AH_HOME` and a daemon of the test's own
@@ -118,9 +110,10 @@ const SUITE: &str = "session-registration-launch";
 /// The refusal ids `ah agent start` prints (`agent::start_session_registration`).
 const TOKEN_MISSING: &str = "session_registration_token_missing";
 const REGISTRATION_FAILED: &str = "session_registration_failed";
-/// The refusal id of the sandbox's backend admission for a field no launch
-/// path enforces (`sandbox_selection::NOT_ENFORCED_ID`).
-const SANDBOX_NOT_ENFORCED: &str = "sandbox_field_not_enforced";
+/// This release's refusal of every launch under a third-party grant
+/// (`ah_config_types::third_party_launch`), naming the profile.
+const THIRD_PARTY_LAUNCH_REFUSED: &str =
+    "third_party_launch_refused: third_party_native_minimal_v1";
 
 /// How long a launch, or an agent starting, may take on a loaded host.
 const DEADLINE: Duration = Duration::from_secs(180);
@@ -135,7 +128,7 @@ rw-paths = []
 overlay-paths = []
 
 [secret-shielding]
-mode = "strict"
+mode = "on"
 
 [monitoring]
 profile = "third_party_no_store"
@@ -143,18 +136,17 @@ plaintext-artifacts = false
 "#;
 
 /// The repository scope of the same control: every key the floor pins, at
-/// the value it requires.
+/// the value it requires, but the sandbox profile, whose name refuses every
+/// launch in this release.
 fn benign_repo_config() -> String {
-    format!(
-        r#"
+    r#"
 [sandbox]
 mode = "static"
-profile = "{}"
 debug = false
 allow-network = false
 
 [secret-shielding]
-mode = "strict"
+mode = "on"
 
 [[secret-shielding.secrets]]
 from-files = [".env"]
@@ -165,9 +157,8 @@ plaintext-artifacts = false
 
 [session]
 trust-class = "third-party-no-store"
-"#,
-        ah_config_types::policy_floor::THIRD_PARTY_SANDBOX_PROFILE
-    )
+"#
+    .to_string()
 }
 
 /// One isolated machine: an `AH_HOME` with its daemon, a git checkout whose
@@ -282,6 +273,19 @@ impl Machine {
         let _ = std::fs::remove_file(&self.release);
         let _ = std::fs::remove_file(&self.spawn_point_release);
         let _ = std::fs::remove_file(self.spawn_point_marker());
+        // The floor asks for the shield, and a launch without monitoring, which
+        // does not get it, is refused while the configuration has it on.
+        let shield = if grant { "on" } else { "off" };
+        for (path, text) in [
+            (self.repo.join(".agents/config.toml"), benign_repo_config()),
+            (
+                self.tmp.path().join("h/config.toml"),
+                SECURE_USER_CONFIG.to_string(),
+            ),
+        ] {
+            let text = text.replace("mode = \"on\"", &format!("mode = \"{shield}\""));
+            std::fs::write(path, text).expect("write the configuration of the launch");
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
         command.args(["agent", "start", "--agent", "claude", "--non-interactive"]);
         if !grant {
@@ -510,8 +514,8 @@ fn a_direct_launch_under_a_third_party_grant_is_refused_before_the_agent_starts(
         logged(&log)
     );
     assert!(
-        text.contains(TOKEN_MISSING) && text.contains("AH_THIRD_PARTY_GRANT"),
-        "the refusal names its id and the grant: {text}; {}",
+        text.contains(THIRD_PARTY_LAUNCH_REFUSED),
+        "the refusal names its id and the profile: {text}; {}",
         logged(&log)
     );
     assert!(
@@ -573,10 +577,9 @@ fn a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_gr
         "the launch spent its token"
     );
 
-    // Under a grant, with a valid token: the sandbox's backend admission
-    // refuses the floor's confinement profile before the launch registers
-    // (module documentation), so the server holds no record of the session
-    // and the token is unspent.
+    // Under a grant, with a valid token: this release refuses the launch
+    // before it registers (`ah_config_types::third_party_launch`), so the
+    // server holds no record of the session and the token is unspent.
     let third_party = server.session_with_token();
     let refused = machine.launch(
         true,
@@ -592,8 +595,8 @@ fn a_launch_registers_before_its_agent_starts_but_sandbox_admission_refuses_a_gr
         logged(&log)
     );
     assert!(
-        text.contains(SANDBOX_NOT_ENFORCED) && !text.contains(TOKEN_MISSING),
-        "the token was handed over and the refusal is the sandbox's: {text}; {}",
+        text.contains(THIRD_PARTY_LAUNCH_REFUSED) && !text.contains(TOKEN_MISSING),
+        "the token was handed over and the refusal is this release's: {text}; {}",
         logged(&log)
     );
     assert!(
@@ -621,15 +624,15 @@ fn a_failed_registration_stops_no_launch_and_sandbox_admission_refuses_a_grant_l
     let machine = Machine::new();
     let server = Server::start();
 
-    // Under a grant the sandbox's backend admission refuses the launch before
-    // it presents its token (module documentation), so neither failure below
+    // Under a grant this release refuses the launch before it presents its
+    // token (`ah_config_types::third_party_launch`), so neither failure below
     // is what refuses it.
     let assert_refused_by_sandbox_admission = |refused: &Launched, log: &FailureLog| {
         let text = stderr(refused);
         assert!(!refused.output.status.success(), "{}", logged(log));
         assert!(
-            text.contains(SANDBOX_NOT_ENFORCED) && !text.contains(REGISTRATION_FAILED),
-            "the refusal is the sandbox's, before registration: {text}; {}",
+            text.contains(THIRD_PARTY_LAUNCH_REFUSED) && !text.contains(REGISTRATION_FAILED),
+            "the refusal is this release's, before registration: {text}; {}",
             logged(log)
         );
         assert!(

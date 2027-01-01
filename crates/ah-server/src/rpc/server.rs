@@ -1966,7 +1966,10 @@ async fn launch_on_fleet(
             ),
         };
     };
-    let mut request = ah_core::rest_task_manager::create_task_request_for_launch(params);
+    let mut request = match ah_core::rest_task_manager::create_task_request_for_launch(params) {
+        Ok(request) => request,
+        Err(error) => return TaskLaunchResult::Failure { error },
+    };
     target.apply_placement_labels(&mut request.labels);
     match upstream.create_fleet_task(&target.server, &request).await {
         Ok(response) => TaskLaunchResult::Success {

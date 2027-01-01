@@ -222,6 +222,12 @@ pub enum DiagnosticCode {
     /// under it (`specs/Named-Starting-Points.md` § "Eligibility at admission
     /// (NSP5)"). Nothing is placed.
     NamedStartingPointSubSessionsUnsupported,
+    /// The session of a launch from a named starting point would leave
+    /// repositories of the starting point out, or a session to start another
+    /// one from does. Such a session is not started in this release
+    /// (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). Nothing is prepared.
+    NamedStartingPointLeavesRepositoriesOut,
 }
 
 impl DiagnosticCode {
@@ -263,6 +269,9 @@ impl DiagnosticCode {
             Self::SessionHistoryUndetermined => "session-history-undetermined",
             Self::NamedStartingPointSubSessionsUnsupported => {
                 "named-starting-point-sub-sessions-unsupported"
+            }
+            Self::NamedStartingPointLeavesRepositoriesOut => {
+                "named-starting-point-leaves-repositories-out"
             }
         }
     }

@@ -343,6 +343,13 @@ pub async fn run(config: BridgeConfig) {
         // The socket closed: the recording ended, or the recorder dropped
         // this follower for falling behind. Reconnecting tells them apart.
         debug!(session_id = %config.session_id, "session socket closed; reconnecting");
+        // A recorder that refuses this process closes the connection at
+        // accept; a pause keeps that from becoming a busy loop.
+        tokio::select! {
+            biased;
+            () = stopped(&mut stop) => break,
+            () = tokio::time::sleep(SOCKET_RETRY) => {}
+        }
     }
     info!(session_id = %config.session_id, "headless recording ended; closing its control link");
     // The pipe ends with its output; what it emitted last reaches the

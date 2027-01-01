@@ -29,7 +29,9 @@
 use std::path::{Path, PathBuf};
 
 use ah_config_types::policy_floor::SessionPolicy;
-use ah_config_types::sandbox::{SandboxConfig, SandboxLimits, SandboxMode};
+use ah_config_types::sandbox::{
+    PathListLauncher, SandboxConfig, SandboxLimits, SandboxMode, path_lists_refusal,
+};
 use ah_config_types::sandbox_defaults::SandboxHostCapacity;
 use ah_config_types::sandbox_profiles::{
     CatalogWarning, EffectiveConfig, FlagOverride, FlagValue, ResolutionErrorKind,
@@ -431,9 +433,12 @@ impl ExtraSelection {
 
 impl SandboxSelectionArgs {
     /// Whether the invocation asked for a sandbox explicitly: a named
-    /// selection other than `disabled`, or a bare `--sandbox`.
+    /// selection other than `disabled` (or `--sandbox none`, its deprecated
+    /// spelling), or a bare `--sandbox`.
     pub fn requests_a_sandbox(&self) -> bool {
-        self.sandbox.is_some()
+        self.sandbox
+            .as_deref()
+            .is_some_and(|name| name != DISABLED_PROFILE && name != "none")
             || self.sandbox_profile.as_deref().is_some_and(|name| name != DISABLED_PROFILE)
             || self.sandbox_type.as_deref().is_some_and(|name| name != DISABLED_PROFILE)
     }
@@ -495,6 +500,10 @@ pub struct ResolvedSandbox {
     /// `Some` when the spec was handed over by the launching parent with
     /// `--resolved-sandbox-spec` (this process did not resolve it).
     pub inherited_from: Option<PathBuf>,
+    /// Agent Harbor's own state, which the resolution hid beside what a person
+    /// or a profile named. Kept as the resolution read it: the launch changes
+    /// its environment later, and state files come and go.
+    pub own_state: Vec<PathBuf>,
 }
 
 impl ResolvedSandbox {
@@ -531,6 +540,18 @@ impl SandboxSelectionRefused {
         }
     }
 
+    /// A launch this release refuses because it is under a third-party grant
+    /// or names a third-party profile (`ah_config_types::third_party_launch`).
+    fn third_party(refused: ah_config_types::third_party_launch::ThirdPartyLaunchRefused) -> Self {
+        Self::one(SandboxResolutionError {
+            kind: ResolutionErrorKind::InvalidValue { rule: None },
+            key: None,
+            origin: None,
+            profile: Some(refused.profile.to_string()),
+            message: format!("{THIRD_PARTY_PREFIX}{refused}"),
+        })
+    }
+
     /// The stable ids of the errors, in order.
     pub fn ids(&self) -> Vec<String> {
         self.errors.errors.iter().map(error_id).collect()
@@ -542,6 +563,8 @@ impl SandboxSelectionRefused {
 fn error_id(error: &SandboxResolutionError) -> String {
     if error.message.starts_with(NOT_ENFORCED_PREFIX) {
         NOT_ENFORCED_ID.to_string()
+    } else if error.message.starts_with(THIRD_PARTY_PREFIX) {
+        ah_config_types::third_party_launch::REFUSED_ID.to_string()
     } else {
         error.kind.id().to_string()
     }
@@ -563,6 +586,9 @@ impl std::fmt::Display for SandboxSelectionRefused {
                     write!(f, "[profile {profile}] ")?;
                 }
                 f.write_str(&error.message[NOT_ENFORCED_PREFIX.len()..])?;
+            } else if let Some(refused) = error.message.strip_prefix(THIRD_PARTY_PREFIX) {
+                // `third_party_launch_refused: <profile>: <the sentence>.`, and nothing else.
+                f.write_str(refused)?;
             } else {
                 write!(f, "{error}")?;
             }
@@ -591,6 +617,36 @@ impl std::error::Error for SandboxSelectionRefused {}
 /// host (`refuse_other_kinds`).
 pub const NOT_ENFORCED_ID: &str = "sandbox_field_not_enforced";
 const NOT_ENFORCED_PREFIX: &str = "\u{0}not-enforced:";
+/// The marker of a [`SandboxSelectionRefused::third_party`] message, which is
+/// rendered as the refusal's own text.
+const THIRD_PARTY_PREFIX: &str = "\u{0}third-party-launch:";
+
+/// The one decision on a third-party launch
+/// (`ah_config_types::third_party_launch::admit_launch`), for every launch that
+/// reduces its sandbox here: the grant marker of this process, the profile a
+/// flag or `AH_SANDBOX_PROFILE` selects, every key and value of every
+/// configuration layer, and a handed-over or resolved spec.
+fn admit_third_party_launch(
+    selected: Option<&FlagValue>,
+    config: &EffectiveConfig,
+    spec: Option<&SandboxSpec>,
+) -> Result<(), SandboxSelectionRefused> {
+    let mut named: Vec<&str> = Vec::new();
+    named.extend(selected.map(|flag| flag.value.as_str()));
+    for layer in config.layers() {
+        named.extend(ah_config_types::third_party_launch::names_in_document(
+            &layer.document,
+        ));
+    }
+    if let Some(spec) = spec {
+        named.push(spec.origin.profile.as_str());
+        if spec.confinement.is_some() {
+            named.push(ah_config_types::policy_floor::THIRD_PARTY_SANDBOX_PROFILE);
+        }
+    }
+    ah_config_types::third_party_launch::admit_launch_from_env(named)
+        .map_err(SandboxSelectionRefused::third_party)
+}
 
 /// One invocation's sandbox inputs.
 #[derive(Clone, Copy, Debug)]
@@ -623,7 +679,9 @@ pub struct SandboxInvocation<'a> {
 /// # Errors
 ///
 /// [`SandboxSelectionRefused`] for conflicting selections, a resolution
-/// error, or a handed-over spec that cannot be read or does not validate.
+/// error, a handed-over spec where this process must resolve its own
+/// ([`refuse_handed_over_spec`]), or one that cannot be read or does not
+/// validate.
 pub fn resolve_invocation(
     invocation: SandboxInvocation<'_>,
     config: &EffectiveConfig,
@@ -652,6 +710,9 @@ pub fn resolve_invocation_on(
         default_profile,
     } = invocation;
     if let Some(path) = &selection.resolved_sandbox_spec {
+        // Every launch that is given the flag comes through here, whoever
+        // built its command line.
+        refuse_handed_over_spec(config, SessionPolicy::from_env(), SpecHandover::Flag)?;
         // The child of a launch that already resolved: no second description.
         // The environment is not consulted (it is the parent's, which the
         // parent already reduced); a flag here would be a second description.
@@ -670,13 +731,17 @@ pub fn resolve_invocation_on(
                     .into(),
             }));
         }
-        return read_spec_file(path).map(|spec| ResolvedSandbox {
+        let spec = read_spec_file(path)?;
+        admit_third_party_launch(None, config, Some(&spec))?;
+        return Ok(ResolvedSandbox {
             spec,
             inherited_from: Some(path.clone()),
+            own_state: sensitive_data_paths(),
         });
     }
 
     let (profile, warnings) = select(selection, extra, env)?;
+    admit_third_party_launch(profile.as_ref(), config, None)?;
     print_warnings_once(&warnings);
 
     let mut flag_overrides = env_overrides(env);
@@ -696,10 +761,108 @@ pub fn resolve_invocation_on(
     print_warnings_once(&catalog_warnings);
     let spec = resolve_sandbox_spec(&request, config, &catalog)
         .map_err(|errors| SandboxSelectionRefused { errors })?;
+    admit_third_party_launch(None, &EffectiveConfig::default(), Some(&spec))?;
     Ok(ResolvedSandbox {
         spec,
         inherited_from: None,
+        own_state: request.sensitive_data_paths,
     })
+}
+
+/// Where a spec resolved by another process would be used, for the sentence a
+/// refusal gives the person there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecHandover {
+    /// A launch that was given `--resolved-sandbox-spec`.
+    Flag,
+    /// A task that would hand the spec to an agent on this machine.
+    LocalTask,
+    /// A remote session (`ah ssh`, `ah task --remote`).
+    RemoteSession,
+    /// The task of `ah repo init`.
+    RepoInit,
+}
+
+impl SpecHandover {
+    /// What is refused, and what the person can do instead.
+    const fn sentences(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Flag => (
+                "--resolved-sandbox-spec is not accepted here",
+                "The agent must resolve its sandbox itself: start it anew without this flag (`ah \
+                 claude`, `ah agent start`)",
+            ),
+            Self::LocalTask => (
+                "the task was not started: this command would hand its agent a sandbox spec it \
+                 resolved itself, which is not accepted here",
+                "The agent must resolve its sandbox itself: start it directly (`ah claude`, `ah \
+                 agent start`), or give the task to a server (`ah task create --execution server`)",
+            ),
+            Self::RemoteSession => (
+                "the remote session was not started: this command would hand its agent a sandbox \
+                 spec it resolved itself, which is not accepted here",
+                "Remote sessions (`ah ssh`, `ah task --remote`) are not available under this \
+                 configuration",
+            ),
+            Self::RepoInit => (
+                "the initialization was not started: this command would hand its agent a sandbox \
+                 spec it resolved itself, which is not accepted here",
+                "Print the prompt with `ah repo init --dry-run` and give it to an agent you start \
+                 directly (`ah claude`), or initialize from a template without an agent (`ah repo \
+                 init --template <NAME>`)",
+            ),
+        }
+    }
+}
+
+/// Refuse a spec that another process resolved where a pin, an administrator's
+/// configuration or a third-party grant is in force
+/// (`Sandbox-Spec.md` § Crossing process boundaries): there the process that
+/// runs the agent resolves its sandbox itself. The one decision, for the
+/// process that is handed a spec and for the one about to hand it over;
+/// `handover` says which of them asks. What counts is
+/// [`BindingSource::counts`](ah_config_types::sandbox_profiles::BindingSource::counts).
+///
+/// # Errors
+///
+/// [`SandboxSelectionRefused`] with the id `sandbox_spec_handover_refused`,
+/// naming what is in force.
+pub fn refuse_handed_over_spec(
+    config: &EffectiveConfig,
+    session: SessionPolicy,
+    handover: SpecHandover,
+) -> Result<(), SandboxSelectionRefused> {
+    /// How many reasons the message names.
+    const NAMED: usize = 3;
+
+    let mut reasons = Vec::new();
+    if session == SessionPolicy::THIRD_PARTY {
+        reasons.push("a third-party grant is in force".to_string());
+    }
+    reasons.extend(
+        config
+            .binding()
+            .iter()
+            .filter(|source| source.counts())
+            .map(ToString::to_string),
+    );
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    let more = reasons.len().saturating_sub(NAMED);
+    reasons.truncate(NAMED);
+    if more > 0 {
+        reasons.push(format!("and {more} more"));
+    }
+    let because = reasons.join("; ");
+    let (refusal, instead) = handover.sentences();
+    Err(SandboxSelectionRefused::one(SandboxResolutionError {
+        kind: ResolutionErrorKind::HandedOverSpec,
+        key: None,
+        origin: None,
+        profile: None,
+        message: format!("{refusal}, because {because}. {instead}"),
+    }))
 }
 
 /// Step 1's flag part: the one profile the flags (and, below them,
@@ -968,7 +1131,8 @@ pub struct AdmittedSandbox {
 /// # Errors
 ///
 /// The backend refuses a field it cannot enforce; the refusal names it
-/// (`sandbox_field_not_enforced`).
+/// (`sandbox_field_not_enforced`). A launch asks
+/// [`refuse_unapplied_path_lists`] beside this.
 pub fn admit_sandbox(
     spec: &SandboxSpec,
     sensitive: &[PathBuf],
@@ -979,6 +1143,59 @@ pub fn admit_sandbox(
         settings: sandbox_settings(spec, sensitive),
         linux_local,
     })
+}
+
+/// Refuse a sandboxed launch whose resolved settings hide or overlay a place
+/// that its mode does not apply
+/// ([`ah_config_types::sandbox::path_lists_refusal`]), naming the setting, the
+/// entries and the mode that does. The spec holds the flags' and every
+/// configuration layer's entries alike, an administrator's included.
+///
+/// Every launch in the local sandbox asks this once, where its spec is lowered
+/// for the launch (`SandboxRunArgs::admitted_config`,
+/// `AgentStartArgs::lower_sandbox`). A command that makes something before that
+/// (a branch, a workspace, a detached child) asks it first.
+///
+/// A handed-over spec was judged by the command that wrote it. Its hidden
+/// places are not judged again: they hold Agent Harbor's own state as that
+/// process found it, which this one cannot tell from a person's entries.
+///
+/// # Errors
+///
+/// The refusal, as the command's exit-2 error (`sandbox_keys_conflict`).
+pub fn refuse_unapplied_path_lists(
+    resolved: &ResolvedSandbox,
+    launch_path: LinuxLocalLaunchPath,
+) -> Result<(), SandboxSelectionRefused> {
+    let (spec, kind) = (&resolved.spec, resolved.kind());
+    if kind == SandboxKind::Disabled {
+        return Ok(());
+    }
+    let mut settings = sandbox_settings(spec, &resolved.own_state);
+    if resolved.inherited_from.is_some() {
+        settings.blacklist_paths.clear();
+    }
+    let launcher = path_list_launcher(kind, settings.effective_mode(), launch_path);
+    match path_lists_refusal(launcher, &settings.blacklist_paths, &settings.overlay_paths) {
+        Some((key, why)) => Err(conflicting_settings(spec, key, why)),
+        None => Ok(()),
+    }
+}
+
+/// What applies the two path lists of a launch on this host.
+fn path_list_launcher(
+    kind: SandboxKind,
+    mode: SandboxMode,
+    launch_path: LinuxLocalLaunchPath,
+) -> PathListLauncher {
+    if kind != SandboxKind::Local {
+        PathListLauncher::Neither("a sandbox in a guest")
+    } else if cfg!(windows) && launch_path == LinuxLocalLaunchPath::Sandbox {
+        // `ah sandbox` asks again with the workspace provider it was given.
+        PathListLauncher::WindowsAgentHarborFs(true)
+    } else {
+        PathListLauncher::of_this_host(mode)
+    }
 }
 
 /// The `[sandbox]` settings an admitted spec lowers to (see
@@ -1218,6 +1435,21 @@ fn sandbox_settings(spec: &SandboxSpec, sensitive: &[PathBuf]) -> SandboxConfig 
     }
 }
 
+/// The refusal of a command on a platform where nothing confines `what`: exit
+/// code 2 with [`NOT_ENFORCED_ID`], before anything runs.
+#[must_use]
+pub fn platform_sandbox_unavailable(what: &str, os: &str) -> SandboxSelectionRefused {
+    SandboxSelectionRefused::one(SandboxResolutionError {
+        kind: ResolutionErrorKind::InvalidValue { rule: None },
+        key: Some("backend".into()),
+        origin: None,
+        profile: None,
+        message: format!(
+            "{NOT_ENFORCED_PREFIX}{what} cannot be confined on {os} yet, so nothing was run"
+        ),
+    })
+}
+
 /// Refuse a spec whose backend kind is not one of `supported`, naming the
 /// `backend` field (`Sandbox-Spec.md` § Backend admission: a launch path that
 /// cannot host a kind refuses it rather than run another).
@@ -1241,6 +1473,23 @@ pub fn refuse_other_kinds(
         profile: Some(spec.origin.profile.as_str().to_string()),
         message: format!("{NOT_ENFORCED_PREFIX}the {kind} kind is not available here: {why}"),
     }))
+}
+
+/// The refusal of a launch that asked for a sandbox where none can be applied:
+/// exit code 2 with [`NOT_ENFORCED_ID`], naming `backend` and the profile.
+///
+/// A launch path that cannot give the sandbox it was asked for returns this
+/// before it starts anything. It never warns and goes on, because the caller
+/// would then believe the command is confined.
+#[must_use]
+pub fn sandbox_unavailable(profile: Option<&str>, why: &str) -> SandboxSelectionRefused {
+    SandboxSelectionRefused::one(SandboxResolutionError {
+        kind: ResolutionErrorKind::InvalidValue { rule: None },
+        key: Some("backend".into()),
+        origin: None,
+        profile: profile.map(str::to_string),
+        message: format!("{NOT_ENFORCED_PREFIX}{why}"),
+    })
 }
 
 /// A configured path's leading `~` / `~/` against `$HOME` (`HostPath` keeps

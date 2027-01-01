@@ -2592,11 +2592,13 @@ pub struct CreateTaskRequest {
     pub sandbox: Option<SandboxConfig>,
     /// Outbound Secret Shielding manifest for the task.
     ///
-    /// Declares which local project secrets the LLM proxy must keep out of
-    /// provider traffic. Server-provided values merge over the executor's
-    /// user/project/org config. Secret **values** are resolved on the executor
-    /// at session start and are never returned to the caller; this block carries
-    /// only the manifest (`mode`, `patterns`, and known-value source declarations).
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
+    ///
+    /// A request cannot turn shielding on: one with the mode `on` or `strict`, with
+    /// `patterns: true` or with `secrets` is refused with `400` before anything is
+    /// created. The shield is set in the `[secret-shielding]` configuration.
     ///
     /// See `specs/Outbound-Secret-Shielding.md`.
     #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
@@ -14307,11 +14309,15 @@ pub struct CreateSessionRequest {
 
     /// Outbound Secret Shielding manifest for the session.
     ///
-    /// Declares which local project secrets the LLM proxy must keep out of
-    /// provider traffic. Server-provided values merge over the executor's
-    /// user/project/org config. Secret **values** are resolved on the executor
-    /// and never returned to the caller. See `CreateTaskRequest.secret_shielding`
-    /// and `specs/Outbound-Secret-Shielding.md`.
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
+    ///
+    /// A request cannot turn shielding on: one with the mode `on` or `strict`, with
+    /// `patterns: true` or with `secrets` is refused with `400` before anything is
+    /// created. The shield is set in the `[secret-shielding]` configuration.
+    ///
+    /// See `specs/Outbound-Secret-Shielding.md`.
     #[serde(rename = "secretShielding", skip_serializing_if = "Option::is_none")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 

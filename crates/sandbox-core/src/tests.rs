@@ -225,6 +225,7 @@ fn test_functions(source: &str) -> Vec<(String, String)> {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_process_is_pid_1() {
+    let _user_env = ScratchUserEnv::new();
     skip_in_ci!("PID namespace setup differs in CI runners");
     let _user_env = ScratchUserEnv::new();
     // Shell script that checks the shell's own PID is 1 or 2. Any other value
@@ -624,6 +625,7 @@ fn test_sandbox_environment_variables() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_tmp_isolation() {
+    let _user_env = ScratchUserEnv::new();
     skip_in_ci!("tmpfs /tmp isolation requires host mount namespace support not available in CI");
     let _user_env = ScratchUserEnv::new();
     use std::path::Path;
@@ -4514,6 +4516,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_docker_socket_inaccessible() {
+    let _user_env = ScratchUserEnv::new();
     skip_in_ci!("Docker socket environment differs in CI runners");
     let _user_env = ScratchUserEnv::new();
     // Shell script: exit 0 if neither Docker socket path is a socket; exit 1 if either is.
@@ -4600,6 +4603,7 @@ fn test_sandbox_docker_socket_inaccessible() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_docker_socket_symlink_blocked() {
+    let _user_env = ScratchUserEnv::new();
     skip_in_ci!("Docker socket environment differs in CI runners");
     let _user_env = ScratchUserEnv::new();
     // Shell script: create a symlink to /var/run/docker.sock and check if it resolves

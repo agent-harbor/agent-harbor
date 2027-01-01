@@ -675,18 +675,15 @@ async fn a_third_party_grant_session_is_refused_the_traffic_capture() -> anyhow:
         "the launch must be refused; log {}",
         log.display()
     );
-    for fragment in [
-        "ahr_raw_body_capture_forbidden",
-        "monitoring.record-llm-traffic-in-ahr",
-        "third-party-no-store",
-    ] {
-        assert!(
-            stderr.contains(fragment),
-            "{fragment} missing from the refusal; log {} ({} bytes)",
-            log.display(),
-            file_size(&log)
-        );
-    }
+    // This release refuses the launch under the grant before it reads the
+    // capture request: `third_party_launch_refused`, naming the profile.
+    let fragment = "third_party_launch_refused: third_party_native_minimal_v1";
+    assert!(
+        stderr.contains(fragment),
+        "{fragment} missing from the refusal; log {} ({} bytes)",
+        log.display(),
+        file_size(&log)
+    );
     assert!(
         !marker.exists(),
         "the agent must not run when the capture is refused"

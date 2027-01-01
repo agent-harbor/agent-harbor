@@ -403,6 +403,16 @@ fn launch(name: &str) -> Launched {
     std::fs::create_dir_all(&extension).expect("extension dir");
     std::fs::write(extension.join("extra.toml"), connector_manifest(&server))
         .expect("install the connector");
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&extension)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&extension)
+    .expect("the record of a signed install");
 
     // The vault, under the launch's AH_HOME, with the three credentials.
     let credentials = home.join("credentials");

@@ -193,7 +193,11 @@ pub enum BranchCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Enter a branch directory (execute command in branch context)
+    /// Run a command in a branch's directory
+    ///
+    /// The command starts with the branch's directory as its working directory. It is no
+    /// protection against untrusted code: run that with `ah agent start` or `ah sandbox`.
+    /// It runs on Linux; on another platform it ends with exit code 2 and nothing is run.
     Enter {
         /// Branch ID to enter
         #[arg(value_name = "BRANCH_ID")]
@@ -928,7 +932,6 @@ impl AgentHarborFsCommands {
 
         // M12: Full sandbox integration for process isolation
         // On Linux, use sandbox-core to create isolated namespaces
-        // On macOS, use ah-sandbox-macos for sandbox-exec integration
         #[cfg(target_os = "linux")]
         {
             use sandbox_core::namespaces::NamespaceConfig;
@@ -985,84 +988,14 @@ impl AgentHarborFsCommands {
             Ok(())
         }
 
-        #[cfg(target_os = "macos")]
+        // No other platform confines the command, so it is not run.
+        #[cfg(not(target_os = "linux"))]
         {
-            use ah_sandbox_macos::SbplBuilder;
-            use std::process::Command;
-
-            debug!(
-                "Executing command with macOS sandbox in branch: {:?} (branch_path: {:?})",
-                command, branch_path
-            );
-
-            // Build Seatbelt profile for macOS sandboxing
-            // Allow read/write access to the branch directory
-            let _profile = SbplBuilder::new()
-                .allow_read_subpath(branch_path.to_string_lossy().to_string())
-                .allow_write_subpath(branch_path.to_string_lossy().to_string())
-                .allow_exec_subpath("/bin")
-                .allow_exec_subpath("/usr/bin")
-                .allow_process_fork()
-                .allow_sysctl_read(true)
-                .build();
-
-            // Apply the sandbox profile before executing the command
-            // Note: This requires the ah-macos-launcher binary for proper sandbox-exec integration
-            // For now, we fall back to simple execution with cwd set to branch directory
-            // Full sandbox-exec integration is tracked in the sandbox implementation
-
-            let program = &command[0];
-            let args = if command.len() > 1 {
-                &command[1..]
-            } else {
-                &[]
-            };
-
-            // TODO: Integrate with ah-macos-launcher for full sandbox-exec support
-            // For M12, we use basic process isolation with working directory
-            let status = Command::new(program)
-                .args(args)
-                .current_dir(&branch_path)
-                .status()
-                .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
-
-            if status.success() {
-                Ok(())
-            } else {
-                let code = status.code().unwrap_or(1);
-                Err(anyhow!("command exited with status {}", code))
-            }
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            use std::process::Command;
-
-            // On other platforms, fall back to simple execution
-            debug!(
-                "Executing command without sandbox (unsupported platform): {:?}",
-                command
-            );
-
-            let program = &command[0];
-            let args = if command.len() > 1 {
-                &command[1..]
-            } else {
-                &[]
-            };
-
-            let status = Command::new(program)
-                .args(args)
-                .current_dir(&branch_path)
-                .status()
-                .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
-
-            if status.success() {
-                Ok(())
-            } else {
-                let code = status.code().unwrap_or(1);
-                Err(anyhow!("command exited with status {}", code))
-            }
+            Err(crate::sandbox_selection::platform_sandbox_unavailable(
+                "a command in an AgentHarborFS branch",
+                std::env::consts::OS,
+            )
+            .into())
         }
     }
 

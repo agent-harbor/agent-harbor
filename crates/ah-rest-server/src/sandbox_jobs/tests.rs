@@ -705,6 +705,45 @@ async fn capability_manifest_is_signed_and_labels_follow_availability() {
     );
 }
 
+/// A server whose own places forbid it creates no job on any substrate: `501`
+/// with the setting's name, and nothing is recorded.
+///
+/// Falsifying mutation: `create` does not ask `launch_refusal`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_job_is_refused_for_the_servers_places() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let fx = Fixture::new();
+    std::env::set_var("AH_HOME", fx._dir.path());
+    for name in [
+        "XDG_CONFIG_HOME",
+        "AH_USER_CONFIG_LOCATION",
+        "AH_CHAT_HISTORY_KEY_FILE",
+        "AH_RECORDINGS_DIR",
+    ] {
+        std::env::remove_var(name);
+    }
+    let m = fx.manager().await;
+    let recorded = || std::fs::read_dir(&fx.config.ledger_dir).unwrap().count();
+    let before = recorded();
+    std::env::set_var("AH_RECORDINGS_DIR", fx._dir.path().join("recordings"));
+    for substrate in [SandboxSubstrate::LocalSandbox, SandboxSubstrate::Vm] {
+        let mut request = req("refused", &["true"]);
+        request.substrate = substrate;
+        let refused = m.create(TENANT, None, request).await.expect_err("the job is refused");
+        assert_eq!(refused.status(), 501, "{refused:?}");
+        assert!(
+            refused.detail().contains("AH_RECORDINGS_DIR is set"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(recorded(), before, "a refused job was recorded");
+
+    std::env::remove_var("AH_RECORDINGS_DIR");
+    let job = m.create(TENANT, None, req("refused", &["true"])).await.expect("control").job;
+    wait_state(&m, &job.id, |j| j.state == SandboxJobState::Exited).await;
+}
+
 mod starting_points;
 mod starting_points_agentharborfs;
 

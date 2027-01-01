@@ -14,6 +14,14 @@
 //!   containers honoring HTTP `Range` (`206 Partial Content` / `416 Range Not
 //!   Satisfiable`), `Accept-Ranges: bytes`, immutable caching headers, and
 //!   strict tenant ownership enforcement.
+//!
+//! Who reads a bundle ([`resolve_readable_bundle`]): only the caller that built
+//! it, and only while that caller may address every session the bundle
+//! includes, by the rule of the session routes themselves
+//! ([`caller_may_address_session`]), asked again at every read. A bundle that
+//! records no builder or no sessions (one written before builders were
+//! recorded) is read by nobody. Every refusal is the answer an unknown bundle
+//! gets, so a refused caller cannot tell whether the bundle exists.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +30,7 @@ use ah_canvas_replay::{
     AhrcReader, BuildOptions, CompressionKind, ContainerMode, CurationConfig, RedactionConfig,
     VtIndexConfig, build_replay_bundle, serialize_manifest_json,
 };
-use ah_local_db::TenantContext;
+use ah_local_db::{TeamContext, TenantContext};
 use axum::{
     Extension, Json,
     body::Body,
@@ -38,7 +46,8 @@ use crate::ServerResult;
 use crate::ahr_events::is_safe_session_id_component;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
-use crate::handlers::sessions::require_tenant_session_row;
+use crate::handlers::sessions::caller_may_address_session;
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::session_deletion::recording_marked_deleted;
 use crate::state::AppState;
 use ah_rest_api_contract::FilterQuery;
@@ -71,6 +80,19 @@ pub struct CanvasReplayBundleRecord {
     pub campaign_id: Option<String>,
     pub created_at: String,
     pub error: Option<String>,
+    /// The caller that built the bundle, the only one who reads it
+    /// ([`resolve_readable_bundle`]). `None` in a record written before
+    /// builders were recorded: such a bundle is read by nobody.
+    #[serde(default)]
+    pub built_by: Option<CanvasReplayBundleBuilder>,
+}
+
+/// The caller that built a canvas replay bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasReplayBundleBuilder {
+    /// The authenticated user (`AuthenticatedTenantPrincipal::user_id`); `None`
+    /// for a caller that names no user (single-user servers, SDK tokens).
+    pub user_id: Option<String>,
 }
 
 /// In-memory + on-disk registry of tenant-owned canvas replay bundles.
@@ -334,6 +356,12 @@ fn locate_session_recording(roots: &[PathBuf], session_id: &str) -> Option<PathB
     None
 }
 
+fn bundle_not_found(bundle_id: &str) -> ServerError {
+    ServerError::NotFound(format!("canvas replay bundle not found: {bundle_id}"))
+}
+
+/// The bundle `bundle_id` of the caller's organization, from memory or from its
+/// tenant-scoped directory on disk (which survives a restart).
 fn resolve_bundle_for_tenant(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -349,9 +377,7 @@ fn resolve_bundle_for_tenant(
 
     if let Some(rec) = state.canvas_replay.get(bundle_id) {
         if rec.tenant_id != caller_tenant {
-            return Err(ServerError::NotFound(format!(
-                "canvas replay bundle not found: {bundle_id}"
-            )));
+            return Err(bundle_not_found(bundle_id));
         }
         return Ok(rec);
     }
@@ -372,9 +398,67 @@ fn resolve_bundle_for_tenant(
         }
     }
 
-    Err(ServerError::NotFound(format!(
-        "canvas replay bundle not found: {bundle_id}"
-    )))
+    Err(bundle_not_found(bundle_id))
+}
+
+/// The bundle `bundle_id`, if the caller may read it: the caller built it, and
+/// may address every session it includes now, by the session routes' own rule
+/// ([`caller_may_address_session`]: the selected team for a team's session,
+/// organization authority for an organization-level one; a deleted session or
+/// one of another organization is addressed by nobody). Asked at every read, so
+/// a right lost after the build closes the bundle. A record with no builder or
+/// no sessions is refused. Every refusal is [`bundle_not_found`], the answer an
+/// unknown bundle gets.
+async fn resolve_readable_bundle(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    bundle_id: &str,
+) -> ServerResult<CanvasReplayBundleRecord> {
+    let rec = resolve_bundle_for_tenant(state, team_ctx.tenant(), bundle_id)?;
+    if !record_names_caller_as_builder(&rec, principal, state.config.deployment_mode) {
+        return Err(bundle_not_found(bundle_id));
+    }
+    for session_id in &rec.session_ids {
+        if !caller_may_address_session(state, team_ctx, principal, request_principal, session_id)
+            .await?
+        {
+            return Err(bundle_not_found(bundle_id));
+        }
+    }
+    Ok(rec)
+}
+
+/// Whether `rec` records `principal` as its builder and names the sessions it
+/// includes. On a multi-tenant server a builder must name a user: callers that
+/// name none (SDK tokens and the like) are not told apart, so none of them reads
+/// a bundle there. A record with no builder or no sessions, written before
+/// builders were recorded, names nobody.
+fn record_names_caller_as_builder(
+    rec: &CanvasReplayBundleRecord,
+    principal: &AuthenticatedTenantPrincipal,
+    deployment_mode: DeploymentMode,
+) -> bool {
+    let Some(builder) = rec.built_by.as_ref() else {
+        return false;
+    };
+    let names_a_user_if_needed =
+        builder.user_id.is_some() || deployment_mode != DeploymentMode::MultiTenant;
+    builder.user_id == principal.user_id && names_a_user_if_needed && !rec.session_ids.is_empty()
+}
+
+/// The caller's identity and rights, as [`crate::handlers::sessions::session_team_scope_middleware`]
+/// takes them from the request: a missing principal is the default one, which
+/// grants nothing a present one would not.
+fn caller_principals(
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
+) -> (AuthenticatedTenantPrincipal, RequestPrincipal) {
+    (
+        principal.map(|Extension(p)| p).unwrap_or_default(),
+        request_principal.map(|Extension(p)| p).unwrap_or_default(),
+    )
 }
 
 fn parse_container_mode(raw: Option<&str>) -> ServerResult<ContainerMode> {
@@ -517,10 +601,17 @@ fn serve_slice_with_range(
 /// `POST /api/v1/replay/canvas/build` — kick off asynchronous (or `wait: true`)
 /// multi-session replay bundle indexing from local `{recordings_dir}`.
 pub async fn build_canvas_replay_bundle(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
     State(state): State<AppState>,
     Json(req): Json<BuildCanvasReplayRequest>,
 ) -> ServerResult<Response> {
+    let (principal, request_principal) = caller_principals(principal, request_principal);
+    let tenant_ctx = team_ctx.tenant().clone();
+    let builder = CanvasReplayBundleBuilder {
+        user_id: principal.user_id.clone(),
+    };
     let roots = recording_roots(&state);
     if roots.is_empty() {
         return Err(ServerError::ServiceUnavailable(
@@ -555,7 +646,10 @@ pub async fn build_canvas_replay_bundle(
 
     let is_multi_tenant = state.config.deployment_mode == DeploymentMode::MultiTenant;
 
-    // Resolve authorized session recording inputs.
+    // Resolve authorized session recording inputs. A session goes into a bundle
+    // only if the builder may address it by the session routes' own rule, which
+    // every read of the bundle asks again ([`resolve_readable_bundle`]); a named
+    // session that is refused is answered as an unknown one.
     let mut resolved_session_ids: Vec<String> = Vec::new();
     let mut input_paths: Vec<PathBuf> = Vec::new();
 
@@ -567,8 +661,10 @@ pub async fn build_canvas_replay_bundle(
                     "unsafe session id path component: {sid}"
                 )));
             }
-            if is_multi_tenant {
-                require_tenant_session_row(&state, &tenant_ctx, sid).await?;
+            if !caller_may_address_session(&state, &team_ctx, &principal, &request_principal, sid)
+                .await?
+            {
+                return Err(ServerError::SessionNotFound(sid.to_owned()));
             }
             let Some(path) = locate_session_recording(&roots, sid) else {
                 return Err(ServerError::NotFound(format!(
@@ -585,7 +681,16 @@ pub async fn build_canvas_replay_bundle(
             .await
             .map_err(|e| ServerError::Internal(format!("list tenant sessions: {e}")))?;
         for s in sessions {
-            if is_safe_session_id_component(&s.id) {
+            if is_safe_session_id_component(&s.id)
+                && caller_may_address_session(
+                    &state,
+                    &team_ctx,
+                    &principal,
+                    &request_principal,
+                    &s.id,
+                )
+                .await?
+            {
                 if let Some(path) = locate_session_recording(&roots, &s.id) {
                     resolved_session_ids.push(s.id);
                     input_paths.push(path);
@@ -623,16 +728,49 @@ pub async fn build_canvas_replay_bundle(
         }
     }
 
+    if !is_multi_tenant && req.session_ids.is_empty() {
+        // The scan found recordings; keep those the builder may address.
+        let mut kept_ids = Vec::with_capacity(resolved_session_ids.len());
+        let mut kept_paths = Vec::with_capacity(input_paths.len());
+        for (sid, path) in resolved_session_ids.drain(..).zip(input_paths.drain(..)) {
+            if !caller_may_address_session(&state, &team_ctx, &principal, &request_principal, &sid)
+                .await?
+            {
+                continue;
+            }
+            kept_ids.push(sid);
+            kept_paths.push(path);
+        }
+        resolved_session_ids = kept_ids;
+        input_paths = kept_paths;
+    }
+
     if input_paths.is_empty() {
         return Err(ServerError::NotFound(
             "no local session recordings found to index".into(),
         ));
     }
 
+    // A bundle id is built once: its directory is made here or the build is
+    // refused, so a build never writes into (and is never served from) the
+    // directory of an earlier one, and two builds of one id never share one.
     let tenant_bundles_dir = bundles_storage_dir(&state, &caller_tenant)?;
     let bundle_root = tenant_bundles_dir.join(&bundle_id);
-    std::fs::create_dir_all(&bundle_root)
+    std::fs::create_dir_all(&tenant_bundles_dir)
         .map_err(|e| ServerError::Internal(format!("create bundle directory: {e}")))?;
+    match std::fs::create_dir(&bundle_root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ServerError::Conflict(format!(
+                "bundle_id already exists: {bundle_id}"
+            )));
+        }
+        Err(e) => {
+            return Err(ServerError::Internal(format!(
+                "create bundle directory: {e}"
+            )));
+        }
+    }
 
     let ahrc_path = (mode == ContainerMode::SingleFile).then(|| bundle_root.join("bundle.ahrc"));
     let out_path = ahrc_path.clone().unwrap_or_else(|| bundle_root.clone());
@@ -650,6 +788,7 @@ pub async fn build_canvas_replay_bundle(
         campaign_id: req.campaign_id.clone(),
         created_at,
         error: None,
+        built_by: Some(builder),
     };
     state.canvas_replay.insert(record.clone());
 
@@ -745,11 +884,21 @@ pub async fn build_canvas_replay_bundle(
 
 /// `GET /api/v1/replay/canvas/{bundle_id}/status` — return current build job status.
 pub async fn get_canvas_replay_status(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
     State(state): State<AppState>,
     AxumPath(bundle_id): AxumPath<String>,
 ) -> ServerResult<Response> {
-    let rec = resolve_bundle_for_tenant(&state, &tenant_ctx, &bundle_id)?;
+    let (principal, request_principal) = caller_principals(principal, request_principal);
+    let rec = resolve_readable_bundle(
+        &state,
+        &team_ctx,
+        &principal,
+        &request_principal,
+        &bundle_id,
+    )
+    .await?;
     Ok((
         StatusCode::OK,
         Json(CanvasReplayBuildResponse::from_record(&rec)),
@@ -760,11 +909,21 @@ pub async fn get_canvas_replay_status(
 /// `GET /api/v1/replay/canvas/{bundle_id}/manifest` — return `replay-manifest.json`
 /// for a tenant-owned replay bundle.
 pub async fn get_canvas_replay_manifest(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
     State(state): State<AppState>,
     AxumPath(bundle_id): AxumPath<String>,
 ) -> ServerResult<Response> {
-    let rec = resolve_bundle_for_tenant(&state, &tenant_ctx, &bundle_id)?;
+    let (principal, request_principal) = caller_principals(principal, request_principal);
+    let rec = resolve_readable_bundle(
+        &state,
+        &team_ctx,
+        &principal,
+        &request_principal,
+        &bundle_id,
+    )
+    .await?;
     match rec.status {
         CanvasReplayBuildStatus::Building => {
             let mut resp = (
@@ -817,12 +976,22 @@ pub async fn get_canvas_replay_manifest(
 /// or `.ahrc` container assets with full HTTP `Range` (`206 Partial Content`),
 /// immutable cache headers, and tenant ownership checks.
 pub async fn get_canvas_replay_chunk(
-    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
     State(state): State<AppState>,
     AxumPath((bundle_id, raw_path)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    let rec = resolve_bundle_for_tenant(&state, &tenant_ctx, &bundle_id)?;
+    let (principal, request_principal) = caller_principals(principal, request_principal);
+    let rec = resolve_readable_bundle(
+        &state,
+        &team_ctx,
+        &principal,
+        &request_principal,
+        &bundle_id,
+    )
+    .await?;
     if rec.status != CanvasReplayBuildStatus::Ready {
         return Err(ServerError::NotFound(format!(
             "canvas replay bundle is not ready: {bundle_id}"
@@ -968,6 +1137,98 @@ mod tests {
             parse_http_byte_range(&headers, 100),
             ParsedByteRange::Unsatisfiable
         );
+    }
+
+    fn record(built_by: Option<Option<&str>>, session_ids: &[&str]) -> CanvasReplayBundleRecord {
+        CanvasReplayBundleRecord {
+            bundle_id: "b".into(),
+            tenant_id: "t".into(),
+            status: CanvasReplayBuildStatus::Ready,
+            mode: ContainerMode::Directory,
+            bundle_root: PathBuf::from("/nonexistent"),
+            ahrc_path: None,
+            session_ids: session_ids.iter().map(|s| (*s).to_owned()).collect(),
+            title: None,
+            campaign_id: None,
+            created_at: String::new(),
+            error: None,
+            built_by: built_by.map(|user| CanvasReplayBundleBuilder {
+                user_id: user.map(str::to_owned),
+            }),
+        }
+    }
+
+    fn caller(user: Option<&str>) -> AuthenticatedTenantPrincipal {
+        AuthenticatedTenantPrincipal {
+            user_id: user.map(str::to_owned),
+            role: Some("owner".into()),
+        }
+    }
+
+    #[test]
+    fn a_bundle_names_only_its_own_builder() {
+        let mt = DeploymentMode::MultiTenant;
+        let rec = record(Some(Some("ann")), &["s1"]);
+        assert!(record_names_caller_as_builder(
+            &rec,
+            &caller(Some("ann")),
+            mt
+        ));
+        assert!(!record_names_caller_as_builder(
+            &rec,
+            &caller(Some("bob")),
+            mt
+        ));
+        assert!(!record_names_caller_as_builder(&rec, &caller(None), mt));
+    }
+
+    #[test]
+    fn a_builder_without_a_user_reads_only_off_a_multi_tenant_server() {
+        let rec = record(Some(None), &["s1"]);
+        assert!(!record_names_caller_as_builder(
+            &rec,
+            &caller(None),
+            DeploymentMode::MultiTenant
+        ));
+        assert!(record_names_caller_as_builder(
+            &rec,
+            &caller(None),
+            DeploymentMode::SingleUser
+        ));
+        assert!(!record_names_caller_as_builder(
+            &rec,
+            &caller(Some("ann")),
+            DeploymentMode::SingleUser
+        ));
+    }
+
+    #[test]
+    fn a_record_without_a_builder_or_sessions_names_nobody() {
+        for mode in [DeploymentMode::SingleUser, DeploymentMode::MultiTenant] {
+            assert!(!record_names_caller_as_builder(
+                &record(None, &["s1"]),
+                &caller(None),
+                mode
+            ));
+            assert!(!record_names_caller_as_builder(
+                &record(None, &["s1"]),
+                &caller(Some("ann")),
+                mode
+            ));
+            assert!(!record_names_caller_as_builder(
+                &record(Some(Some("ann")), &[]),
+                &caller(Some("ann")),
+                mode
+            ));
+        }
+    }
+
+    #[test]
+    fn a_record_written_before_builders_were_recorded_still_parses_without_one() {
+        let mut value = serde_json::to_value(record(Some(Some("ann")), &["s1"])).unwrap();
+        value.as_object_mut().unwrap().remove("built_by");
+        let old: CanvasReplayBundleRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(old.built_by, None);
     }
 
     #[test]

@@ -68,8 +68,8 @@ are mounted when `AppState::mock_control_state` is `Some(...)`.
 The mock server authenticates no caller, on these routes or any other:
 `tenant_id` and `project_id` partition test fixtures, not identities, and
 whoever reaches the port can read captured requests and change or reset any
-fixture. It is bound to loopback (the default `--bind`) or to a network that
-only the tests reach.
+fixture. So it serves loopback only and refuses to start with another
+`--bind`, with `--named-api-keys-file` too: these routes ask for no key.
 
 ### `POST /__mock__/expect`
 
@@ -171,7 +171,7 @@ Retrieve captured requests, optionally filtered by URL pattern and/or method.
 
 | Flag                            | Default           | Description                                                                                  |
 | ------------------------------- | ----------------- | -------------------------------------------------------------------------------------------- |
-| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address                                                                                 |
+| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address, loopback only                                                                  |
 | `--cors`                        | off               | Enable CORS headers                                                                          |
 | `--log-level <LEVEL>`           | `info`            | Log level (`trace`, `debug`, `info`, `warn`, `error`)                                        |
 | `--scenario <PATH>`             | _(none)_          | Scenario file or directory (repeatable)                                                      |

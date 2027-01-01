@@ -605,16 +605,21 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // FM31 of the same milestones file builds it; the commit that adds the
     // command removes this line.
     "ah agent bundle",
-    // On-demand chat sync, specified in specs/CLI/chat-history.md and not
-    // implemented yet. HSS6 of
-    // milestones/2026-11-23-Hub-Synced-Session-Search.milestones.org builds
-    // it; the commit that adds the command removes this line.
-    "ah chat-history sync",
     // Writing a branch's files into a new folder, specified in
     // specs/CLI/snapshot.md and not implemented yet. WA3o of
     // milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org
     // builds it; the commit that adds the command removes this line.
     "ah branch export",
+    // The opt-in managed home of a GUI application, specified in
+    // specs/CLI/agent-config.md and not implemented yet. SAC-M17 of
+    // milestones/2026-12-04-Shared-Agent-Configuration.milestones.org builds
+    // `sign-in` and `remove`; the commit that adds the command removes this line.
+    "ah agent-config managed-home",
+    // Giving a directory on ZFS a dataset of its own, specified in
+    // specs/CLI/workspace.md and not implemented yet. M23 of
+    // milestones/Task-Resource-Management.milestones.org builds it; the commit
+    // that adds the command removes this line.
+    "ah workspace dataset",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

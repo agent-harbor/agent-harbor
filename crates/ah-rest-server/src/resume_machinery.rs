@@ -147,8 +147,8 @@ impl ResumeContext {
 /// (`provision_workspace` passes `--fs-snapshots git` for it). Every other mode
 /// leaves the provider to detection.
 pub fn workspace_provider_for_mode(mode: &str) -> Option<SnapshotProviderKind> {
-    match mode {
-        "git_worktree" | "worktree" => Some(SnapshotProviderKind::Git),
+    match crate::executor::cli_working_copy_mode(mode) {
+        "worktree" => Some(SnapshotProviderKind::Git),
         _ => None,
     }
 }
@@ -1638,6 +1638,23 @@ mod tests {
     use std::fs::File;
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A session in a Git worktree is resumed with the Git provider, however its
+    /// record spells the mode.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_spelling_of_a_git_worktree_resumes_in_one() {
+        for mode in ["git_worktree", "git-worktree", "worktree", "Worktree"] {
+            assert_eq!(
+                workspace_provider_for_mode(mode),
+                Some(SnapshotProviderKind::Git),
+                "the mode {mode:?}"
+            );
+        }
+        for mode in ["", "in_place", "overlay", "isolated", "unknown"] {
+            assert_eq!(workspace_provider_for_mode(mode), None, "the mode {mode:?}");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -935,6 +935,60 @@ async fn rest_endpoint_rejects_non_image_starting_point_provenance_before_launch
     harness.handle.abort();
 }
 
+/// An agent in a guest runs without the proxy that masks: the launch is refused
+/// while the organization's settings have secret shielding on, before a machine is
+/// started.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_refuses_a_launch_while_secret_shielding_is_on() {
+    let harness = spawn_server(Duration::from_millis(10)).await;
+    let launch = || async {
+        Client::new()
+            .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+            .json(&json!({
+                "vm_orchestrator": "devcontainer",
+                "vm_name": "shielded",
+                "agent": "claude",
+                "prompt": "hi",
+                "server_url": "https://127.0.0.1:9443",
+                "org_id": "lr3-test-tenant",
+                "enrollment_timeout_ms": 5_000
+            }))
+            .send()
+            .await
+            .expect("post the launch")
+    };
+    let store = ah_local_db::ConfigFragmentsStore::new(harness.db.pool());
+    // Nobody who configured nothing notices anything.
+    let response = launch().await;
+    let answered = response.status().as_u16();
+    let text = response.text().await.expect("the answer");
+    assert_eq!(answered, 200, "without any settings: {text}");
+    for (mode, status) in [("strict", 400), ("on", 400), ("off", 200)] {
+        let fragment = ah_local_db::NewConfigFragment {
+            scope: ah_local_db::FragmentScope::Org,
+            scope_key: String::new(),
+            fragment_name: "shield".to_string(),
+            document: json!({ "secret-shielding": { "mode": mode } }),
+            enforced: Vec::new(),
+            updated_by: None,
+        };
+        let org = TenantContext::default();
+        store
+            .upsert_fragment(org.org_id().as_str(), &fragment)
+            .await
+            .expect("the organization's settings");
+        let response = launch().await;
+        let answered = response.status().as_u16();
+        let text = response.text().await.expect("the answer");
+        assert_eq!(answered, status, "{mode}: {text}");
+        let launched = harness.launcher.recorded_launch_calls().await.len();
+        assert_eq!(launched, 1 + usize::from(status == 200), "{mode}");
+        let refused = text.contains("nothing was started");
+        assert_eq!(refused, status == 400, "{text}");
+    }
+    harness.handle.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rest_endpoint_binds_starting_point_provenance_to_tenant_record_and_launch_image() {
     let mut log = TestLog::new("rest-endpoint-binds-starting-point-provenance");

@@ -75,6 +75,7 @@ pub mod status_bar_widgets;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod third_party;
 pub mod update;
 pub mod update_policy;
 pub mod with_selection;

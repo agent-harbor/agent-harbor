@@ -537,6 +537,128 @@ fn the_sensitive_state_is_not_handed_over_as_a_user_blacklist() {
     assert_eq!(lowered.blacklist_paths, vec!["/mine".to_string()]);
 }
 
+/// The refusal of `resolved` on `path`, as its launch asks for it.
+#[cfg(target_os = "linux")]
+fn path_list_refusal(resolved: &ResolvedSandbox, path: LinuxLocalLaunchPath) -> Option<String> {
+    match refuse_unapplied_path_lists(resolved, path) {
+        Ok(()) => None,
+        Err(refused) => {
+            assert_eq!(refused.ids(), ["sandbox_keys_conflict"], "{refused}");
+            Some(refused.to_string())
+        }
+    }
+}
+
+/// A hidden or an overlaid place is refused in the dynamic mode, the default,
+/// on both launch paths and whichever source named it: a flag, a person's
+/// file, a repository's (which may add a hidden place, so only that list is
+/// given there), the selected profile. The refusal names the
+/// setting, the entry and the mode that applies it. The same settings in the
+/// static mode, and an empty list, are admitted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_list_is_refused_in_the_dynamic_mode_whatever_named_it() {
+    let layer = |tag: &str, tier, document| {
+        EffectiveConfig::new(vec![ConfigLayerView {
+            scope: ScopeRef::new(tag, tier),
+            origin: None,
+            document,
+        }])
+    };
+    for (key, flag) in [
+        ("blacklist-paths", "--blacklist"),
+        ("overlay-paths", "--overlay"),
+    ] {
+        let sources = |mode: &str, entries: serde_json::Value| {
+            let section = serde_json::json!({"sandbox": {"mode": mode, key: entries}});
+            let profile = serde_json::json!({
+                "sandbox": {"profile": "mine"},
+                "sandbox-profiles": {"mine": {"extends": "local", "mode": mode, key: entries}},
+            });
+            let mut sources = vec![
+                ("user", ConfigScopeTier::Configured, section),
+                ("profile", ConfigScopeTier::Configured, profile),
+            ];
+            if key == "blacklist-paths" && mode == "dynamic" {
+                let added = serde_json::json!({"sandbox": {key: entries}});
+                sources.push(("repo", ConfigScopeTier::Untrusted, added));
+            }
+            sources
+        };
+        for path in [AGENT_START, LinuxLocalLaunchPath::Sandbox] {
+            let by_flag = |mode: &[&str]| {
+                let args = [mode, &[flag, "/srv/place"]].concat();
+                path_list_refusal(&resolve(&args).expect("resolves"), path)
+            };
+            let why = by_flag(&[]).unwrap_or_else(|| panic!("{flag} on {path:?} was admitted"));
+            for part in [
+                format!("sandbox.{key} names \"/srv/place\""),
+                "--sandbox-mode static".to_string(),
+            ] {
+                assert!(why.contains(&part), "{part:?} missing: {why}");
+            }
+            assert_eq!(by_flag(&["--mode", "static"]), None, "{flag} on {path:?}");
+
+            for (mode, entries, refused) in [
+                ("dynamic", serde_json::json!(["/srv/place"]), true),
+                ("dynamic", serde_json::json!([]), false),
+                ("static", serde_json::json!(["/srv/place"]), false),
+            ] {
+                for (source, tier, document) in sources(mode, entries.clone()) {
+                    let what = format!("{key} = {entries} from {source}, {mode}, {path:?}");
+                    let resolved =
+                        resolve_with(&[], &BTreeMap::new(), &layer(source, tier, document))
+                            .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    let why = path_list_refusal(&resolved, path);
+                    assert_eq!(why.is_some(), refused, "{what}: {why:?}");
+                    assert!(
+                        why.is_none_or(|why| why.contains("/srv/place")),
+                        "{what}: the entry is named"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A launch with nothing configured is not refused for Agent Harbor's own
+/// state, which every spec hides, wherever this process would look for that
+/// state later; neither is a launch without a sandbox, nor a handed-over spec,
+/// whose hidden places the command that wrote it has judged. An overlay in a
+/// handed-over spec is judged.
+#[test]
+fn the_state_every_spec_hides_is_no_refusal() {
+    let refusal = |resolved: &ResolvedSandbox| refuse_unapplied_path_lists(resolved, AGENT_START);
+    let state = PathBuf::from("/srv/moved-state/daemon.sqlite");
+    let mut resolved = resolve(&[]).expect("resolves");
+    assert!(
+        !resolved.own_state.is_empty() && !resolved.spec.filesystem.hidden_paths.is_empty(),
+        "vacuity: the spec hides that state"
+    );
+    assert_eq!(refusal(&resolved), Ok(()));
+
+    // State that lies where a later look, in another environment, would not
+    // find it.
+    resolved.spec.filesystem.hidden_paths =
+        resolve(&["--blacklist", "/srv/moved-state/daemon.sqlite"])
+            .expect("resolves")
+            .spec
+            .filesystem
+            .hidden_paths;
+    resolved.own_state.push(state);
+    assert_eq!(refusal(&resolved), Ok(()));
+    assert_eq!(
+        refusal(&resolve(&["--no-sandbox"]).expect("resolves")),
+        Ok(())
+    );
+
+    for (flag, judged) in [("--blacklist", false), ("--overlay", true)] {
+        let mut handed = resolve(&[flag, "/srv/place"]).expect("resolves");
+        handed.inherited_from = Some("/srv/spec.json".into());
+        assert_eq!(refusal(&handed).is_err(), judged, "{flag}");
+    }
+}
+
 #[test]
 fn selection_cli_args_round_trip() {
     for args in [
@@ -561,20 +683,38 @@ fn selection_cli_args_round_trip() {
 /// lowers a confinement spec without the router's witness.
 #[test]
 fn a_third_party_confinement_spec_is_never_lowered() {
-    let resolved = resolve(&[
-        "--sandbox-profile",
-        ah_config_types::policy_floor::THIRD_PARTY_SANDBOX_PROFILE,
-    ])
+    // This release refuses a command that names the profile before it
+    // resolves (`ah_config_types::third_party_launch`), so the spec below is
+    // the built-in's, resolved by the profile resolver itself.
+    let profile = ah_config_types::policy_floor::THIRD_PARTY_SANDBOX_PROFILE;
+    let named = resolve(&["--sandbox-profile", profile]).expect_err("the name is refused");
+    assert_eq!(
+        named.ids(),
+        vec![ah_config_types::third_party_launch::REFUSED_ID]
+    );
+    let config = EffectiveConfig::default();
+    let spec = resolve_sandbox_spec(
+        &SandboxRequest {
+            profile: Some(FlagValue {
+                value: profile.to_string(),
+                flag: "--sandbox-profile".to_string(),
+            }),
+            default_profile: DEFAULT_PROFILE.to_string(),
+            ..SandboxRequest::default()
+        },
+        &config,
+        &SandboxProfileCatalog::from_config(&config),
+    )
     .expect("the built-in resolves");
     assert!(
-        resolved.spec.confinement.is_some(),
+        spec.confinement.is_some(),
         "the built-in carries its confinement"
     );
-    let refused = lower_to_sandbox_config(&resolved.spec, &sensitive_data_paths(), AGENT_START)
+    let refused = lower_to_sandbox_config(&spec, &sensitive_data_paths(), AGENT_START)
         .expect_err("a confinement spec is not lowered");
     assert_eq!(refused.ids(), vec![NOT_ENFORCED_ID]);
 
-    let mut only_confinement = resolved.spec.clone();
+    let mut only_confinement = spec.clone();
     only_confinement.network = NetworkPolicy::None;
     only_confinement.filesystem.host_view = HostView::Full;
     // The profile also turns the nesting and `process` switches off, which

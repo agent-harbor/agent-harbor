@@ -193,6 +193,19 @@ impl SandboxOutput {
             self.stderr
         );
     }
+    /// The launch was refused for `key` before its command ran.
+    fn assert_refused(&self, key: &str) {
+        assert!(
+            self.status_code == Some(2)
+                && self.stderr.contains(&format!("sandbox.{key} names"))
+                && self.stdout.is_empty(),
+            "expected a refusal of sandbox.{key} (exit 2, no output of the command), got {:?}.\n\
+             stdout:\n{}\n\nstderr:\n{}",
+            self.status_code,
+            self.stdout,
+            self.stderr
+        );
+    }
     fn assert_no_sentinel(&self, sentinel: &str) {
         assert!(
             !self.stdout.contains(sentinel),
@@ -306,6 +319,12 @@ read_op() {
 // ===== Skip helpers — provider availability =====
 
 static PROVIDER_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
+/// Whether `ah sandbox` applies `--overlay` and `--blacklist` in its default
+/// mode here. Linux applies them in the static mode alone and macOS in none, so
+/// there the launches below are refused before a workspace is prepared, and
+/// need no provider.
+const APPLIES_PATH_LISTS: bool = cfg!(windows);
 
 fn skip_if_provider_unavailable(name: &str) -> bool {
     // Bench harness already auto-skips when a provider's prerequisites
@@ -447,7 +466,9 @@ fn workspace_cow_writes_dont_leak_to_host() {
 /// discarded at teardown.
 #[test]
 fn overlay_cache_reads_host_data_writes_stay_session_local() {
-    if skip_if_provider_unavailable("overlay_cache_reads_host_data_writes_stay_session_local") {
+    if APPLIES_PATH_LISTS
+        && skip_if_provider_unavailable("overlay_cache_reads_host_data_writes_stay_session_local")
+    {
         return;
     }
     let ws = fresh_workspace();
@@ -466,6 +487,10 @@ fn overlay_cache_reads_host_data_writes_stay_session_local() {
         &[("--overlay", &cache.path().to_string_lossy())],
         &cmd,
     );
+    if !APPLIES_PATH_LISTS {
+        out.assert_refused("overlay-paths");
+        return;
+    }
 
     // Existing host cache data MUST be readable through the overlay.
     out.assert_sentinel("READ_OK:");
@@ -564,7 +589,9 @@ fn persistent_carveout_writes_persist_past_teardown() {
 /// reads must not surface host content.
 #[test]
 fn blacklisted_path_denies_read_and_does_not_leak_contents() {
-    if skip_if_provider_unavailable("blacklisted_path_denies_read_and_does_not_leak_contents") {
+    if APPLIES_PATH_LISTS
+        && skip_if_provider_unavailable("blacklisted_path_denies_read_and_does_not_leak_contents")
+    {
         return;
     }
     let ws = fresh_workspace();
@@ -583,6 +610,10 @@ fn blacklisted_path_denies_read_and_does_not_leak_contents() {
         &[("--blacklist", &secret_dir.path().to_string_lossy())],
         &cmd,
     );
+    if !APPLIES_PATH_LISTS {
+        out.assert_refused("blacklist-paths");
+        return;
+    }
     out.assert_sentinel("READ_DENIED:");
     out.assert_no_sentinel("READ_OK:");
     assert!(
@@ -635,7 +666,9 @@ fn drive_wide_default_deny_blocks_writes_outside_workspace() {
 fn test_parked_directory_is_hidden_on_every_platform() {
     // WA3 requires this probe to run: where the provider is unavailable it
     // fails, naming why, rather than recording a skip that reads as a pass.
-    require_provider("test_parked_directory_is_hidden_on_every_platform");
+    if APPLIES_PATH_LISTS {
+        require_provider("test_parked_directory_is_hidden_on_every_platform");
+    }
     let ws = fresh_workspace();
     let parked_repo = ws.path().join(".ah-parked").join("excluded-repo");
     std::fs::create_dir_all(&parked_repo).expect("create parked repo");
@@ -657,6 +690,10 @@ fn test_parked_directory_is_hidden_on_every_platform() {
         &[("--blacklist", &parking.to_string_lossy())],
         &cmd,
     );
+    if !APPLIES_PATH_LISTS {
+        out.assert_refused("blacklist-paths");
+        return;
+    }
     // Vacuity guard: the workspace itself is readable in the same command.
     out.assert_sentinel("READ_OK:");
     assert!(

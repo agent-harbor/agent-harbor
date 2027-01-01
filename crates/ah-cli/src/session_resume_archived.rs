@@ -950,6 +950,7 @@ pub async fn run_launch_under_record(
         follow_in_place,
         env,
     } = *launch;
+    crate::shield_refusal::refuse_an_agent_without_the_proxy(Some(cwd), "a resume")?;
     if let Some(parent) = recording.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", recording.display()))?;
@@ -1503,6 +1504,16 @@ impl NativeSessionRef {
     pub fn label(&self) -> String {
         format!("{}:{}", self.agent.as_str(), self.native_session_id)
     }
+}
+
+/// `ah session resume --native` is not available in this release: refused
+/// before its other flags are read and before a server is asked, in the words
+/// the server's route answers with.
+pub fn refuse_native_resume_in_this_release() -> Result<()> {
+    bail!(
+        "{}",
+        ah_rest_api_contract::NATIVE_SESSION_RESUME_UNAVAILABLE
+    )
 }
 
 /// `ah session resume --native <agent>:<native-id> --executor <e>`.

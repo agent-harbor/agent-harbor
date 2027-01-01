@@ -25,6 +25,7 @@ pub mod schema;
 // the checked-in copy still matches. It lives in `src/` so it can be unit-tested
 // (a build script cannot be).
 pub mod schema_gate;
+pub mod shield_refusal;
 pub mod workspace_file;
 pub mod writer;
 
@@ -101,6 +102,74 @@ impl Resolved {
     /// tier it was loaded at, and its file or database fragment.
     pub fn sandbox_effective_config(&self) -> ah_config_types::sandbox_profiles::EffectiveConfig {
         ah_config_types::sandbox_profiles::EffectiveConfig::new(self.layer_views())
+            .with_binding(self.binding_sources())
+    }
+
+    /// What in this configuration binds every launch under it: an
+    /// administrator's layers, a file or database layer that could not be used
+    /// as a whole (nobody knows what it holds), and the pins in force that an
+    /// administrator, the user or an enrolled workspace file set. A pin of an
+    /// untrusted layer is left out: it cannot be on a sandbox setting
+    /// ([`layer_pins`]).
+    fn binding_sources(&self) -> Vec<ah_config_types::sandbox_profiles::BindingSource> {
+        use ah_config_types::sandbox_profiles::BindingSource;
+
+        let administrators = self
+            .layer_views()
+            .into_iter()
+            .zip(&self.layers)
+            .filter(|(_, layer)| administrative(layer.scope))
+            .map(|(view, _)| BindingSource::Administrator {
+                keys: set_keys(&view.document),
+                scope: view.scope.tag,
+                origin: view.origin,
+            });
+        // A value of another kind is taken out of a database layer. The layer
+        // is still an administrator's word on that key.
+        let ignored = self
+            .layer_errors
+            .iter()
+            .filter(|error| {
+                error.kind == LayerLoadErrorKind::ValueIgnored && administrative(error.scope)
+            })
+            .map(|error| BindingSource::Administrator {
+                scope: error.scope.policy_tag().to_string(),
+                origin: Some(error.path.display().to_string()),
+                keys: error
+                    .faults
+                    .iter()
+                    .filter_map(|fault| match fault {
+                        LayerFault::Key { key, .. } => Some(key.clone()),
+                        LayerFault::Syntax { .. } => None,
+                    })
+                    .collect(),
+            });
+        let unreadable = self
+            .layer_errors
+            .iter()
+            .filter(|error| match error.kind {
+                LayerLoadErrorKind::Unreadable | LayerLoadErrorKind::Invalid => {
+                    read_from_a_source(error.scope)
+                }
+                // The layer was read; all of it but that value applies.
+                LayerLoadErrorKind::ValueIgnored => false,
+            })
+            .map(|error| BindingSource::Unreadable {
+                scope: error.scope.policy_tag().to_string(),
+                origin: error.path.display().to_string(),
+            });
+        // From the layers, not `provenance.pinned_by`: that names only the
+        // lowest layer that pins a key, which may be an untrusted one below
+        // the user's.
+        let pins: std::collections::BTreeSet<String> = self
+            .layers
+            .iter()
+            .filter(|layer| layer.tier != ConfigScopeTier::Untrusted)
+            .flat_map(|layer| enforcement_from_layer(&layer.json).keys)
+            .filter(|key| self.provenance.enforced.contains(key))
+            .collect();
+        let pins = pins.into_iter().map(|key| BindingSource::Pin { key });
+        administrators.chain(ignored).chain(unreadable).chain(pins).collect()
     }
 
     /// Every layer, lowest precedence first, as the consumers that merge a
@@ -139,6 +208,59 @@ impl Resolved {
         consent: &dyn ah_config_types::agent_config::ConsentLookup,
     ) -> ah_config_types::agent_config::AgentConfigResolution {
         ah_config_types::agent_config::resolve_agent_config(&self.layer_views(), session, consent)
+    }
+}
+
+/// What `document` sets: a dotted key for each entry of a top-level table, and
+/// the key itself for anything else (an empty table included).
+fn set_keys(document: &J) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (key, value) in document.as_object().into_iter().flatten() {
+        match value.as_object().filter(|table| !table.is_empty()) {
+            Some(table) => keys.extend(table.keys().map(|entry| format!("{key}.{entry}"))),
+            None => keys.push(key.clone()),
+        }
+    }
+    keys
+}
+
+/// Whether an administrator, not the user or a repository, writes the layer at
+/// `scope`. Without a wildcard, so that a new scope is decided here.
+const fn administrative(scope: Scope) -> bool {
+    match scope {
+        Scope::System
+        | Scope::Managed
+        | Scope::DbOrg
+        | Scope::DbTeam
+        | Scope::DbWorkspace
+        | Scope::DbRepo => true,
+        Scope::BuiltIn
+        | Scope::WorkspaceFile
+        | Scope::User
+        | Scope::Repo
+        | Scope::RepoUser
+        | Scope::Env
+        | Scope::CliConfig
+        | Scope::Flags => false,
+    }
+}
+
+/// Whether the layer at `scope` comes from a file or a database, which can be
+/// there and not be readable. Without a wildcard, like [`administrative`].
+const fn read_from_a_source(scope: Scope) -> bool {
+    match scope {
+        Scope::System
+        | Scope::Managed
+        | Scope::DbOrg
+        | Scope::DbTeam
+        | Scope::WorkspaceFile
+        | Scope::User
+        | Scope::DbWorkspace
+        | Scope::Repo
+        | Scope::DbRepo
+        | Scope::RepoUser
+        | Scope::CliConfig => true,
+        Scope::BuiltIn | Scope::Env | Scope::Flags => false,
     }
 }
 
@@ -2959,6 +3081,519 @@ mod managed_layer_tests {
         std::env::set_var(paths::MANAGED_CONFIG_ENV, "relative/managed.toml");
         assert_eq!(paths::managed_config_path(&paths.system), None);
         assert_eq!(load_all(&paths, None)?.json["editor"], "system");
+        Ok(())
+    }
+
+    /// `source` as `kind scope-or-key`.
+    fn describe(source: &ah_config_types::sandbox_profiles::BindingSource) -> String {
+        use ah_config_types::sandbox_profiles::BindingSource;
+        match source {
+            BindingSource::Administrator { scope, .. } => format!("administrator {scope}"),
+            BindingSource::Unreadable { scope, .. } => format!("unreadable {scope}"),
+            BindingSource::Pin { key } => format!("pin {key}"),
+        }
+    }
+
+    /// What binds the launches under `resolved`.
+    fn binding_of(resolved: &Resolved) -> Vec<String> {
+        resolved.sandbox_effective_config().binding().iter().map(describe).collect()
+    }
+
+    /// A sandbox setting without a pin.
+    const SETTING: &str = "[sandbox]\ndebug = false\n";
+    /// A pin on that setting, and nothing else.
+    const PIN: &str = "enforced = [\"sandbox.debug\"]\n";
+    /// What does not parse.
+    const BROKEN: &str = "editor = [unterminated";
+    /// No source counts.
+    const NOTHING: [&str; 0] = [];
+
+    /// What counts against a handed-over sandbox spec when the layer at `scope`
+    /// holds `text` and no other layer holds anything. A workspace file is at
+    /// its enrolled revision.
+    fn counting_with(scope: Scope, text: &str) -> Result<Vec<String>> {
+        use crate::workspace_file::{
+            EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+            WorkspaceFileLayer,
+        };
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let mut paths = paths_under(root.path());
+        let managed = root.path().join("managed.toml");
+        let repo = root.path().join("repo.toml");
+        let repo_user = root.path().join("repo-user.toml");
+        paths.repo = Some(repo.clone());
+        paths.repo_user = Some(repo_user.clone());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, &managed);
+        let mut injected = Vec::new();
+        let mut workspace = None;
+        match scope {
+            Scope::System => write(&paths.system, text),
+            Scope::Managed => write(&managed, text),
+            Scope::User => write(&paths.user, text),
+            Scope::Repo => write(&repo, text),
+            Scope::RepoUser => write(&repo_user, text),
+            Scope::DbOrg | Scope::DbTeam | Scope::DbWorkspace | Scope::DbRepo => {
+                injected.push(InjectedLayer::new(scope, toml::from_str(text)?));
+            }
+            Scope::WorkspaceFile => {
+                let locator = SourceLocator {
+                    repository: ".".to_string(),
+                    path: WORKSPACE_FILE_PATH.to_string(),
+                };
+                let revision = SourceRevision::parse(&"1".repeat(40)).expect("a commit id");
+                workspace = Some(WorkspaceFileLayer {
+                    locator: locator.clone(),
+                    origin: WORKSPACE_FILE_PATH.to_string(),
+                    contents: text.to_string(),
+                    loaded_revision: LoadedRevision::Commit(revision.clone()),
+                    enrolled: Some(EnrolledSource { locator, revision }),
+                });
+            }
+            Scope::BuiltIn | Scope::Env | Scope::CliConfig | Scope::Flags => {
+                anyhow::bail!("no test sets the {scope:?} layer here")
+            }
+        }
+        let resolved = load_all_with_workspace_file(
+            &paths,
+            None,
+            &injected,
+            workspace.as_ref(),
+            FileLayerPolicy::IgnoreInvalid,
+        )?;
+        let config = resolved.sandbox_effective_config();
+        Ok(config.binding().iter().filter(|source| source.counts()).map(describe).collect())
+    }
+
+    /// The system file counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_system_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::System, SETTING)?,
+            ["administrator system"],
+            "the system file that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// The managed file counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_managed_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Managed, SETTING)?,
+            ["administrator managed"],
+            "the managed file that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// An organization's database layer counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_organization_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbOrg, SETTING)?,
+            ["administrator db-org"],
+            "an organization's database layer that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// A team's database layer counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_team_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbTeam, SETTING)?,
+            ["administrator db-team"],
+            "a team's database layer that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// A workspace's database layer counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_workspace_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbWorkspace, SETTING)?,
+            ["administrator db-workspace"],
+            "a workspace's database layer that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// A repository's database layer counts for what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_repository_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbRepo, SETTING)?,
+            ["administrator db-repo"],
+            "a repository's database layer that sets a sandbox key counts"
+        );
+        Ok(())
+    }
+
+    /// The user's file does not count for a setting without a pin.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_user_file_does_not_count() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::User, SETTING)?,
+            NOTHING,
+            "the user's file that sets a sandbox key without a pin does not count"
+        );
+        Ok(())
+    }
+
+    /// An enrolled workspace file does not count for a setting without a pin.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_workspace_file_does_not_count() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::WorkspaceFile, SETTING)?,
+            NOTHING,
+            "an enrolled workspace file that sets a sandbox key without a pin does not count"
+        );
+        Ok(())
+    }
+
+    /// A repository's file does not count for a setting without a pin.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_repository_file_does_not_count() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Repo, SETTING)?,
+            NOTHING,
+            "a repository's file that sets a sandbox key without a pin does not count"
+        );
+        Ok(())
+    }
+
+    /// A repository's file for one user does not count for a setting without a pin.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_sandbox_setting_in_the_repository_user_file_does_not_count() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::RepoUser, SETTING)?,
+            NOTHING,
+            "a repository's file for one user that sets a sandbox key without a pin does not count"
+        );
+        Ok(())
+    }
+
+    /// A pin in the system file counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_system_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::System, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in the system file counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in the managed file counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_managed_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Managed, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in the managed file counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in an organization's database layer counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_organization_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbOrg, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in an organization's database layer counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in a team's database layer counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_team_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbTeam, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in a team's database layer counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in a workspace's database layer counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_workspace_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbWorkspace, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in a workspace's database layer counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in a repository's database layer counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_repository_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbRepo, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in a repository's database layer counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in the user's file counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_user_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::User, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in the user's file counts"
+        );
+        Ok(())
+    }
+
+    /// A pin in an enrolled workspace file counts, also on a key the layer leaves unset.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_pin_in_the_workspace_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::WorkspaceFile, PIN)?,
+            ["pin sandbox.debug"],
+            "a pin in an enrolled workspace file counts"
+        );
+        Ok(())
+    }
+
+    /// The system file counts when it does not parse.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_system_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::System, BROKEN)?,
+            ["unreadable system"],
+            "the system file counts when it does not parse"
+        );
+        Ok(())
+    }
+
+    /// The managed file counts when it does not parse.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_managed_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Managed, BROKEN)?,
+            ["unreadable managed"],
+            "the managed file counts when it does not parse"
+        );
+        Ok(())
+    }
+
+    /// The user's file counts when it does not parse.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_user_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::User, BROKEN)?,
+            ["unreadable user"],
+            "the user's file counts when it does not parse"
+        );
+        Ok(())
+    }
+
+    /// A repository's file counts when it does not parse.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_repository_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Repo, BROKEN)?,
+            ["unreadable repo"],
+            "a repository's file counts when it does not parse"
+        );
+        Ok(())
+    }
+
+    /// A file that parses counts too when the schema rejects a key in it: the
+    /// whole file is left out.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_file_with_an_unknown_key_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::Repo, "[sandbox]\nno-such-key = 1\n")?,
+            ["unreadable repo"],
+            "a file with an unknown key counts"
+        );
+        Ok(())
+    }
+
+    /// A repository's file for one user counts when it does not parse.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_repository_user_file_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::RepoUser, BROKEN)?,
+            ["unreadable repo-user"],
+            "a repository's file for one user counts when it does not parse"
+        );
+        Ok(())
+    }
+
+    /// A database layer whose `sandbox` is no table counts for that key, though
+    /// the value is ignored. One with another ignored value does not count.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_an_ignored_sandbox_value_in_a_database_layer_counts() -> Result<()> {
+        assert_eq!(
+            counting_with(Scope::DbOrg, "sandbox = 3\n")?,
+            ["administrator db-org"],
+            "a sandbox value of another kind counts"
+        );
+        assert_eq!(
+            counting_with(Scope::DbOrg, "network = 3\n")?,
+            NOTHING,
+            "another ignored value does not count"
+        );
+        Ok(())
+    }
+
+    /// A database layer that is no table counts: nobody knows what it was to
+    /// hold.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_database_layer_counts() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, root.path().join("absent.toml"));
+        let broken = InjectedLayer::new(Scope::DbOrg, serde_json::json!("no table"));
+        assert_eq!(
+            binding_of(&load_all_with_injected(&paths, None, &[broken])?),
+            ["unreadable db-org"],
+            "a database layer that is no table counts"
+        );
+        Ok(())
+    }
+
+    /// A file that is there and cannot be read counts like one that does not
+    /// parse. A folder in its place cannot be read on any system.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_file_that_cannot_be_read_counts() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, root.path().join("absent.toml"));
+        std::fs::create_dir_all(&paths.user)?;
+        assert_eq!(
+            binding_of(&load_all(&paths, None)?),
+            ["unreadable user"],
+            "a file that cannot be read counts"
+        );
+        Ok(())
+    }
+
+    /// A repository's own pin binds nobody. The user's pin of the same key
+    /// does, also with an untrusted layer that pins it too.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_only_a_trusted_layers_pin_binds() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let mut paths = paths_under(root.path());
+        let repo = root.path().join("repo.toml");
+        paths.repo = Some(repo.clone());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, root.path().join("absent.toml"));
+        let pinned = "enforced = [\"editor\"]\neditor = \"vi\"\n";
+
+        write(&repo, pinned);
+        let resolved = load_all(&paths, None)?;
+        assert!(
+            resolved.provenance.enforced.contains("editor"),
+            "the repository's pin is in force for the layers above it"
+        );
+        assert_eq!(
+            binding_of(&resolved),
+            Vec::<String>::new(),
+            "a repository's own pin does not bind"
+        );
+
+        write(&paths.user, pinned);
+        assert_eq!(binding_of(&load_all(&paths, None)?), ["pin editor"]);
+        Ok(())
+    }
+
+    /// A stray `AH_SANDBOX=1` is dropped with a warning and is no file that
+    /// could hold a pin, so it binds nothing.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_stray_environment_value_does_not_bind() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, root.path().join("absent.toml"));
+        std::env::set_var("AH_SANDBOX", "1");
+        let resolved = load_all(&paths, None)?;
+        assert!(
+            resolved.layer_errors.iter().any(|error| error.scope == Scope::Env),
+            "the value is reported: {:?}",
+            resolved.layer_errors
+        );
+        assert_eq!(
+            binding_of(&resolved),
+            Vec::<String>::new(),
+            "a stray environment value does not bind"
+        );
+        Ok(())
+    }
+
+    /// An administrator's layer is listed with what it sets.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_an_administrators_layer_is_listed_with_its_keys() -> Result<()> {
+        use ah_config_types::sandbox_profiles::BindingSource;
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir()?;
+        let paths = paths_under(root.path());
+        std::env::set_var(paths::MANAGED_CONFIG_ENV, root.path().join("absent.toml"));
+        write(
+            &paths.system,
+            "editor = \"system\"\n[sandbox]\ndebug = false\n[sandbox.limits]\npids-max = 5\n\
+             [sandbox-profiles]\n",
+        );
+        let config = load_all(&paths, None)?.sandbox_effective_config();
+        let [BindingSource::Administrator { keys, .. }] = config.binding() else {
+            panic!("the system file alone binds: {:?}", config.binding());
+        };
+        let mut keys = keys.clone();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "editor",
+                "sandbox-profiles",
+                "sandbox.debug",
+                "sandbox.limits"
+            ],
+            "the keys of the system file"
+        );
         Ok(())
     }
 

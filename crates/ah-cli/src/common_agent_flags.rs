@@ -521,7 +521,7 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
-    /// Working copy mode for filesystem isolation.
+    /// Where the agent works: the current folder or a working copy of its own.
     ///
     /// Defaults to `in-place` for direct agent launchers (`ah <agent>`, `ah code`,
     /// `ah session new`) so prepending `ah` to an existing command runs directly in
@@ -707,25 +707,40 @@ pub struct CommonAgentFlags {
 
     /// Outbound Secret Shielding mode for this invocation, overriding config.
     ///
-    /// One of `off | on | strict`. `strict` fails closed on outbound bodies it
-    /// cannot fully scan and is rejected together with `--no-monitoring` because
-    /// the proxy must be in path. See
-    /// `specs/Outbound-Secret-Shielding.md`.
-    #[arg(long = "secret-shield", value_name = "off|on|strict")]
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
+    ///
+    /// One of `off | on`. `strict` is not available: a launch that asks for it
+    /// is refused, and so is one that would run without the shielding it asks
+    /// for. See `specs/Outbound-Secret-Shielding.md`.
+    #[arg(long = "secret-shield", value_name = "off|on")]
     pub secret_shield: Option<ah_config_types::secret_shielding::SecretShieldMode>,
 
     /// Add a known secret value (or read it from `@FILE`) to shield for this
     /// invocation. Repeatable.
+    ///
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
     #[arg(long = "shield-secret", value_name = "VALUE|@FILE")]
     pub shield_secret: Vec<String>,
 
     /// Add secret-bearing files (e.g. `.env`, `*.pem`) whose values should be
     /// shielded for this invocation. Repeatable.
+    ///
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
     #[arg(long = "shield-from", value_name = "PATH|GLOB")]
     pub shield_from: Vec<String>,
 
     /// Toggle the detect-secrets-style backstop for undeclared secrets for this
     /// invocation (`on` | `off`).
+    ///
+    /// Secret shielding is a help against accidental disclosure. It doesn't cover
+    /// every launch or every request, so don't rely on it to keep a secret from a
+    /// model provider.
     #[arg(long = "shield-patterns", value_name = "on|off", value_parser = parse_on_off)]
     pub shield_patterns: Option<bool>,
 
@@ -1075,6 +1090,11 @@ impl CommonAgentFlags {
     }
 
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
+        // `AgentStartArgs` has none of the shield's flags.
+        crate::shield_refusal::check_unrecorded_launch(&self)?;
+        let secret_shield_off = Some(
+            self.secret_shield == Some(ah_config_types::secret_shielding::SecretShieldMode::Off),
+        );
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
             match agent {
@@ -1168,6 +1188,7 @@ impl CommonAgentFlags {
             resume_session_file: self.resume_session_file,
             resume_recover_cwd: self.resume_recover_cwd,
             seed_dir: None,
+            secret_shield_off,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,

@@ -182,6 +182,51 @@ personal-profile resource, so nothing is hidden there.
   the first of three: the org-context grant `session.observe` and the `data_sources` scope
   follow it.
 
+### Roles that only read
+
+The organization roles `viewer` and `billing_admin` read. What they may read is decided by
+the checks above and by each route; that they change nothing, but for two short lists, is
+decided once, before any route:
+
+- **Only reads.** A request of a caller whose role in the acting organization is `viewer` or
+  `billing_admin` is refused with `403 Forbidden` unless its method is `GET` or `HEAD` or the
+  request stands on one of the two lists below. This holds for every route of the server that
+  acts in an organization, and for a route added later without anybody naming it. The role is the one
+  of the organization the request acts in: a viewer of one organization still acts in another
+  as their role there allows.
+- **The person's own things.** Both roles set their own preferences (`PUT /user/preferences`,
+  `PUT /notification-preferences`), acknowledge a notification that is addressed to them as a
+  user, and register and remove their own push subscriptions (not send a
+  test push, which makes the server call the address they registered). Another person's
+  notification, or one addressed to a role or a session, is not theirs to acknowledge. What is
+  the person's own in another sense stays refused: a proxy token, an enrolled machine, a vault
+  device, a public badge. So does the read mark of a Manager conversation, which the
+  organization shares.
+- **The billing.** A `billing_admin` changes and ends the subscription, opens the checkout and
+  the billing portal, adds and removes a payment method and sets the default one, and buys an
+  extra. A `viewer` does not.
+- **WebSockets.** A WebSocket is refused as well, on every path and before it opens, because
+  what is sent on it is no request of its own: a session's terminal, a call's audio, a
+  browser or desktop shown for remote control, and the ACP gateway, which judges the role
+  again before each session method of an open connection.
+- **Reads that change something.** A `GET` route that changes something is refused as well, and its `HEAD` with
+  it. The server keeps these routes on one list (`CHANGING_GET_ROUTES` in
+  `crates/ah-rest-server/src/read_only_roles.rs`); a new one is added there in the change that
+  adds it. A route changes something when the caller can use it to alter a stored record, what
+  a session or another person has, or what an outside service holds. A read after which the
+  server only keeps its own books (an audit line, a cache, a counter, an entry whose time had
+  run out) is a read.
+- **The answer.** The refusal is a sentence for the person: it names the role, says that the
+  request was not carried out, and says who can help.
+
+A request that acts in no organization has no organization role, and these rules do not
+apply to it: signing in and out, the account itself, creating an organization, accepting an
+invitation. A credential of a machine or of a session carries no organization role either; what
+it may do is its own rule. A single-user server has one user, its owner.
+
+The lists are `OWN_CHANGES` and `BILLING_CHANGES` in the same file; each entry is one method
+and one path. A member who starts sessions needs the role `operator`.
+
 ## Executors
 
 Executors are enrolled at one of two scopes:

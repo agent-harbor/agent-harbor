@@ -766,6 +766,151 @@ async fn a_refused_branch_leaves_no_workspace_copy_or_branch_record() -> anyhow:
     Ok(())
 }
 
+/// The child of a branch runs under a copy of its parent's sandbox. A parent
+/// whose stored sandbox hides or overlays a place the child's launch would not
+/// apply is not branched: the refusal (`400`) names the setting, and no child
+/// session or workspace copy is made. Control: without the list the same
+/// parent is branched.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_whose_launch_would_not_apply_a_path_list_is_refused() -> anyhow::Result<()> {
+    let mut log = TestLog::new("path-lists");
+    let root = tempfile::tempdir()?;
+    let (server, store) = start_server(root.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let workspace = root.path().join("workspace-path-lists");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+    let task = client.create_task(&task_request(&workspace, "parent", HashMap::new())).await?;
+    let parent_id = task.session_ids.first().expect("parent session id").clone();
+    let timeline = history(AgentType::ClaudeCode, &workspace);
+    stage(&store, &parent_id, AgentSoftware::Claude, Some(timeline)).await;
+    let snapshot = client
+        .create_session_fs_snapshot(
+            &parent_id,
+            &CreateSessionFsSnapshotRequest {
+                label: Some("fork point".to_string()),
+                description: None,
+            },
+        )
+        .await?;
+    let sessions_before = store.list_sessions(&Default::default()).await?.len();
+    for key in ["blacklist-paths", "overlay-paths", ""] {
+        let mut sandbox = serde_json::json!({ "mode": "dynamic" });
+        if !key.is_empty() {
+            sandbox[key] = serde_json::json!(["/srv/place"]);
+        }
+        let mut parent = store.get_session(&parent_id).await?.expect("the parent");
+        parent.session.sandbox = Some(serde_json::from_value(sandbox)?);
+        store.update_session(&parent_id, &parent).await?;
+        let branched = client
+            .branch_session(
+                &parent_id,
+                &SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id.clone()),
+                    name: Some(format!("child-{key}")),
+                    injected_message: Some(INJECTED.to_string()),
+                    ..SessionBranchRequest::default()
+                },
+            )
+            .await;
+        log.record(format!("{key:?}: {branched:?}"));
+        if key.is_empty() {
+            assert!(branched.is_ok(), "the control: {branched:?}");
+            continue;
+        }
+        let Err(ah_rest_client::RestClientError::ServerError { status, details }) = &branched
+        else {
+            panic!("{key}: the branch was not refused: {branched:?}");
+        };
+        assert_eq!(status.as_u16(), 400, "{key}: {details:?}");
+        assert!(
+            details.detail.contains(&format!("sandbox.{key} names \"/srv/place\"")),
+            "{key}: {details:?}"
+        );
+        assert_eq!(
+            store.list_sessions(&Default::default()).await?.len(),
+            sessions_before,
+            "{key}: a refused branch creates no child session"
+        );
+        let copies = root.path().join(".ah-session-branches");
+        assert!(
+            !copies.exists() || fs::read_dir(&copies)?.next().is_none(),
+            "{key}: a refused branch makes no workspace copy"
+        );
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// A parent stored with a sandbox profile the server does not support is not
+/// branched: the refusal (`400`) names the profile, and no child session is
+/// made. Control: under `local` the same parent is branched.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_branch_under_an_unsupported_sandbox_profile_is_refused() -> anyhow::Result<()> {
+    let mut log = TestLog::new("unsupported-profile");
+    let root = tempfile::tempdir()?;
+    let (server, store) = start_server(root.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let workspace = root.path().join("workspace-unsupported-profile");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+    let task = client.create_task(&task_request(&workspace, "parent", HashMap::new())).await?;
+    let parent_id = task.session_ids.first().expect("parent session id").clone();
+    let timeline = history(AgentType::ClaudeCode, &workspace);
+    stage(&store, &parent_id, AgentSoftware::Claude, Some(timeline)).await;
+    let snapshot = client
+        .create_session_fs_snapshot(
+            &parent_id,
+            &CreateSessionFsSnapshotRequest {
+                label: Some("fork point".to_string()),
+                description: None,
+            },
+        )
+        .await?;
+    let sessions_before = store.list_sessions(&Default::default()).await?.len();
+    for (name, supported) in [("default-tight", false), ("local", true)] {
+        let mut parent = store.get_session(&parent_id).await?.expect("the parent");
+        parent.session.sandbox = Some(serde_json::from_value(
+            serde_json::json!({ "profile": name }),
+        )?);
+        store.update_session(&parent_id, &parent).await?;
+        let branched = client
+            .branch_session(
+                &parent_id,
+                &SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id.clone()),
+                    name: Some(format!("child-{name}")),
+                    injected_message: Some(INJECTED.to_string()),
+                    ..SessionBranchRequest::default()
+                },
+            )
+            .await;
+        log.record(format!("{name}: {branched:?}"));
+        if supported {
+            assert!(branched.is_ok(), "the control: {branched:?}");
+            continue;
+        }
+        let Err(ah_rest_client::RestClientError::ServerError { status, details }) = &branched
+        else {
+            panic!("the branch under the profile {name} was not refused: {branched:?}");
+        };
+        assert_eq!(status.as_u16(), 400, "{details:?}");
+        assert!(
+            details.detail.contains(&format!("sandbox.profile {name:?} is not supported")),
+            "{details:?}"
+        );
+        assert_eq!(
+            store.list_sessions(&Default::default()).await?.len(),
+            sessions_before,
+            "a refused branch creates no child session"
+        );
+    }
+    server.stop().await;
+    Ok(())
+}
+
 /// Fails every session insert, once armed, between its row and its commit —
 /// the last point an insert can fail at — and records which sessions it
 /// failed.

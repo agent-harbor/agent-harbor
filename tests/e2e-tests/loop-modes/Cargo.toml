@@ -32,6 +32,8 @@ ureq = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+# The record of a signed install names the identity of the Extension's files.
+ah-extensions = { workspace = true }
 # The resumed-session cell's cleanup guard destroys a resume branch the server
 # did not remove through the snapshots daemon's exact-identity delete, the call
 # the server's own resume cleanup makes.

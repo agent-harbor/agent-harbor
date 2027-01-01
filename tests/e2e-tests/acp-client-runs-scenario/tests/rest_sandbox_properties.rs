@@ -571,8 +571,8 @@ async fn test_read_through_visibility() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// Requires at least one ready CoW transport (AgentHarborFS, FSKit, interpose, ZFS,
-/// or Btrfs).
+/// Requires at least one ready CoW transport (AgentHarborFS, FSKit, ZFS, or
+/// Btrfs).
 #[tokio::test]
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();

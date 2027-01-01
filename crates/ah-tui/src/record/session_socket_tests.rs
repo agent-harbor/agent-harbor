@@ -300,6 +300,78 @@ async fn a_sandboxed_follower_cannot_steer_the_session() {
     server.shutdown().await;
 }
 
+/// A sandboxed process that reaches a recorder's session socket gets nothing
+/// through it: the recorder closes the connection when it accepts it, before
+/// the backlog. A follower from this unsandboxed process gets the backlog (the
+/// control). The sandboxed process must have connected, and its connection
+/// must end while the recorder still serves.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_sandboxed_process_gets_no_output_from_the_session_socket() {
+    let dir = tempdir().expect("tmpdir");
+    let socket_path = dir.path().join("session.sock");
+    let (inject_tx, _inject_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (session_socket, mut server) = setup_session_socket(
+        &socket_path,
+        inject_tx,
+        signal_tx,
+        resize_tx,
+        answer_tx,
+        (80, 24),
+    )
+    .await
+    .expect("session socket");
+    let frame =
+        TaskManagerMessage::PtyData(b"the session's output".to_vec()).to_length_prefixed_bytes();
+    session_socket.backlog.lock().unwrap().push(frame.clone(), frame.len());
+
+    let mut sandboxed = ah_ipc::peer::sandboxed_peer::spawn(&socket_path, b"")
+        .expect("start the sandboxed process");
+    // The control: a follower from this process gets the backlog.
+    let mut host = ipc_connect(&socket_path).await.expect("connect");
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !seen.windows(frame.len()).any(|window| window == frame.as_slice()) {
+        let read = timeout(Duration::from_secs(10), host.read(&mut chunk))
+            .await
+            .expect("the host follower gets the backlog within 10s")
+            .expect("read the backlog");
+        assert!(read > 0, "the recorder closed the host follower");
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    // A refused connection is closed at accept, so the sandboxed process
+    // ends by itself while the recorder still serves; an admitted one would
+    // be kept until the recorder ends.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = sandboxed.read_until_closed();
+        let _ = done_tx.send((read, sandboxed.wait()));
+    });
+    let ended_by_itself = tokio::task::spawn_blocking(move || {
+        done_rx.recv_timeout(std::time::Duration::from_secs(20))
+    })
+    .await
+    .expect("join the wait");
+    drop(host);
+    server.shutdown().await;
+    let (read, ended) =
+        ended_by_itself.expect("the recorder closes a sandboxed connection while it serves");
+    assert_eq!(
+        ended.expect("wait for the sandboxed process"),
+        0,
+        "the sandboxed process must have connected"
+    );
+    let read = read.expect("read what the sandboxed process got");
+    assert!(
+        read.is_empty(),
+        "a sandboxed process got {} bytes from the session socket",
+        read.len()
+    );
+}
+
 /// A command-only client writes a control frame and closes without reading
 /// PTY output. Its answer must be consumed even when backlog replay cannot
 /// fit in the outbound socket buffer.

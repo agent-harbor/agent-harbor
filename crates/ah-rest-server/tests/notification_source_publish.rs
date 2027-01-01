@@ -709,7 +709,7 @@ async fn nr_source_token_issue_needs_an_admin_on_an_authenticating_hub() {
         "recipients": [MANAGER],
     });
 
-    for role in ["viewer", "member"] {
+    for role in ["user", "member"] {
         hub.log.line(&format!("POST {url} {body} (role: {role})"));
         let request = hub.client.post(&url).bearer_auth(bearer(role)).json(&body);
         let (status, refused) = hub.send(request).await;

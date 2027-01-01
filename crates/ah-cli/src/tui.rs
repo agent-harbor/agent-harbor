@@ -2825,8 +2825,11 @@ controlling TTY is available for tmux.",
             let rest_client = ah_rest_client::RestClient::from_url(&server_url, auth)?;
 
             // Use RestTaskManager for remote mode
+            let shield =
+                crate::shield_refusal::check_a_launch_on_a_server(&server_url, false, None, None);
             let task_manager: Arc<dyn ah_core::TaskManager> = Arc::new(
-                ah_core::rest_task_manager::GenericRestTaskManager::new(rest_client.clone()),
+                ah_core::rest_task_manager::GenericRestTaskManager::new(rest_client.clone())
+                    .refusing_launches(shield.err().map(|refusal| format!("{refusal:#}"))),
             );
 
             // Use RemoteWorkspaceFilesEnumerator for remote mode

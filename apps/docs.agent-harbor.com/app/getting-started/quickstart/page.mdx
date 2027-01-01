@@ -73,7 +73,7 @@ ah qwen "Add localization keys for French and German"
 ### What Happens Automatically in Minimal-Impact Mode
 
 - **Native Agent UI (`--agent-ui-style native`)**: The agent renders its own interactive terminal interface without alteration.
-- **Local OS Sandbox (`--sandbox-type local`)**: Enabled by default. Host credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`) are hidden, outbound secrets are shielded, and concurrent sessions are isolated from port conflicts and cross-session process termination.
+- **Local OS Sandbox (`--sandbox-type local`)**: Enabled by default. Host credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`) are hidden, and concurrent sessions are isolated from port conflicts and cross-session process termination.
 - **In-Place Working Copy (`--working-copy in-place`)**: The agent edits your current working tree directly unless you request an isolated branch (`--branch <name>`) or snapshot (`--from-snapshot <id>`).
 - **Live Anti-Halting Supervision & Active Proxy**: Automatically intercepts interactive prompts/pagers, diagnoses stuck child processes and test suites, detects repetition loops, and corrects mistyped commands and lint issues in flight.
 - **Session Recording & Remote Control (`events.ahr`)**: Captures a complete `.ahr` recording and, when logged in via `ah login`, streams live state to your account so you can view, answer, or control the session remotely from the Web UI, Desktop App, or your phone.

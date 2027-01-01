@@ -273,17 +273,121 @@ pub struct ConfigLayerView {
 /// state, not a misspelled key in a file).
 pub const ENVIRONMENT_SCOPE_TAG: &str = "environment";
 
+/// Something in a configuration that holds for every launch under it, whatever
+/// the launch itself asks for (`Sandbox-Spec.md` § Crossing process
+/// boundaries).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindingSource {
+    /// An administrator's layer: the system file, the account's managed file,
+    /// or a database layer.
+    Administrator {
+        /// The scope tag.
+        scope: String,
+        /// The file path or database fragment, when known.
+        origin: Option<String>,
+        /// What the layer sets: a dotted key for each entry of a top-level
+        /// table, and the key itself for anything else.
+        keys: Vec<String>,
+    },
+    /// A source of configuration that is there and was not used, so what it
+    /// holds is unknown.
+    Unreadable {
+        /// The scope tag.
+        scope: String,
+        /// The file path, or where the database layer comes from.
+        origin: String,
+    },
+    /// A key a layer pinned (`enforced`).
+    Pin {
+        /// The dotted key.
+        key: String,
+    },
+}
+
+impl BindingSource {
+    /// Whether this source counts where a spec resolved by another process is
+    /// handed over. The one place that says so: an administrator's layer or a
+    /// pin counts when it is about something the sandbox resolution reads, and
+    /// an unreadable source always, since nobody knows what it is about.
+    #[must_use]
+    pub fn counts(&self) -> bool {
+        match self {
+            Self::Administrator { keys, .. } => keys.iter().any(|key| resolution_reads(key)),
+            Self::Unreadable { .. } => true,
+            Self::Pin { key } => resolution_reads(key),
+        }
+    }
+}
+
+/// Whether the sandbox resolution reads the dotted `key`: `[sandbox]` without
+/// its `sudo` (`section_entries`) and the profiles in both spellings
+/// ([`SandboxProfileCatalog::from_config`]), each as a whole or in part.
+fn resolution_reads(key: &str) -> bool {
+    let mut parts = key.split('.');
+    match parts.next() {
+        Some(SANDBOX_SECTION_KEY) => parts.next() != Some("sudo"),
+        Some(PROFILES_KEY | LEGACY_PROFILES_KEY) => true,
+        _ => false,
+    }
+}
+
+impl fmt::Display for BindingSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Administrator {
+                scope,
+                origin: Some(origin),
+                ..
+            } => write!(
+                f,
+                "the administrator's {scope} configuration ({origin}) is in force"
+            ),
+            Self::Administrator {
+                scope,
+                origin: None,
+                ..
+            } => write!(f, "the administrator's {scope} configuration is in force"),
+            Self::Unreadable { scope, origin } => {
+                write!(f, "the {scope} configuration ({origin}) could not be used")
+            }
+            Self::Pin { key } => write!(f, "the configuration pins `{key}`"),
+        }
+    }
+}
+
 /// The configuration a resolution runs against: every layer, lowest precedence
 /// first. Merged values and per-field provenance are derived from it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectiveConfig {
     layers: Vec<ConfigLayerView>,
+    binding: Vec<BindingSource>,
 }
 
 impl EffectiveConfig {
     /// From layers ordered lowest precedence first.
     pub fn new(layers: Vec<ConfigLayerView>) -> Self {
-        Self { layers }
+        Self {
+            layers,
+            binding: Vec::new(),
+        }
+    }
+
+    /// The same configuration, which binds its launches through `binding`.
+    #[must_use]
+    pub fn with_binding(mut self, binding: Vec<BindingSource>) -> Self {
+        self.binding = binding;
+        self
+    }
+
+    /// Add a source that the loader of the layers does not see itself.
+    pub fn bind(&mut self, source: BindingSource) {
+        self.binding.push(source);
+    }
+
+    /// What binds every launch under this configuration, as the loader found
+    /// it. Empty for one built with [`Self::new`] alone.
+    pub fn binding(&self) -> &[BindingSource] {
+        &self.binding
     }
 
     /// The layers, lowest precedence first.
@@ -387,6 +491,10 @@ pub enum ResolutionErrorKind {
     /// profile of a trusted layer is, or made a setting wider than it is without
     /// that layer (`Sandbox-Profile-Catalog.md` § Resolution).
     UntrustedWidening,
+    /// A spec resolved by another process, where a pin, an administrator's
+    /// configuration or a third-party grant is in force (`Sandbox-Spec.md`
+    /// § Crossing process boundaries).
+    HandedOverSpec,
 }
 
 impl ResolutionErrorKind {
@@ -407,6 +515,7 @@ impl ResolutionErrorKind {
             Self::NotOverridable => "sandbox_override_not_allowed",
             Self::PolicyFloor(refusal) => refusal.kind.id(),
             Self::UntrustedWidening => "sandbox_untrusted_layer_widens",
+            Self::HandedOverSpec => "sandbox_spec_handover_refused",
         }
     }
 }

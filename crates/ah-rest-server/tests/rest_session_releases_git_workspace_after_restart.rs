@@ -41,6 +41,7 @@
 
 use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -494,6 +495,79 @@ async fn rest_session_releases_its_git_workspace_on_stop_without_a_restart() -> 
         false,
     )
     .await
+}
+
+/// A session of `POST /api/v1/sessions` over ACP that asks for no sandbox restriction
+/// starts its agent, which leaves a file in the workspace, and ends. The refusals:
+/// `acp_session_sandbox_refusals.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn a_session_over_acp_without_a_sandbox_restriction_starts_its_agent() -> anyhow::Result<()> {
+    let mut log = FailureLog::new(
+        "rest_session_releases_git_workspace_after_restart",
+        "a_session_over_acp_without_a_sandbox_restriction_starts_its_agent",
+    );
+    let scratch = Scratch::new()?;
+    let ah = PathBuf::from(
+        ah_core::agent_executor::ah_full_path().map_err(|error| anyhow::anyhow!(error))?,
+    );
+    let env = scratch.env(&ah);
+    isolate_process_env(&env);
+    let repo = scratch_repository(scratch.root.path())?;
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: scratch.path("rest.sqlite").to_string_lossy().into_owned(),
+        recordings_dir: Some(scratch.path("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    config.execution.agent_env_overrides = env;
+
+    // The stand-in agent behind a script that first leaves the file.
+    let mut command = stand_in_agent(&ah, &scratch)?;
+    let started = repo.join("agent-started");
+    let script = scratch.path("agent.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n: > '{}'\nexec '{}' \"$@\"\n",
+            started.display(),
+            command.binary.display()
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    command.binary = script;
+    let agent = task_request(&repo, command).agents.remove(0);
+    let server = RunningServer::start(&config).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/sessions", server.base_url))
+        .json(&serde_json::json!({
+            "prompt": "release the workspace after a restart",
+            "workspace_path": repo,
+            "agent": agent,
+            "sandbox": { "mode": "dynamic" },
+            // One turn, after which the agent ends.
+            "output": { "format": "text", "flavor": "native", "nonInteractive": true },
+        }))
+        .send()
+        .await?;
+    let (status, created) = (response.status(), response.text().await?);
+    log.record(format_args!("created: {status} {created}"));
+    anyhow::ensure!(status.is_success(), "{status} {created}");
+    let created: serde_json::Value = serde_json::from_str(&created)?;
+    let session_id = created["session_id"].as_str().expect("session id");
+    let client = server.client()?;
+    let ended = wait_for_terminal(&client, session_id).await?;
+    let session = client.get_session(session_id).await?;
+    log.record(format_args!("ended {ended:?}: {session:?}"));
+    server.stop().await;
+    anyhow::ensure!(started.is_file(), "the agent did not start: {ended:?}");
+    // The end of a supervised launch may be recorded as either.
+    anyhow::ensure!(
+        matches!(ended, SessionStatus::Completed | SessionStatus::Interrupted),
+        "the session ends: {ended:?}"
+    );
+    Ok(())
 }
 
 /// `ah branch create --branch-id <id>` as a launch's allocator runs it, in a

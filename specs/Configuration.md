@@ -804,7 +804,9 @@ config: sandbox enforced (generic `disabled`/`local`/`container` rejected in fav
 named `third_party_native_minimal_v1` profile), `allow-network` brokered-only,
 `debug = false`, secret shielding `!= off`, plaintext writers unreachable, and monitoring
 pinned to `third_party_no_store`. A merged config that would violate the floor causes the
-launch to be **refused**, never silently downgraded. The normative floor lives in
+launch to be **refused**, never silently downgraded. This release refuses every launch
+under a third-party grant before the floor applies
+([Sandbox-Profiles.md → Third-party grants in this release](Sandbox-Profiles.md#third-party-grants-in-this-release)). The normative floor lives in
 [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable).
 
 **The key set is closed, and the compiler holds it closed.** The security-critical
@@ -5391,7 +5393,9 @@ same name overrides the built-in. See [CLI](CLI.md) for `--llm-api` resolution.
 
 ### Outbound Secret Shielding
 
-Declare which **local project secrets** the LLM proxy must keep out of provider
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
+
+Declare which **local project secrets** the LLM proxy masks in provider
 traffic. The proxy reversibly tokenizes these values on the request and restores
 them on the response (see [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md)).
 The `[secret-shielding]` table is layered through the standard user/project/org
@@ -5400,7 +5404,7 @@ hierarchy; per-session overrides come from `--secret-shield`, `--shield-secret`,
 
 ```toml
 [secret-shielding]
-mode = "strict"          # off | on | strict (strict = fail-closed on unscannable bodies)
+mode = "on"              # off | on (strict is refused at launch)
 patterns = true          # enable the detect-secrets-style backstop for undeclared secrets
 
 # Known-value sources (primary). The proxy loads the exact secret strings at session start.
@@ -5413,8 +5417,10 @@ min-length = 8           # ignore trivially short/low-entropy declared values
 
 **Keys:**
 
-- `mode`: `off` | `on` | `strict`. `on` is best-effort (forward and record a degraded
-  event when a body cannot be fully scanned); `strict` blocks unscannable outbound bodies.
+- `mode`: `off` | `on`. `on` is best-effort (forward and record a degraded event when a
+  body cannot be fully scanned). `strict` in any layer refuses the launch, also when
+  another layer sets a lower value, and so does shielding a launch would not get (see
+  [Launches that are refused](Outbound-Secret-Shielding.md#launches-that-are-refused)).
 - `patterns`: enable/disable the entropy/regex backstop for secrets not in the manifest.
 - `secrets[]`: known-value sources — `from-files` (paths/globs), `from-env` (variable
   names), and `values` (literals or secret-store references). `min-length` sets an
@@ -5851,6 +5857,27 @@ floor](#security-critical-keys-and-the-monotonic-policy-floor)):
   the workspace's root folder. The workspace file is untrusted like repo scope
   unless it is loaded at its enrolled revision. A hook whose origin is not
   recorded counts as repo scope.
+- **Sandboxed sessions skip untrusted hooks.** `pre-create` runs on the host by
+  definition, and a launcher makes the branch before the session's sandbox
+  exists, so `post-create` would run there too. For a session that will run in a
+  sandbox, a **repository's or workspace's** hook of either kind is therefore
+  **skipped**, and the launch goes on. Nothing is asked, and no consent, stored or
+  given with `AH_BRANCH_TRUST_REPO_HOOKS=1`, changes that.
+  - The message names the hook, its command and the reason. `ah branch create`
+    and `ah agent start` print it, the daemon puts it in the session's log, and
+    the task manager in its own log. `ah branch create --json` lists it in
+    `skipped_hooks`.
+  - A `pre-create` that runs and fails stops the branch from being made. A
+    skipped one can't: the launch goes on **without its check** and without what
+    it would have prepared. The message says so.
+  - A caller that does not know whether the session will have a sandbox counts
+    as one that does.
+
+  For `post-create` this is interim, until that hook runs in the session's
+  sandbox. Hooks from trusted scopes, sessions without a sandbox, and a create
+  that itself runs inside an agent's sandbox are unchanged.
+  _Approved 2026-12-27 by the principles council (q-20261225T121720-5350da)._
+
 - Under a **third-party BYOS grant**, repo-provided hooks are **refused** unless
   the grant's policy floor explicitly permits them; the merged value can never
   silently relax the floor. A hook of the managed file, of a file named with
@@ -5994,6 +6021,7 @@ Behavior:
 - `--tmpfs-size` accepts size suffixes (k, m, g) or "0" to disable `/tmp` isolation entirely
 - Resource limits apply to the cgroup v2 subtree created for each sandbox session
 - Unset resource keys take the [host-relative resource defaults](#host-relative-resource-defaults)
+- ☐ Proposed (pending the operator's review): a launch whose sandbox does not apply an entry of `overlay-paths` or `blacklist-paths` is refused, naming the setting, the entry and the mode that applies it. On Linux that is the `static` mode ([CLI/sandbox.md](CLI/sandbox.md#filesystem-isolation--snapshots), `--blacklist`)
 - `rw-paths`, `overlay-paths`, and `blacklist-paths` are compiled (along with per-platform defaults for known package caches and sensitive directories) into a per-session `PathPolicyConfig` recorded on the AgentHarborFS branch. Every VFS access consults this policy per [`AgentHarborFS-Per-process-FS-mounts.md`](AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md) and the spec §5.2 path-class table — `crates/ah-sandbox/src/path_policy_builder.rs` is the canonical compiler.
 - **`debug` defaults to `false` (security).** Enabling `debug` permits `ptrace`/debugging inside the sandbox, which is the wrong fail-state for any session that carries live credentials, a brokered egress, or hostile tool data: a prompt-injected agent could `ptrace` a sibling process, read `/proc/<pid>/mem`, or attach to the credential broker. `debug = true` is opt-in for local development only. For a **third-party BYOS grant** `debug` is a security-critical key forced to `false` after config merge and **cannot** be overridden by any scope (see [Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor) and [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable)); a debug session with live credentials additionally requires explicit local/JIT approval, releases no BYOS material, and carries a visibly degraded security label.
 

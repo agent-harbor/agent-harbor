@@ -115,6 +115,9 @@ STORE_SECRETS = {"FLEET_S3_ACCESS_KEY_ID", "FLEET_S3_SECRET_ACCESS_KEY"}
 # cache); item 1 allows the secrets build-macos already uses.
 INFRASTRUCTURE_SECRETS = {"CI_TOKEN_PROVIDER_APP_ID", "CI_TOKEN_PROVIDER_PRIVATE_KEY", "ATTIC_PULL_TOKEN"}
 
+# The first step while the workflow is paused: it fails every run.
+PAUSE_STEP = "Refuse to run while fleet pin signing is paused"
+
 # The steps whose relative order PKG-AREQ9 items 2 to 7 fix.
 ORDERED_STEPS = [
     "Refuse a revision that is not a full commit SHA",
@@ -282,7 +285,21 @@ def violations(text: str) -> list[str]:
     index = {name: names.index(name) for name in ORDERED_STEPS}
     for before, after in zip(ORDERED_STEPS, ORDERED_STEPS[1:]):
         need(index[before] < index[after], f"{before!r} must come before {after!r}")
-    need(names[0] == ORDERED_STEPS[0], "the revision must be checked before any other step")
+    need(names[:2] == [PAUSE_STEP, ORDERED_STEPS[0]], "the pause, then the revision check, must come before any other step")
+
+    # Paused: the first step fails whatever the trigger, and nothing lets the
+    # job go on after it. Only the two clean-up steps still run.
+    pause = steps[0]
+    need(set(pause) == {"name", "shell", "run"} and "${{" not in pause.get("run", ""), "the pause must be unconditional and read nothing")
+    for event in ("workflow_dispatch", "push"):
+        code, output, exported = run_revision_step(
+            pause.get("run", ""), event, ref=f"refs/tags/fleet-sign/{REVISION}", sha=REVISION, input_revision=REVISION
+        )
+        need(code != 0 and exported == "" and "::error::" in output, f"the pause must fail a run started by {event}")
+    need("continue-on-error" not in job, "the job must stop at the pause")
+    need(list(workflow["jobs"]) == ["sign"], "no other job may run beside the paused one")
+    after_failure = [s.get("name") for s in steps if re.search(r"always|failure|cancelled", s.get("if", ""))]
+    need(after_failure == ["Clean Up Credentials", "Remove the work directory"], f"steps that run after the pause: {after_failure}")
 
     first = step(steps, ORDERED_STEPS[0])
     need("^[0-9a-f]{40}$" in first.get("run", "") and "${{" not in first.get("run", ""), "the first step must refuse a non-40-hex revision, read from the environment")
@@ -392,7 +409,14 @@ class WorkflowContractTests(unittest.TestCase):
     def test_each_mutation_is_rejected(self) -> None:
         t = self.text
         sign_ah_block = t[t.index("      - name: Sign the standalone ah") : t.index("      - name: Sign the app\n")]
+        pause_block = t[t.index(f"      - name: {PAUSE_STEP}\n") : t.index("      # Item 2: before anything else")]
         mutations = {
+            "no pause": t.replace(pause_block, ""),
+            "pause passes": mutate(t, "nothing was built or signed\"\n          exit 1", "nothing was built or signed\"\n          exit 0"),
+            "pause conditional": mutate(t, f"- name: {PAUSE_STEP}\n", f"- name: {PAUSE_STEP}\n        if: github.event_name == 'push'\n"),
+            "pause ignored": mutate(t, f"- name: {PAUSE_STEP}\n", f"- name: {PAUSE_STEP}\n        continue-on-error: true\n"),
+            "pause not first": mutate(t.replace(pause_block, ""), "      # As in build-macos: a previous", pause_block + "      # As in build-macos: a previous"),
+            "a later step despite the pause": mutate(t, "        id: credentials\n        if: ${{ steps", "        id: credentials\n        if: ${{ always() && steps"),
             "push of a branch": mutate(t, "  push:\n    tags:", "  push:\n    branches:\n      - agents\n    tags:"),
             "every tag": mutate(t, "      - 'fleet-sign/*'", "      - '*'"),
             "no dispatch": mutate(t, "\n  workflow_dispatch:\n", "\n  workflow_call:\n"),

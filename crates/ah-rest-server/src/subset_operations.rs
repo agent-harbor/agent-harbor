@@ -21,7 +21,7 @@ use std::process::{Command, Output};
 
 use ah_core::branch_ops::{
     BranchCreate, BranchDelete, BranchExec, BranchList, SnapshotCreate, SnapshotDelete,
-    SnapshotList, WINDOWS_INTERPOSE_UNAVAILABLE,
+    SnapshotList, WINDOWS_INTERPOSE_UNAVAILABLE, sandbox_arg,
 };
 use ah_domain_types::fs_snapshots::SnapshotProviderKind;
 use ah_process_output::ReliableOutput;
@@ -41,6 +41,7 @@ pub struct AhSubsetOperations {
     env: Vec<(OsString, OsString)>,
     env_removed: Vec<OsString>,
     windows: bool,
+    for_launch: bool,
 }
 
 impl AhSubsetOperations {
@@ -54,6 +55,7 @@ impl AhSubsetOperations {
             env: Vec::new(),
             env_removed: Vec::new(),
             windows: cfg!(windows),
+            for_launch: false,
         }
     }
 
@@ -83,6 +85,14 @@ impl AhSubsetOperations {
     /// on another host passes as a parameter.
     pub fn for_windows(mut self, windows: bool) -> Self {
         self.windows = windows;
+        self
+    }
+
+    /// Make branches that a session's agent works in without being bound to
+    /// them: one that only bound programs see is refused
+    /// (`ah_core::branch_ops::FOR_LAUNCH_OPTION`).
+    pub fn for_launch(mut self) -> Self {
+        self.for_launch = true;
         self
     }
 
@@ -268,7 +278,14 @@ impl SubsetOperations for AhSubsetOperations {
             from_snapshot: Some(snapshot_id.to_string()),
             ..BranchCreate::default()
         };
-        let mut command = self.command(create.args());
+        let mut args = create.args();
+        // Whether the session has a sandbox is not known here, so its branch
+        // is asked for as a sandboxed session's.
+        args.extend(sandbox_arg(true).map(OsString::from));
+        let mut command = self.command(args);
+        if self.for_launch {
+            command.arg(ah_core::branch_ops::FOR_LAUNCH_OPTION);
+        }
         for (variable, value) in create.env() {
             command.env(variable, value);
         }
@@ -288,6 +305,9 @@ impl SubsetOperations for AhSubsetOperations {
         let prepared = create
             .parse_output(&output.stdout)
             .map_err(|error| SessionSubsetError::Provider(error.to_string()))?;
+        for skipped in &prepared.skipped_hooks {
+            tracing::warn!("{skipped}");
+        }
         let branch_id = prepared.branch_id.ok_or_else(|| {
             SessionSubsetError::Provider(format!(
                 "`ah branch create --from-snapshot {snapshot_id}` reported no branch id"
@@ -413,6 +433,57 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A subset does not know whether its session has a sandbox, so its branch
+    /// is asked for as a sandboxed session's (`specs/Configuration.md`
+    /// § "[branch] Section"). The stand-in for `ah` records its arguments.
+    #[cfg(unix)]
+    #[test]
+    fn a_subsets_branch_is_asked_for_as_a_sandboxed_sessions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("directory");
+        let (ah, said) = (dir.path().join("ah"), dir.path().join("args"));
+        let answer = r#"{"exec_path":"/w","working_copy":"cow-overlay","provider":"btrfs","cleanup_token":null,"branch_id":"b-1"}"#;
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{answer}'\n",
+            said.display()
+        );
+        std::fs::write(&ah, script).expect("write the stand-in");
+        std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let ops = AhSubsetOperations::new(&ah);
+        let created = ops.create_branch("name", "snapshot", dir.path()).expect("created");
+        assert_eq!(created.branch_id, "b-1");
+        let said = std::fs::read_to_string(said).expect("the arguments");
+        assert!(
+            said.lines().any(|arg| arg == ah_core::branch_ops::FOR_SANDBOX_OPTION),
+            "asked without a sandbox: {said}"
+        );
+    }
+
+    /// `ah branch create` is told of a launch exactly when the operations are
+    /// a session's. The stand-in answers with its arguments and fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_sessions_branch_is_asked_for_as_a_launchs() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ah = dir.path().join("ah");
+        std::fs::write(&ah, "#!/bin/sh\necho \"$@\" >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let asked = |ops: AhSubsetOperations| {
+            ops.create_branch("b", "sp-1", dir.path())
+                .expect_err("the stand-in fails")
+                .to_string()
+        };
+        let launch = ah_core::branch_ops::FOR_LAUNCH_OPTION;
+        let session = asked(AhSubsetOperations::new(&ah).for_launch());
+        assert!(session.contains(launch), "a session's branch: {session}");
+        let other = asked(AhSubsetOperations::new(&ah));
+        assert!(
+            other.contains("--from-snapshot sp-1") && !other.contains(launch),
+            "any other branch: {other}"
+        );
     }
 
     /// The `ah` a session subset runs inherits none of the server's secrets

@@ -295,6 +295,18 @@ fn dedup_ordered(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     paths.into_iter().filter(|p| seen.insert(p.clone())).collect()
 }
 
+/// The directories of host IPC that every posture hides, in the order they are
+/// covered: the session's own, then those of the root-run daemons' sockets
+/// (§5.4.1, "Root-run daemons are hidden"), `/run` last: hiding it carries the
+/// empty mounts of the ones below it.
+pub fn hidden_ipc_dirs(session_runtime_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = session_runtime_dirs.to_vec();
+    dirs.push(PathBuf::from(SYSTEM_BUS_DIR));
+    dirs.extend(HOST_DAEMON_DIRS.iter().map(PathBuf::from));
+    dirs.push(PathBuf::from(HOST_RUN_DIR));
+    dedup_ordered(dirs)
+}
+
 /// Decide the write policy for one launch. See the module docs.
 pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError> {
     let all_inputs = inputs
@@ -319,14 +331,8 @@ pub fn plan_write_policy(inputs: &PolicyInputs) -> Result<WritePlan, PolicyError
     // Host session IPC is hidden in every posture (§5.4.1, "Host session IPC
     // is hidden"): a writable or read-only view alike lets `connect(2)` reach
     // the user bus, through which `systemd-run --user` starts a process on
-    // the host, outside the sandbox. So are the root-run daemons' sockets
-    // ("Root-run daemons are hidden"), `/run` last: hiding it carries the
-    // empty mounts of the ones below it.
-    let mut ipc_dirs = inputs.session_runtime_dirs.clone();
-    ipc_dirs.push(PathBuf::from(SYSTEM_BUS_DIR));
-    ipc_dirs.extend(HOST_DAEMON_DIRS.iter().map(PathBuf::from));
-    ipc_dirs.push(PathBuf::from(HOST_RUN_DIR));
-    let hidden_ipc_dirs = dedup_ordered(ipc_dirs);
+    // the host, outside the sandbox.
+    let hidden_ipc_dirs = hidden_ipc_dirs(&inputs.session_runtime_dirs);
     let run = Path::new(HOST_RUN_DIR);
     let kept_host_paths = dedup_ordered(
         HOST_RUN_KEPT

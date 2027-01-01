@@ -18,7 +18,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Agent Harbor REST server (mock backend)")]
 struct Args {
-    /// Bind address for the server
+    /// Bind address for the server, loopback only
     #[arg(short, long, default_value = "127.0.0.1:38180")]
     bind: SocketAddr,
 
@@ -155,6 +155,17 @@ async fn serve() -> anyhow::Result<()> {
         named_api_keys: args.named_api_keys_file.as_deref().map(named_api_keys).transpose()?,
         ..Default::default()
     };
+
+    // The mock server is served on loopback only, by the rule every listener
+    // applies (`ah_rest_server::auth::bind_policy`). `--named-api-keys-file` is
+    // no credential to it: the `/__mock__/*` test controls ask for none.
+    // Checked before anything listens.
+    ah_rest_server::auth::bind_policy::refuse_unauthenticated_non_loopback(
+        "mock server",
+        config.bind_addr.ip(),
+        false,
+        "bind it to 127.0.0.1/::1",
+    )?;
 
     let mut playback = ScenarioPlaybackOptions {
         speed_multiplier: args.scenario_speed.max(0.01),

@@ -430,6 +430,13 @@ pub const CONTINUATION_ERROR_MESSAGE_LABEL: &str = "agentHarbor.continuation.err
 /// server, so `continuesFrom` is empty.
 pub const CONTINUATION_NATIVE_SOURCE_LABEL: &str = "agentHarbor.continuation.nativeSource";
 
+/// What a person reads when they ask to resume an agent's own session in
+/// place: the detail of the `503` of `POST /api/v1/native-sessions/resume`, and
+/// what `ah session resume --native` prints. This release does not offer it.
+pub const NATIVE_SESSION_RESUME_UNAVAILABLE: &str = "resuming an agent's own session in place is \
+     not available in this release; start a new session instead, for example with \
+     `ah task create`, and describe in its prompt what it should carry on";
+
 /// Request of `POST /api/v1/native-sessions/resume`: resume, in place, an
 /// agent-native session that Agent Harbor never recorded, on the enrolled
 /// executor whose store holds it (`ah session resume --native <agent>:<id>

@@ -40,6 +40,10 @@ use failure_log::FailureLog;
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
 
+#[cfg(target_os = "linux")]
+#[path = "common/terminal_probe.rs"]
+mod terminal_probe;
+
 const SUITE: &str = "branch-exec";
 
 // ---------------------------------------------------------------------------
@@ -1111,6 +1115,161 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The terminal probe run on the host, unfiltered: the control of the
+/// terminal cells (see `common/terminal_probe.rs`).
+#[cfg(target_os = "linux")]
+fn unfiltered_terminal_probe(
+    log: &mut FailureLog,
+    probe: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    let out = Command::new("python3")
+        .arg(probe)
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run the unfiltered terminal probe");
+    log.output("terminal probe, unfiltered", &out);
+    assert!(out.status.success(), "the unfiltered terminal probe failed");
+    terminal_probe::parse(&stdout_of(&out))
+}
+
+/// **`ah branch exec` refuses terminal injection** in a ZFS `cow-overlay`
+/// branch, whose bound view allows containers and installs the terminal rules
+/// alone (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §10):
+/// the command and its child cannot `TIOCSTI` or `TIOCLINUX` a
+/// pseudo-terminal of their own, through the 64-bit entry point (upper half of
+/// the request set included) or, on x86_64, the i386 and x32 ones, while
+/// `TIOCGWINSZ` and an ordinary 32-bit call work; the same probe unfiltered
+/// on the host is the control. Gated as
+/// [`branch_exec_runs_in_zfs_cow_overlay_branch`] is; the portable cell
+/// [`a_launch_in_a_branch_view_refuses_terminal_injection`] runs the same
+/// view without ZFS.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn branch_exec_refuses_terminal_injection_in_a_zfs_branch() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    if which::which("zfs").is_err() {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned here at all. The portable cell \
+             a_launch_in_a_branch_view_refuses_terminal_injection covers the same view."
+        );
+    }
+    let mut log = FailureLog::new(SUITE, "zfs-branch-exec-terminal-injection");
+    let mount = ah_cli::test_config::get_zfs_test_mount_point()
+        .context("the ZFS branch-exec terminal test needs a mounted ZFS test dataset")?;
+    let dataset = ah_cli::test_config::zfs::dataset_path();
+    ah_cli::test_config::require_zfs_test_delegation(&dataset)?;
+
+    let scratch = TempDir::new()?;
+    let probe = scratch.path().join("terminal_ioctl_probe.py");
+    std::fs::write(&probe, terminal_probe::TERMINAL_IOCTL_PROBE)?;
+    if !terminal_probe::I386_PROVEN {
+        log.note("NOT PROVEN HERE: the i386 entry point (not an x86_64 machine)");
+    }
+    let control = unfiltered_terminal_probe(&mut log, &probe);
+    if let Some(reason) = terminal_probe::inherited_filter(&control) {
+        log.note(&reason);
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    if terminal_probe::I386_PROVEN && !terminal_probe::i386_here(&control) {
+        log.note("NOT PROVEN HERE: the i386 entry point (this kernel has no ia32 emulation)");
+    }
+
+    let repo = mount.join(format!(
+        "branch_exec_tty_{}_{}",
+        std::process::id(),
+        nanos()
+    ));
+    if repo.exists() {
+        std::fs::remove_dir_all(&repo)?;
+    }
+    std::fs::create_dir_all(&repo)?;
+    let _repo_guard = RemoveOnDrop(repo.clone());
+    init_git_repo(&repo);
+    let teardown = zfs_branch_teardown(
+        "branch_exec_refuses_terminal_injection_in_a_zfs_branch",
+        &log,
+    );
+
+    let name = unique_name("zfs-tty");
+    let created = ah()
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--cwd",
+            repo.to_str().context("utf-8 repo path")?,
+            "--name",
+            &name,
+        ])
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .reliable_output()
+        .context("run `ah branch create --fs-snapshots zfs`")?;
+    log.output("branch create zfs", &created);
+    anyhow::ensure!(
+        created.status.success(),
+        "`ah branch create --fs-snapshots zfs --working-copy cow-overlay` failed (needs the \
+         privileged ah-fs-snapshots-daemon for {dataset}):\n{}",
+        stderr_of(&created)
+    );
+    let json = parse_json(&created);
+    let branch_id = field(&json, "branch_id");
+    teardown.register_branch(&branch_id);
+    let exec_path = PathBuf::from(field(&json, "exec_path"));
+    anyhow::ensure!(
+        exec_path != repo,
+        "the branch must be a clone bound over the source, not the source itself"
+    );
+
+    let script = format!(
+        "python3 {} > terminal.out 2>&1 < /dev/null",
+        probe.display()
+    );
+    let out = ah()
+        .args(["branch", "exec", &branch_id, "--", "sh", "-c", &script])
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .reliable_output()
+        .context("run `ah branch exec` in the ZFS branch")?;
+    log.output("branch exec terminal probe", &out);
+    let report = std::fs::read_to_string(exec_path.join("terminal.out")).unwrap_or_default();
+    log.note(&format!("report from inside the branch:\n{report}"));
+    anyhow::ensure!(
+        out.status.success(),
+        "`ah branch exec` of the probe failed:\n{}",
+        stderr_of(&out)
+    );
+    let failures = terminal_probe::failures(
+        &control,
+        &terminal_probe::parse(&report),
+        terminal_probe::Arches::With32Bit,
+    );
+    anyhow::ensure!(
+        failures.is_empty(),
+        "{}; full log: {}",
+        failures.join("; "),
+        log.path().display()
+    );
+
+    let deleted = ah()
+        .args(["branch", "delete", &branch_id])
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .reliable_output()
+        .context("run `ah branch delete`")?;
+    log.output("branch delete zfs", &deleted);
+    anyhow::ensure!(
+        deleted.status.success(),
+        "`ah branch delete` must reclaim the ZFS closure:\n{}",
+        stderr_of(&deleted)
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Launchers inside a branch view, on real mounts (no ZFS needed)
 // ---------------------------------------------------------------------------
@@ -1249,6 +1408,88 @@ macro_rules! require_unshare {
             ci_skip_tracker::skip!(reason.as_str());
         }
     };
+}
+
+/// **A launch in a branch view refuses terminal injection.** The bound view
+/// (`run_in_bound_view`, which `ah branch exec`, `ah branch enter`,
+/// `ah session run` and a launch re-run in its branch share) allows
+/// containers and installs the terminal rules alone
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §10). Staged on real
+/// mounts as the nested-launch cell below is: `ah claude --no-sandbox` with
+/// the branch's variables re-runs itself in the view, and the fake agent
+/// there, and its child, cannot `TIOCSTI` or `TIOCLINUX` a pseudo-terminal of
+/// their own, through the 64-bit entry point (upper half of the request set
+/// included) or, on x86_64, the i386 and x32 ones, while `TIOCGWINSZ` and an
+/// ordinary 32-bit call work (the view's filter holds the 32-bit
+/// architectures, so a 32-bit program is not killed). Control:
+/// the same probe unfiltered on the host. `pwd` is the original path, so the
+/// agent did run in the view.
+///
+/// @tag ah-cli
+/// @tag integration
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launch_in_a_branch_view_refuses_terminal_injection() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "branch-view-terminal-injection");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let probe = base.join("terminal_ioctl_probe.py");
+    std::fs::write(&probe, terminal_probe::TERMINAL_IOCTL_PROBE)?;
+    if !terminal_probe::I386_PROVEN {
+        log.note("NOT PROVEN HERE: the i386 entry point (not an x86_64 machine)");
+    }
+    let control = unfiltered_terminal_probe(&mut log, &probe);
+    if let Some(reason) = terminal_probe::inherited_filter(&control) {
+        log.note(&reason);
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    if terminal_probe::I386_PROVEN && !terminal_probe::i386_here(&control) {
+        log.note("NOT PROVEN HERE: the i386 entry point (this kernel has no ia32 emulation)");
+    }
+    let python = which::which("python3").map_err(|e| anyhow::anyhow!("python3: {e}"))?;
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        &format!("{} {} < /dev/null", python.display(), probe.display()),
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+status=0
+launch --non-interactive "probe the terminal" || status=$?
+echo "ah_status=$status" > "$AFTER"
+"#,
+    );
+    log.output("staged launch in the branch view", &out);
+    let report = std::fs::read_to_string(&observed).unwrap_or_default();
+    log.note(&format!("observed in the view:\n{report}"));
+    let seen = terminal_probe::parse(&report);
+    let after = observations(&base.join("after.txt"));
+    anyhow::ensure!(
+        after.get("ah_status").map(String::as_str) == Some("0"),
+        "the staged launch failed ({after:?}); full log: {}",
+        log.path().display()
+    );
+    let in_view = base.join("src/ws/repo");
+    anyhow::ensure!(
+        seen.get("pwd").map(PathBuf::from) == Some(in_view.clone()),
+        "the agent must run in the view at {}, saw pwd={:?}; full log: {}",
+        in_view.display(),
+        seen.get("pwd"),
+        log.path().display()
+    );
+    let failures = terminal_probe::failures(&control, &seen, terminal_probe::Arches::With32Bit);
+    anyhow::ensure!(
+        failures.is_empty(),
+        "{}; full log: {}",
+        failures.join("; "),
+        log.path().display()
+    );
+    Ok(())
 }
 
 /// **A nested launch outside the branch's view enters the view — the whole

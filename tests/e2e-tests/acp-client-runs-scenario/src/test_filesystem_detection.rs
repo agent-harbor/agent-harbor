@@ -1043,9 +1043,6 @@ impl TestFilesystemCapabilities {
         if self.fskit_ready {
             modes.push("overlay_fskit");
         }
-        if self.interpose_ready {
-            modes.push("overlay_interpose");
-        }
 
         // NOTE: "snapshot" mode is NOT included because the ZFS worktree provider
         // is not yet implemented. See ZfsProvider::get_working_copy() which returns
@@ -1069,7 +1066,9 @@ impl TestFilesystemCapabilities {
             "worktree" | "git_worktree" => self.git_ready,
             // Transport-specific overlay modes
             "overlay_fskit" | "overlay-fskit" => self.fskit_ready,
-            "overlay_interpose" | "overlay-interpose" => self.interpose_ready,
+            // `ah` refuses to launch an agent on an interpose branch
+            // (`specs/CLI/snapshot.md` § "Working copies of launches").
+            "overlay_interpose" | "overlay-interpose" => false,
             // Generic `overlay` maps to the AgentHarborFS FUSE mount path in the REST
             // harness. A daemon socket alone is not sufficient: the source path
             // must live under a mount with `.agentharborfs/control` for preparation to
@@ -1077,7 +1076,6 @@ impl TestFilesystemCapabilities {
             "overlay" => self.agentharborfs_overlay_cwd_ready,
             "cow_overlay" | "cow-overlay" => {
                 self.fskit_ready
-                    || self.interpose_ready
                     || self.agentharborfs_overlay_cwd_ready
                     || self.zfs_ready
                     || self.btrfs_ready
@@ -1099,8 +1097,6 @@ impl TestFilesystemCapabilities {
             Some("overlay")
         } else if self.fskit_ready {
             Some("overlay_fskit")
-        } else if self.interpose_ready {
-            Some("overlay_interpose")
         } else if self.zfs_ready || self.btrfs_ready {
             Some("cow-overlay")
         } else {
@@ -1662,16 +1658,10 @@ mod tests {
                 "overlay_fskit should be in available_working_copy_modes()"
             );
         }
-        if caps.interpose_ready {
-            assert!(
-                caps.is_mode_available("overlay_interpose"),
-                "overlay_interpose should be available when interpose is ready"
-            );
-            assert!(
-                modes.contains(&"overlay_interpose"),
-                "overlay_interpose should be in available_working_copy_modes()"
-            );
-        }
+        assert!(
+            !caps.is_mode_available("overlay_interpose") && !modes.contains(&"overlay_interpose"),
+            "an agent is not launched on an interpose branch"
+        );
 
         // Generic overlay should work only when AgentHarborFS FUSE branch directories
         // can be used as process working directories.

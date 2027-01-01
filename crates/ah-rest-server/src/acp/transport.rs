@@ -401,13 +401,9 @@ pub async fn run_uds(
     // Remove stale socket file (no-op on Windows named pipes)
     let _ = std::fs::remove_file(&path);
 
-    let mut listener = ah_ipc::IpcListener::bind(&path)?;
+    // Only this user may connect, from the moment the socket is at `path`.
+    let mut listener = ah_ipc::IpcListener::bind_owner_only(&path)?;
     let _cleanup = SocketCleanup(path.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
     let shared_state = Arc::new(state);
 
     loop {
@@ -565,6 +561,19 @@ async fn acp_connect(
             return (status, Json(err.to_problem())).into_response();
         }
     };
+
+    // A role that only reads opens no WebSocket. A caller whose role
+    // does not resolve here is answered by each method, which resolves it again.
+    if let Some(claims) = claims.as_ref() {
+        if state.app_state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant {
+            if let Ok((_, principal)) = resolve_acp_member(&state, claims).await {
+                if let Err(refused) = refuse_read_only_role(claims, &principal) {
+                    drop(permit);
+                    return refused.into_response();
+                }
+            }
+        }
+    }
 
     let header_clone = headers.clone();
     // The upgraded connection is activity of the daemon hosting this server
@@ -781,7 +790,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::NewSessionRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_new(state, &mut guard, driver, sender, request.raw)
@@ -790,7 +799,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::LoadSessionRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_load(state, &mut guard, request.raw)
@@ -799,7 +808,7 @@ async fn route_wrapped_request(
         }
         ClientRequest::PromptRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_prompt(state, &mut guard, driver, sender, request.raw)
@@ -810,7 +819,7 @@ async fn route_wrapped_request(
         ClientRequest::ExtMethodRequest(ext) => {
             let method = ext.method.as_ref();
             if method != "ping" {
-                require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+                require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             }
             match method {
                 "session/list" => handle_session_list(state, request.raw, &guard)
@@ -877,7 +886,7 @@ async fn route_notification(
     match notification.typed {
         ClientNotification::CancelNotification(_) => {
             let mut guard = ctx.lock().await;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             handle_session_cancel(state, &mut guard, driver, sender, notification.raw)
                 .await
                 .map_err(server_error_to_rpc)?;
@@ -910,6 +919,27 @@ fn require_authenticated_session(
             "ACP authenticate must be called before session operations".to_string(),
         ))
     }
+}
+
+/// What every session method asks before it does anything: the connection is
+/// authenticated ([`require_authenticated_session`]), and in a multi-tenant
+/// deployment its caller resolves to a member whose role may do more than read
+/// ([`resolve_acp_caller`]). A credential can also arrive on the open
+/// connection (`authenticate`) and a role can change while it is open, so the
+/// check at the connection is not enough. A caller without an organization is
+/// answered by the method, which says what is missing.
+async fn require_session_caller(
+    state: &AcpTransportState,
+    ctx: &AcpSessionContext,
+) -> ServerResult<()> {
+    require_authenticated_session(state, ctx)?;
+    if state.app_state.config.deployment_mode != crate::config::DeploymentMode::MultiTenant {
+        return Ok(());
+    }
+    if let Some(claims) = ctx.auth_claims.as_ref().filter(|claims| claims.org_id.is_some()) {
+        resolve_acp_caller(state, claims).await?;
+    }
+    Ok(())
 }
 
 fn server_error_to_rpc(err: ServerError) -> Error {
@@ -952,7 +982,7 @@ async fn route_request_stdio(
         }
         ClientRequest::NewSessionRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_new_stdio(state, &mut guard, driver, writer, request.raw)
@@ -961,7 +991,7 @@ async fn route_request_stdio(
         }
         ClientRequest::LoadSessionRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_load_stdio(state, &mut guard, driver, writer, request.raw)
@@ -970,7 +1000,7 @@ async fn route_request_stdio(
         }
         ClientRequest::PromptRequest(_) => {
             require_initialized(&guard)?;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             drop(guard);
             let mut guard = ctx.lock().await;
             handle_session_prompt_stdio(state, &mut guard, driver, writer, request.raw)
@@ -981,7 +1011,7 @@ async fn route_request_stdio(
         ClientRequest::ExtMethodRequest(ext) => {
             let method = ext.method.as_ref();
             if method != "ping" {
-                require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+                require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             }
             match method {
                 "session/list" => handle_session_list(state, request.raw, &guard)
@@ -1047,7 +1077,7 @@ async fn route_notification_stdio(
     match notification.typed {
         ClientNotification::CancelNotification(_) => {
             let mut guard = ctx.lock().await;
-            require_authenticated_session(state, &guard).map_err(server_error_to_rpc)?;
+            require_session_caller(state, &guard).await.map_err(server_error_to_rpc)?;
             handle_session_cancel_stdio(state, &mut guard, driver, writer, notification.raw)
                 .await
                 .map_err(server_error_to_rpc)?;
@@ -1301,8 +1331,42 @@ fn authenticated_acp_claims(ctx: &AcpSessionContext) -> ServerResult<&Claims> {
 /// Resolve the authenticated ACP caller exactly as the REST tenant middleware
 /// resolves a Bearer request ([`crate::middleware::tenant::resolve_jwt_caller`]):
 /// its organization, its role and live membership (on the hosted request pool,
-/// in a real-hosted deployment) and its re-verified active team.
+/// in a real-hosted deployment) and its re-verified active team. In a
+/// multi-tenant deployment a role that only reads is refused.
 async fn resolve_acp_caller(
+    state: &AcpTransportState,
+    claims: &Claims,
+) -> ServerResult<(
+    ah_local_db::TeamContext,
+    crate::middleware::tenant::AuthenticatedTenantPrincipal,
+)> {
+    let (team_ctx, principal) = resolve_acp_member(state, claims).await?;
+    if state.app_state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant {
+        refuse_read_only_role(claims, &principal)?;
+    }
+    Ok((team_ctx, principal))
+}
+
+/// Refuse a caller whose role only reads (`crate::read_only_roles`).
+fn refuse_read_only_role(
+    claims: &Claims,
+    principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
+) -> ServerResult<()> {
+    let Some(sentence) = crate::read_only_roles::acp_refusal(principal.role.as_deref()) else {
+        return Ok(());
+    };
+    warn!(
+        target: "ah_audit",
+        event = "read_only_role_refused",
+        role = ?principal.role,
+        org_id = ?claims.org_id,
+        "refused an ACP caller whose role only reads"
+    );
+    Err(ServerError::Forbidden(sentence))
+}
+
+/// [`resolve_acp_caller`] before its role is judged.
+async fn resolve_acp_member(
     state: &AcpTransportState,
     claims: &Claims,
 ) -> ServerResult<(
@@ -2367,29 +2431,27 @@ async fn handle_session_pause_stdio(
     }))
 }
 
-async fn handle_session_resume(
-    state: &AcpTransportState,
-    ctx: &mut AcpSessionContext,
-    _driver: &Arc<Mutex<ValueDispatcher<HarborAgentSide, OutgoingSide>>>,
-    _sender: &Arc<Mutex<SplitSink<WebSocket, WsMessage>>>,
-    params: Value,
+/// Resume `session`, which `session/resume` named and its caller may address,
+/// on either ACP transport. One that leaves repositories of its starting
+/// point out is not started in this release: it is refused before its status
+/// is written.
+async fn resume_bound_session(
+    app_state: &AppState,
+    session_id: &str,
+    mut session: crate::models::InternalSession,
 ) -> ServerResult<Value> {
-    let session_id = params
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::BadRequest("sessionId is required".into()))?;
-
-    let mut session = bind_acp_session(state, ctx, session_id).await?;
-
-    subscribe_session(ctx, &state.app_state, session_id).await;
-    let notifier = ctx.notifier.clone();
-    let _ = seed_history(&state.app_state, session_id, &notifier).await;
-    ctx.sessions.insert(session_id.to_string());
+    let tenant = crate::executor::tenant_context_for_launch(&session.session)
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    Box::pin(crate::admission::refuse_session_leaving_repositories_out(
+        app_state.db.as_ref(),
+        &tenant,
+        session_id,
+    ))
+    .await?;
 
     session.session.status = SessionStatus::Running;
-    state.app_state.session_store.update_session(session_id, &session).await?;
-    state
-        .app_state
+    app_state.session_store.update_session(session_id, &session).await?;
+    app_state
         .session_store
         .add_session_event(
             session_id,
@@ -2400,8 +2462,7 @@ async fn handle_session_resume(
         )
         .await?;
 
-    let controller = state
-        .app_state
+    let controller = app_state
         .task_controller
         .as_ref()
         .ok_or_else(|| ServerError::NotImplemented("task controller unavailable".into()))?;
@@ -2416,6 +2477,28 @@ async fn handle_session_resume(
     }))
 }
 
+async fn handle_session_resume(
+    state: &AcpTransportState,
+    ctx: &mut AcpSessionContext,
+    _driver: &Arc<Mutex<ValueDispatcher<HarborAgentSide, OutgoingSide>>>,
+    _sender: &Arc<Mutex<SplitSink<WebSocket, WsMessage>>>,
+    params: Value,
+) -> ServerResult<Value> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ServerError::BadRequest("sessionId is required".into()))?;
+
+    let session = bind_acp_session(state, ctx, session_id).await?;
+
+    subscribe_session(ctx, &state.app_state, session_id).await;
+    let notifier = ctx.notifier.clone();
+    let _ = seed_history(&state.app_state, session_id, &notifier).await;
+    ctx.sessions.insert(session_id.to_string());
+
+    resume_bound_session(&state.app_state, session_id, session).await
+}
+
 async fn handle_session_resume_stdio(
     state: &AcpTransportState,
     ctx: &mut AcpSessionContext,
@@ -2428,41 +2511,14 @@ async fn handle_session_resume_stdio(
         .and_then(|v| v.as_str())
         .ok_or_else(|| ServerError::BadRequest("sessionId is required".into()))?;
 
-    let mut session = bind_acp_session(state, ctx, session_id).await?;
+    let session = bind_acp_session(state, ctx, session_id).await?;
 
     subscribe_session_stdio(ctx, &state.app_state, session_id).await;
     let notifier = ctx.notifier.clone();
     let _ = seed_history_stdio(&state.app_state, session_id, &notifier).await;
     ctx.sessions.insert(session_id.to_string());
 
-    session.session.status = SessionStatus::Running;
-    state.app_state.session_store.update_session(session_id, &session).await?;
-    state
-        .app_state
-        .session_store
-        .add_session_event(
-            session_id,
-            SessionEvent::status(
-                SessionStatus::Running,
-                chrono::Utc::now().timestamp_millis() as u64,
-            ),
-        )
-        .await?;
-
-    let controller = state
-        .app_state
-        .task_controller
-        .as_ref()
-        .ok_or_else(|| ServerError::NotImplemented("task controller unavailable".into()))?;
-    controller
-        .resume_task(session_id)
-        .await
-        .map_err(|e| ServerError::Internal(format!("failed to resume task: {e}")))?;
-
-    Ok(json!({
-        "sessionId": session_id,
-        "status": "running"
-    }))
+    resume_bound_session(&state.app_state, session_id, session).await
 }
 
 /// How long a live subscription keeps delivering after its caller's right to
@@ -3218,6 +3274,28 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
             MAX_CONTEXT_CHARS
         )));
     }
+    // This route starts its agent without the request's sandbox settings, so a
+    // hidden or an overlaid place among them is refused by the rule the other
+    // ways in use.
+    let places = |key: &str| -> Vec<String> {
+        let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        match meta.pointer(&format!("/sandbox/{key}")) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(entries)) => entries.iter().map(text).collect(),
+            Some(other) => vec![text(other)],
+        }
+    };
+    if let Some((_, why)) = ah_config_types::sandbox::path_lists_refusal(
+        ah_config_types::sandbox::PathListLauncher::Neither("a session made with session/new"),
+        &places("blacklist-paths"),
+        &places("overlay-paths"),
+    ) {
+        return Err(ServerError::BadRequest(why));
+    }
+    // Nor does it hand on the name of a profile.
+    if let Some(why) = ah_core::agent_executor::acp_sandbox_profile_refusal(&params) {
+        return Err(ServerError::BadRequest(why));
+    }
     let agent_model = params
         .get("agent")
         .or_else(|| meta.get("agent"))
@@ -3380,6 +3458,110 @@ pub async fn ws_echo(url: &str, message: Value) -> ServerResult<Value> {
 mod tests {
     use super::*;
     use ah_core::task_manager_wire::CommandChunkPayload;
+
+    /// `session/resume` of a paused session that leaves a repository out is
+    /// refused, and the session's record says nothing of a run: its status is
+    /// as it was. Control: a session over the full selection is resumed.
+    ///
+    /// Falsifying mutation: removing the check from `resume_bound_session`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_acp_resume_that_leaves_repositories_out_is_refused() {
+        let state = crate::admission::left_out_tests::server_with_sessions().await;
+        for (id, expected) in [
+            ("narrowed", SessionStatus::Paused),
+            ("whole", SessionStatus::Running),
+        ] {
+            let mut session = state
+                .session_store
+                .get_session(id)
+                .await
+                .expect("read it")
+                .expect("the session");
+            session.session.status = SessionStatus::Paused;
+            state.session_store.update_session(id, &session).await.expect("pause it");
+            let resumed = resume_bound_session(&state, id, session).await;
+            if id == "narrowed" {
+                assert!(
+                    matches!(
+                        &resumed,
+                        Err(ServerError::AdmissionRefused { diagnostics })
+                            if diagnostics[0].message.contains("would leave out gamma")
+                    ),
+                    "an ACP resume: not refused for leaving gamma out: {resumed:?}"
+                );
+            } else {
+                resumed.expect("control: the full selection is resumed");
+            }
+            let status = state
+                .session_store
+                .get_session(id)
+                .await
+                .expect("read it")
+                .expect("the session")
+                .session
+                .status;
+            assert_eq!(status, expected, "{id}");
+        }
+    }
+
+    /// A caller whose role only reads is refused before every session
+    /// method of an open connection, so a role that changed while it was open,
+    /// or a credential that came with `authenticate`, is judged as one shown
+    /// when it opened. An operator's method goes on (the control).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_open_connection_judges_the_role_before_each_method() {
+        let config = crate::config::ServerConfig {
+            deployment_mode: crate::config::DeploymentMode::MultiTenant,
+            jwt_secret: Some("acp-role-test-secret".to_string()),
+            ..crate::config::ServerConfig::default()
+        };
+        let dependencies = crate::mock_dependencies::MockServerDependencies::new(config.clone())
+            .await
+            .expect("the server's dependencies");
+        let state = AcpTransportState {
+            auth: AuthConfig::from_server_config(&config),
+            permits: Arc::new(Semaphore::new(1)),
+            idle_timeout: Duration::from_secs(1),
+            config: config.acp.clone(),
+            app_state: dependencies.into_state(),
+            hosted_request_pool: None,
+        };
+        let mut ctx = AcpSessionContext {
+            authenticated: true,
+            ..Default::default()
+        };
+        for (role, may) in [
+            ("operator", true),
+            ("viewer", false),
+            ("billing_admin", false),
+            ("operator", true),
+        ] {
+            ctx.auth_claims = Some(Claims {
+                sub: "a-member".to_string(),
+                exp: usize::try_from(chrono::Utc::now().timestamp() + 300).unwrap_or(0),
+                iss: None,
+                aud: None,
+                org_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+                project_id: None,
+                roles: vec![role.to_string()],
+                active_team_id: None,
+            });
+            let judged = require_session_caller(&state, &ctx).await;
+            assert_eq!(
+                judged.is_ok(),
+                may,
+                "{role} on an open connection: {judged:?}"
+            );
+            if let Err(error) = judged {
+                assert!(
+                    error.to_string().contains(crate::read_only_roles::READ_ONLY_ROLE_REFUSAL),
+                    "{role}: {error}"
+                );
+            }
+        }
+    }
 
     /// The gateway serves no Manager credential: a token carrying the Manager
     /// claim is refused, in the header and in the request alike; an ordinary
@@ -3711,5 +3893,32 @@ mod tests {
             Some("exec-1")
         );
         assert!(json.pointer("/event/data").and_then(|v| v.as_str()).is_some());
+    }
+
+    /// `session/new` starts its agent without the name of a sandbox profile, so
+    /// a profile the server does not support is refused, naming it and saying
+    /// that nothing was started. Controls: the two supported names, and none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_new_under_an_unsupported_sandbox_profile_is_refused() {
+        let request = |sandbox: Value| {
+            translate_create_request(json!({ "prompt": "hi", "_meta": { "sandbox": sandbox } }))
+        };
+        let why = match request(json!({ "profile": "default-tight" })) {
+            Err(ServerError::BadRequest(why)) => why,
+            other => panic!("session/new under the profile default-tight: {other:?}"),
+        };
+        for needle in ["sandbox.profile \"default-tight\"", "nothing was started"] {
+            assert!(why.contains(needle), "{needle:?} is missing: {why}");
+        }
+        for sandbox in [
+            json!({ "profile": "local" }),
+            json!({ "profile": "disabled" }),
+            json!({ "profile": null }),
+            json!({}),
+        ] {
+            let made = request(sandbox.clone());
+            assert!(made.is_ok(), "{sandbox} was refused: {made:?}");
+        }
     }
 }

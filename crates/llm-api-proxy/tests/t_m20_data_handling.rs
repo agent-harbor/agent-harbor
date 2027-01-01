@@ -87,17 +87,11 @@ fn t_smoke_capture_preset_refused_under_grant() {
     );
     // The refusal must be THE refusal, not any failure: a test that checked only the
     // exit code would pass against a binary that cannot start for any reason.
+    // This release refuses the launch under the grant before its data handling
+    // is resolved: `third_party_launch_refused`, naming the profile.
     assert!(
-        stderr.contains("plaintext_writer_forbidden"),
-        "the refusal must be the typed config-validation one, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("third-party-no-store"),
-        "the refusal must name the trust class that forbids it, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("--plaintext-artifacts"),
-        "the refusal must name what asked, got: {stderr}"
+        stderr.contains("third_party_launch_refused: third_party_native_minimal_v1"),
+        "the refusal must be this release's third-party refusal, got: {stderr}"
     );
 
     // ---- 2. AND NEVER WRITES A PLAINTEXT ARTIFACT ----
@@ -129,7 +123,7 @@ fn t_smoke_capture_preset_refused_under_grant() {
     let later_stderr = String::from_utf8_lossy(&later.stderr).into_owned();
     assert!(!later.status.success());
     assert!(
-        later_stderr.contains("broker_colocated_with_agent"),
+        later_stderr.contains("third_party_launch_refused: third_party_native_minimal_v1"),
         "with the plaintext request dropped, the isolation gate must be the check that \
          speaks: {later_stderr}"
     );
@@ -206,7 +200,7 @@ fn t_smoke_capture_preset_refused_under_grant() {
         let out = launch(d.path(), Some(marker), &["--plaintext-artifacts"]);
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(
-            err.contains("plaintext_writer_forbidden"),
+            err.contains("third_party_launch_refused: third_party_native_minimal_v1"),
             "marker {marker:?} must be read as a grant in force: {err}"
         );
         assert!(!d.path().join("plaintext").exists(), "marker {marker:?}");
@@ -879,10 +873,11 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
 
 /// **The broker flags where there is no broker: refused, never ignored.**
 ///
-/// `ah-credential-broker` is unix-only, so on this platform `raw-tls-mitm-launch`
-/// has no broker to route through. A launcher that ignored `--credential-broker`
-/// or `--credential-broker-dir` would run a trusted-local session with the provider
-/// credential in its own process while the operator believed it was brokered.
+/// This release has no provider credential broker, so `raw-tls-mitm-launch`
+/// refuses `--credential-broker` and `--credential-broker-dir`
+/// (`credential_broker_refused`). A launcher that ignored them would run a
+/// trusted-local session with the provider credential in its own process while
+/// the operator believed it was brokered.
 ///
 /// Every refused invocation supplies `--route`, the last check before
 /// `create_dir_all` + `generate_ca`, so the broker flag is the only thing that
@@ -924,14 +919,22 @@ fn t_credential_broker_flags_are_refused_where_there_is_no_broker() {
                 "grant={grant:?} {named}: a broker flag on a platform without a broker must \
                  fail the launch; stderr={err}"
             );
-            assert!(
-                err.contains("credential_broker_unsupported_on_platform"),
-                "grant={grant:?} {named}: the refusal must be the typed one: {err}"
-            );
-            assert!(
-                err.contains(named),
-                "grant={grant:?} {named}: the refusal must name what asked: {err}"
-            );
+            if grant.is_some() {
+                // Under the grant this release refuses the launch first.
+                assert!(
+                    err.contains("third_party_launch_refused: third_party_native_minimal_v1"),
+                    "grant={grant:?} {named}: the refusal must be the third-party one: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains("credential_broker_refused"),
+                    "grant={grant:?} {named}: the refusal must be the typed one: {err}"
+                );
+                assert!(
+                    err.contains(named),
+                    "grant={grant:?} {named}: the refusal must name what asked: {err}"
+                );
+            }
             assert!(
                 entries(d.path()).is_empty(),
                 "grant={grant:?} {named}: the refusal must precede every side effect; found {:?}",
@@ -945,7 +948,7 @@ fn t_credential_broker_flags_are_refused_where_there_is_no_broker() {
     let out = launch(d.path(), None, &ROUTE);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
-        !err.contains("credential_broker_unsupported_on_platform"),
+        !err.contains("credential_broker_refused"),
         "a launch that names no broker must not be refused for one: {err}"
     );
     assert!(

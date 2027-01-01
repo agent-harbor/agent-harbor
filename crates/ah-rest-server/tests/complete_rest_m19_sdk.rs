@@ -1772,70 +1772,41 @@ fn assert_driver_result(result: &Value, expected_driver: &str, task_id: &str) {
 }
 
 /// A task bounded by a tool allow-list (`allowedTools`) cannot spawn work that
-/// escapes it: a sub-session inherits the list (and the session reports it),
-/// a sub-session agent whose launcher cannot enforce it is refused, and an
-/// ask, which fans out to agents the list does not bound, is refused.
+/// escapes it: a sub-session is refused, whether or not its agent's launcher
+/// could enforce the list, and so is an ask, which fans out to agents the list
+/// does not bound.
 #[tokio::test]
 async fn test_sdk_work_spawned_by_an_allow_listed_task_stays_under_its_list() -> anyhow::Result<()>
 {
-    let mut log = TestLog::new("sub-session-inherits-allowed-tools");
     let temp = tempfile::tempdir()?;
     let workspace = create_workspace(temp.path(), "workspace")?;
     let server = create_m19_server(temp.path(), false).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
-    let tools = vec!["Read".to_string(), "Grep".to_string()];
     let mut request = sample_task_request(&workspace, "a task bounded by an allow-list");
-    request.allowed_tools = Some(tools.clone());
+    request.allowed_tools = Some(vec!["Read".to_string(), "Grep".to_string()]);
     let task = client.create_task(&request).await?;
     let token = server.mint_sdk_token(&task.task_id)?;
     let http = Client::new();
     let parent_session_id = task.session_ids.first().expect("parent session id").clone();
 
-    let created = sdk_request(
-        &http,
-        Method::POST,
-        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
-        &token,
-        Some(json!({
-            "role": "implementation",
-            "prompt": "a sub-session of a bounded task",
-            "agent": { "type": "claude", "version": "latest", "settings": { "model": "sonnet" } },
-            "parentSessionIds": [parent_session_id.clone()]
-        })),
-    )
-    .await?;
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let created_json: Value = created.json().await?;
-    let session_id = created_json["id"].as_str().expect("sub-session id").to_string();
-    let session: Value = http
-        .get(server.api_url(&format!("/sessions/{session_id}")))
-        .send()
-        .await?
-        .json()
+    for (agent, model) in [("claude", "sonnet"), ("codex", "gpt-5.5")] {
+        let refused = sdk_request(
+            &http,
+            Method::POST,
+            server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
+            &token,
+            Some(json!({
+                "role": "implementation",
+                "prompt": "a sub-session of a bounded task",
+                "agent": { "type": agent, "version": "latest", "settings": { "model": model } },
+                "parentSessionIds": [parent_session_id.clone()]
+            })),
+        )
         .await?;
-    log.record(serde_json::to_string_pretty(&session)?);
-    assert_eq!(
-        session["allowedTools"],
-        json!(tools),
-        "the sub-session inherits the list"
-    );
-
-    let refused = sdk_request(
-        &http,
-        Method::POST,
-        server.api_url(&format!("/tasks/{}/sub-sessions", task.task_id)),
-        &token,
-        Some(json!({
-            "role": "implementation",
-            "prompt": "a codex sub-session of a bounded task",
-            "agent": { "type": "codex", "version": "latest", "settings": { "model": "gpt-5.5" } },
-            "parentSessionIds": [parent_session_id.clone()]
-        })),
-    )
-    .await?;
-    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-    let body = refused.text().await?;
-    assert!(body.contains("tool allow-list"), "{body}");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{agent}");
+        let body = refused.text().await?;
+        assert!(body.contains("tool allow-list"), "{agent}: {body}");
+    }
 
     let ask = sdk_request(
         &http,
@@ -1848,5 +1819,565 @@ async fn test_sdk_work_spawned_by_an_allow_listed_task_stays_under_its_list() ->
     assert_eq!(ask.status(), StatusCode::BAD_REQUEST);
     let body = ask.text().await?;
     assert!(body.contains("tool allow-list"), "{body}");
+    Ok(())
+}
+
+/// Start the queued session `id` with the production executor and answer
+/// whether it refused it over the third-party Extension `name`.
+#[cfg(unix)]
+async fn start_is_refused(
+    executor: &ah_rest_server::executor::TaskExecutor,
+    id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    match executor.start_task(id).await {
+        Ok(()) => Ok(false),
+        Err(error) if format!("{error:#}").contains(&format!("[\"{name}\"] are third-party")) => {
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// An `AH_HOME` below `temp` with the Extensions `names`; each has a prompt
+/// program that [`add_the_program`] puts into its manifest. A known publisher
+/// signed them all but `vendor`. `AH_BIN` is a program that does nothing: a
+/// real `ah` would start an agent.
+#[cfg(unix)]
+fn install_extensions(temp: &Path, names: &[&str]) -> anyhow::Result<(PathBuf, [EnvGuard; 2])> {
+    use ah_extensions::provenance::ExtensionProvenance;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = temp.join("home");
+    for name in names {
+        let dir = home.join("extensions").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                 [[skills]]\npath = \"SKILL.md\"\n"
+            ),
+        )?;
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n"))?;
+        let ran = temp.join(format!("{name}-ran"));
+        fs::write(
+            dir.join("program.sh"),
+            format!("#!/bin/sh\n: > '{}'\necho text\n", ran.display()),
+        )?;
+        if *name == "vendor" {
+            ExtensionProvenance::local_unsigned().write_to_store_dir(&dir)?;
+        } else {
+            record_as_signed(&dir)?;
+        }
+    }
+    let ah = temp.join("ah");
+    fs::write(&ah, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&ah, fs::Permissions::from_mode(0o755))?;
+    let env = [
+        EnvGuard::set("AH_HOME", home.to_string_lossy()),
+        EnvGuard::set("AH_BIN", ah.to_string_lossy()),
+    ];
+    Ok((home, env))
+}
+
+/// Record that a known publisher signed the Extension at `dir` as it is now.
+#[cfg(unix)]
+fn record_as_signed(dir: &Path) -> anyhow::Result<()> {
+    use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
+
+    let identity = ah_extensions::load_extension(dir)?.version_identity().to_string();
+    ExtensionProvenance::known_publisher(InstallSource::Marketplace, "us", identity)
+        .write_to_store_dir(dir)
+}
+
+/// Add `text` to the manifest of the Extension `name` of [`install_extensions`].
+#[cfg(unix)]
+fn add_to_the_manifest(home: &Path, name: &str, text: &str) -> anyhow::Result<()> {
+    let dir = home.join("extensions").join(name);
+    let manifest = dir.join("extension.toml");
+    fs::write(
+        &manifest,
+        format!("{}{text}", fs::read_to_string(&manifest)?),
+    )?;
+    if name == "vendor" {
+        return Ok(());
+    }
+    record_as_signed(&dir)
+}
+
+/// Give the Extension `name` of [`install_extensions`] its prompt program.
+#[cfg(unix)]
+fn add_the_program(home: &Path, name: &str) -> anyhow::Result<()> {
+    let fragment =
+        "\n[[prompt_fragments]]\nid = \"p\"\ntarget = \"base\"\nprogram = \"program.sh\"\n";
+    add_to_the_manifest(home, name, fragment)
+}
+
+/// A workspace that is a repository with this configuration of its own.
+#[cfg(unix)]
+async fn create_repository(temp: &Path, name: &str, config: &str) -> anyhow::Result<PathBuf> {
+    let workspace = create_workspace(temp, name)?;
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace)
+        .status()
+        .await?;
+    assert!(git.success(), "git init");
+    fs::create_dir_all(workspace.join(".agents"))?;
+    fs::write(workspace.join(".agents/config.toml"), config)?;
+    Ok(workspace)
+}
+
+/// The production executor over the server's database, as another replica's
+/// would read it; the servers of these tests start nothing themselves.
+#[cfg(unix)]
+fn executor_of(db: &Arc<Database>) -> ah_rest_server::executor::TaskExecutor {
+    ah_rest_server::executor::TaskExecutor::new(
+        Arc::clone(db),
+        Arc::new(ah_rest_server::models::DatabaseSessionStore::new(
+            Arc::clone(db),
+        )),
+        None,
+    )
+}
+
+/// A session started later works among the files that its task's Extensions, or
+/// those of the session it comes from, placed. The launcher isn't told of them,
+/// so the server refuses the session as it refuses the task's first one: when
+/// it is a sub-session, when it is posted to the task, and when it is in another
+/// task and names a session of the first as its parent or continues it, also when
+/// a session of a third task is between them. An Extension that a known publisher
+/// signed starts, and so does a bundled one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_later_session_of_a_task_with_a_third_party_extension_is_refused() -> anyhow::Result<()> {
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
+
+    let mut log = TestLog::new("later-sessions-of-a-third-party-task");
+    let temp = tempfile::tempdir()?;
+    let (home, _env) = install_extensions(temp.path(), &["own", "vendor"])?;
+
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let http = Client::new();
+    let executor = executor_of(&server.db);
+    let other = client
+        .create_task(&sample_task_request(
+            &create_workspace(temp.path(), "other")?,
+            "a task without Extensions",
+        ))
+        .await?;
+    let third = client
+        .create_task(&sample_task_request(
+            &create_workspace(temp.path(), "third")?,
+            "another task without Extensions",
+        ))
+        .await?;
+
+    for (extension, refused) in [
+        ("vendor", true),
+        ("own", false),
+        ("accounting-operations", false),
+    ] {
+        let mut request = sample_task_request(
+            &create_workspace(temp.path(), extension)?,
+            "a task with an Extension",
+        );
+        request.extensions = Some(ExtensionsRequest {
+            with: vec![ExtensionsWithEntry::name(extension)],
+            ..ExtensionsRequest::default()
+        });
+        let task = client.create_task(&request).await?;
+        let first = task.session_ids.first().expect("a session").clone();
+        assert_eq!(
+            start_is_refused(&executor, &first, extension).await?,
+            refused,
+            "{extension}: the task's first session"
+        );
+        // A session between the first one and a later one; it is never started.
+        let between: Value = http
+            .post(server.api_url("/sessions"))
+            .json(&json!({ "task_id": other.task_id, "prompt": "between", "parentSessionIds": [first] }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        // (how it is started, the task whose SDK starts it, the request)
+        for (how, sdk_task, body) in [
+            (
+                "a sub-session",
+                Some(&task.task_id),
+                json!({ "role": "implementation", "prompt": "later" }),
+            ),
+            (
+                "a posted session",
+                None,
+                json!({ "task_id": task.task_id, "prompt": "later" }),
+            ),
+            (
+                "a child in another task",
+                None,
+                json!({ "task_id": other.task_id, "prompt": "later", "parentSessionIds": [first] }),
+            ),
+            (
+                "a continuation in another task",
+                None,
+                json!({ "task_id": other.task_id, "prompt": "later", "continuesFrom": first }),
+            ),
+            (
+                "a child of a child, each in a task of its own",
+                None,
+                json!({ "task_id": third.task_id, "prompt": "later",
+                        "parentSessionIds": [between["session_id"]] }),
+            ),
+        ] {
+            let response = match sdk_task {
+                Some(id) => {
+                    let url = server.api_url(&format!("/tasks/{id}/sub-sessions"));
+                    let token = server.mint_sdk_token(id)?;
+                    sdk_request(&http, Method::POST, url, &token, Some(body)).await?
+                }
+                None => http.post(server.api_url("/sessions")).json(&body).send().await?,
+            };
+            let status = response.status();
+            let created: Value = response.json().await?;
+            assert!(status.is_success(), "{how}: {status} {created}");
+            let key = sdk_task.map_or("session_id", |_| "id");
+            let id = created[key].as_str().expect("the session's id");
+            let outcome = start_is_refused(&executor, id, extension).await;
+            log.record(format!("{extension}, {how}: {outcome:?}"));
+            assert_eq!(outcome?, refused, "{extension}: {how}");
+        }
+    }
+    // `vendor`, which the repository gives the session's role in a task that asks
+    // for none; and `own`, which the task asks for. Either would be in the
+    // prompt, for which the server runs their program, if they have one.
+    for (extension, has_a_program, refused) in [
+        ("vendor", false, true),
+        ("vendor", true, true),
+        ("own", true, false),
+    ] {
+        if has_a_program {
+            add_the_program(&home, extension)?;
+        }
+        let name = format!("role-{extension}-{has_a_program}");
+        let config = format!("[roles.implementation]\nwith = [\"{extension}\"]\n");
+        let config = if refused { config.as_str() } else { "" };
+        let workspace = create_repository(temp.path(), &name, config).await?;
+        let mut request = sample_task_request(&workspace, "a task in a role");
+        if !refused {
+            request.extensions = Some(ExtensionsRequest {
+                with: vec![ExtensionsWithEntry::name(extension)],
+                ..ExtensionsRequest::default()
+            });
+        }
+        request.labels.insert("role".to_string(), "implementation".to_string());
+        let task = client.create_task(&request).await?;
+        let id = task.session_ids.first().expect("a session");
+        assert_eq!(
+            start_is_refused(&executor, id, extension).await?,
+            refused,
+            "{extension}: a role's"
+        );
+        let ran = temp.path().join(format!("{extension}-ran")).exists();
+        assert_eq!(ran, !refused, "{extension}: whether its program ran");
+    }
+    // The other task's own session comes from neither.
+    let unrelated = other.session_ids.first().expect("a session");
+    assert!(!start_is_refused(&executor, unrelated, "vendor").await?);
+    server.stop().await;
+    Ok(())
+}
+
+/// A later session isn't refused because the Extensions of its task can't be
+/// delivered any more: not when one of ours was removed, not when a paid one isn't
+/// granted. One that is gone counts as third-party only when the session that had
+/// it ran with its network off, since no other gets a third-party Extension; and
+/// a third-party one is still found when one of ours is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_later_session_starts_when_ours_are_gone_or_not_granted() -> anyhow::Result<()> {
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry, SandboxConfig};
+
+    let mut log = TestLog::new("later-sessions-of-a-task-that-lost-its-extensions");
+    let temp = tempfile::tempdir()?;
+    let (home, _env) =
+        install_extensions(temp.path(), &["own", "removed", "paid", "vendor", "gone"])?;
+    add_to_the_manifest(&home, "paid", "\n[pricing]\nsku = \"fixture-sku\"\n")?;
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let executor = executor_of(&server.db);
+
+    // Without a profile the task may have run in the local sandbox.
+    let network_off = |profile: Option<&str>| {
+        Some(SandboxConfig {
+            allow_network: Some(false),
+            profile: profile.map(str::to_string),
+            ..SandboxConfig::default()
+        })
+    };
+    // (case, the task's Extensions, its sandbox, what the refusal says)
+    let cases = [
+        ("one of ours is gone", &["own", "removed"][..], None, None),
+        (
+            "a paid one of ours isn't granted",
+            &["paid"][..],
+            None,
+            None,
+        ),
+        (
+            "a third-party one is beside a lost one",
+            &["removed", "vendor"][..],
+            None,
+            Some("[\"vendor\"] are third-party"),
+        ),
+        (
+            "a gone one of a session with the network",
+            &["gone"][..],
+            None,
+            None,
+        ),
+        (
+            "a gone one of a session without it",
+            &["gone"][..],
+            network_off(None),
+            Some("{\"gone\"} are not installed on this server"),
+        ),
+        (
+            "a gone one of a session in the local sandbox without it",
+            &["gone"][..],
+            network_off(Some("local")),
+            Some("{\"gone\"} are not installed on this server"),
+        ),
+    ];
+    let mut tasks = Vec::new();
+    for (case, extensions, sandbox, refused) in cases {
+        let mut request = sample_task_request(
+            &create_workspace(temp.path(), &case.replace([' ', '\''], "-"))?,
+            "a task with Extensions",
+        );
+        request.extensions = Some(ExtensionsRequest {
+            with: extensions.iter().map(|name| ExtensionsWithEntry::name(*name)).collect(),
+            ..ExtensionsRequest::default()
+        });
+        request.sandbox = sandbox;
+        tasks.push((case, client.create_task(&request).await?.task_id, refused));
+    }
+    for name in ["removed", "gone"] {
+        fs::remove_dir_all(home.join("extensions").join(name))?;
+    }
+    for (case, task_id, refused) in tasks {
+        let created: Value = Client::new()
+            .post(server.api_url("/sessions"))
+            .json(&json!({ "task_id": task_id, "prompt": "later" }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let id = created["session_id"].as_str().expect("the session's id");
+        let outcome = executor.start_task(id).await.map_err(|error| format!("{error:#}"));
+        log.record(format!("{case}: {outcome:?}"));
+        match refused {
+            None => assert_eq!(outcome, Ok(()), "{case}"),
+            Some(why) => {
+                let said = outcome.expect_err(case);
+                assert!(said.contains(why), "{case}: {said}");
+            }
+        }
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// A child assembles its role's prompt from its parent's configuration, whose
+/// record doesn't say who named what. So the program of an Extension that only
+/// the parent's repository gave the child's role doesn't run: neither in the
+/// parent's own task, where the repository names it, nor in another task, where
+/// nobody does. That of the parent's own request, which was asked about, runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_child_runs_no_prompt_program_that_nobody_was_asked_about() -> anyhow::Result<()> {
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
+
+    let mut log = TestLog::new("programs-of-a-parents-repository");
+    let temp = tempfile::tempdir()?;
+    let (home, _env) = install_extensions(temp.path(), &["own", "helper"])?;
+    for name in ["own", "helper"] {
+        add_the_program(&home, name)?;
+    }
+    let server = create_m19_server(temp.path(), false).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let executor = executor_of(&server.db);
+    let other = client
+        .create_task(&sample_task_request(
+            &create_workspace(temp.path(), "other")?,
+            "a task without Extensions",
+        ))
+        .await?;
+
+    let config = "[roles.reviewer]\nwith = [\"helper\"]\n";
+    let workspace = create_repository(temp.path(), "parent", config).await?;
+    let mut request = sample_task_request(&workspace, "the parent");
+    request.extensions = Some(ExtensionsRequest {
+        with: vec![ExtensionsWithEntry::name("own")],
+        ..ExtensionsRequest::default()
+    });
+    request.labels.insert("role".to_string(), "implementation".to_string());
+    let task = client.create_task(&request).await?;
+    let parent = task.session_ids.first().expect("a session");
+    assert!(
+        !start_is_refused(&executor, parent, "helper").await?,
+        "the parent"
+    );
+
+    for (role, task_id, refused) in [
+        ("reviewer", &task.task_id, true),
+        ("reviewer", &other.task_id, true),
+        ("implementation", &other.task_id, false),
+    ] {
+        let same_task = *task_id == task.task_id;
+        let case = format!("a child as {role}, in the parent's task: {same_task}");
+        let ran = |name: &str| temp.path().join(format!("{name}-ran"));
+        for name in ["own", "helper"] {
+            let _ = fs::remove_file(ran(name));
+        }
+        let response = Client::new()
+            .post(server.api_url("/sessions"))
+            .json(&json!({
+                "task_id": task_id,
+                "prompt": "later",
+                "parentSessionIds": [parent],
+                "labels": { "role": role },
+            }))
+            .send()
+            .await?;
+        let status = response.status();
+        let created: Value = response.json().await?;
+        assert!(status.is_success(), "{case}: {status} {created}");
+        let id = created["session_id"].as_str().expect("the session's id");
+        let outcome = start_is_refused(&executor, id, "helper").await;
+        log.record(format!("{case}: {outcome:?}"));
+        assert_eq!(outcome?, refused, "{case}");
+        assert!(!ran("helper").exists(), "{case}: the program of helper ran");
+        assert_eq!(
+            ran("own").exists(),
+            !refused,
+            "{case}: whether the program of the parent's own Extension ran"
+        );
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// The occurrence of a schedule creates its task in the server's own process, and
+/// the task's session passes the same refusal as any other: a third-party
+/// Extension in the stored request ends it, one of a known publisher doesn't.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_scheduled_task_with_a_third_party_extension_is_refused() -> anyhow::Result<()> {
+    use ah_domain_types::scheduled_task::{
+        ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec,
+        ScheduleTrigger, ScheduledTask, ScheduledTaskRun, ScheduledTaskSpec, ScheduledTaskStatus,
+    };
+    use ah_rest_api_contract::{ExtensionsRequest, ExtensionsWithEntry};
+    use ah_rest_server::scheduled_launch::AdmittingFireDispatcher;
+    use ah_scheduled_tasks_runtime::FireDispatcher as _;
+
+    let mut log = TestLog::new("scheduled-third-party-task");
+    let temp = tempfile::tempdir()?;
+    let (_home, _env) = install_extensions(temp.path(), &["own", "vendor"])?;
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.path().join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.path().join("recordings")),
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let (state, _) = deps.into_state_with_abort_handles();
+    let executor = executor_of(&state.db);
+    let dispatcher = AdmittingFireDispatcher::new(state.clone());
+
+    for (extension, refused) in [("vendor", true), ("own", false)] {
+        let mut request = sample_task_request(
+            &create_workspace(temp.path(), extension)?,
+            "a scheduled task",
+        );
+        request.extensions = Some(ExtensionsRequest {
+            with: vec![ExtensionsWithEntry::name(extension)],
+            ..ExtensionsRequest::default()
+        });
+        let now = chrono::Utc::now();
+        let org = ah_local_db::DEFAULT_TENANT_ID.to_string();
+        let task = ScheduledTask {
+            id: format!("schedule-{extension}"),
+            org_id: org.clone(),
+            name: extension.to_string(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: ScheduleSpec {
+                trigger: ScheduleTrigger::Cron {
+                    expression: "@daily".to_string(),
+                },
+                timezone: "UTC".to_string(),
+                jitter_secs: 0,
+                natural_language_hint: None,
+            },
+            target: ScheduledTaskSpec::Task {
+                task_payload_json: serde_json::to_value(&request)?,
+            },
+            concurrency_policy: ConcurrencyPolicy::Allow,
+            misfire_policy: MisfirePolicy::RunOnce,
+            history_retention: HistoryRetention::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: now,
+            updated_at: now,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
+        };
+        let run = ScheduledTaskRun {
+            id: format!("run-{extension}"),
+            scheduled_task_id: task.id.clone(),
+            org_id: org,
+            fire_at: now,
+            started_at: Some(now),
+            ended_at: None,
+            state: RunState::Running,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            failure_reason: None,
+            metadata_json: None,
+            created_at: now,
+        };
+        let fired = dispatcher.dispatch(&task, &run).await;
+        log.record(format!("{extension}: {fired:?}"));
+        let created = fired
+            .map_err(|error| anyhow::anyhow!("{extension}: {error}"))?
+            .metadata
+            .expect("the created task");
+        let created: CreateTaskResponse = serde_json::from_value(created)?;
+        let id = created.session_ids.first().expect("a session");
+        assert_eq!(
+            start_is_refused(&executor, id, extension).await?,
+            refused,
+            "{extension}: the session of a schedule's occurrence"
+        );
+    }
     Ok(())
 }

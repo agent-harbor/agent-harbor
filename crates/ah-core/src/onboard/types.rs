@@ -44,9 +44,10 @@ pub struct DetectedAgent {
     pub id: String,
     /// Human-readable display name (e.g. "Claude Code", "Codex").
     pub display_name: String,
-    /// Version string when available.
+    /// Version string when known. Detection leaves it out, because asking for
+    /// it would start the agent.
     pub version: Option<String>,
-    /// Whether the agent binary is installed and runnable.
+    /// Whether the agent binary is installed (an executable on `PATH`).
     pub available: bool,
     /// Whether the agent is authenticated (has valid credentials).
     pub authenticated: bool,

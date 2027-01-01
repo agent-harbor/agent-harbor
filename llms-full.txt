@@ -48,7 +48,7 @@ Most agent tools force a human to act as a low-level multiplexer—babysitting 5
 In Agent Harbor, you interact with the **Manager Agent** (and department-scoped executive roles: **VP of Engineering**, **Chief Marketing Officer**, **Chief Financial Officer**, **General Counsel**):
 - **Development**: Decomposes product goals into formal specs (`ah spec`), dispatches parallel implementation agents on isolated Copy-on-Write branches (`ah implement`), runs cross-vendor adversarial reviews (`ah review` where Claude, Codex, Gemini, and Grok critique each other's diffs), and merges verified branches.
 - **Marketing**: Coordinates competitive intelligence research, landing-page copy and SEO campaigns, documentation synchronization, social/launch collateral, and browser-automated verification (`--browser`, `--puppeteer`).
-- **Finance**: Runs billing reconciliation, unit-economics and cloud/token spend audits, invoice verification, and financial model stress-testing inside network-restricted sandboxes with Outbound Secret Shielding protecting financial credentials.
+- **Finance**: Runs billing reconciliation, unit-economics and cloud/token spend audits, invoice verification, and financial model stress-testing inside network-restricted sandboxes with Outbound Secret Shielding as a help against disclosing declared financial credentials.
 - **Legal**: Audits licensing compliance (SPDX/dependency trees), reviews contracts, Terms of Service, DPA/privacy policies, and regulatory checklists with zero data retention (`third-party-no-store` trust class).
 
 ---
@@ -195,11 +195,13 @@ ah session logs "$sid"
 ah session prompt "$sid" "Now write a regression test for finding #1."
 ```
 
-#### Recipe 3: Protecting Secrets During Untrusted Runs
+#### Recipe 3: Shielding Declared Secrets
+
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
 
 ```bash
 ah claude \
-  --secret-shield strict \
+  --secret-shield on \
   --shield-from ".env" \
   --shield-from "**/*.pem" \
   --non-interactive \
@@ -250,7 +252,7 @@ ah claude \
   - `--allow-network <true|false>`: Permit unrestricted outbound network inside the sandbox.
   - `--allow-dynamic-domains`: Arm the dynamic egress broker (`ah agent request-domain`).
   - `--allowed-sudo-commands <CMD,...>` / `--allow-dynamic-sudo`: Scoped privilege elevation inside the sandbox.
-  - `--secret-shield <off|on|strict>`: Outbound Secret Shielding MITM mode.
+  - `--secret-shield <off|on>`: Outbound Secret Shielding MITM mode. Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
   - `--shield-secret <VALUE|@FILE>` / `--shield-from <GLOB>`: Register literal secrets or file globs (e.g. `.env`, `**/*.pem`) to redact from outbound LLM requests.
 - **Fleet Routing & Accounts**:
   - `--executor <EXECUTOR_ID>`: Target a specific enlisted remote executor.

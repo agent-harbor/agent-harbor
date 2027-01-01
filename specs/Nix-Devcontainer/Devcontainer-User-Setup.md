@@ -73,14 +73,14 @@ The devcontainer uses Docker volumes for caching:
 
 - Purpose: Provide a standard, scriptable way for `ah repo check` (host side) to verify that a project's devcontainer is healthy and ready.
 
-- Entrypoint locations (first match wins):
-  - `.devcontainer/ah-healthcheck` (preferred)
-  - `.devcontainer/healthcheck.sh`
+- Entrypoint location: `.devcontainer/ah-healthcheck`. `ah repo check` looks for no other name.
 
 - Invocation (host side):
   - If Dev Containers CLI is available, run inside the container workspace:
     - `devcontainer exec --workspace-folder <repo-root> -- .devcontainer/ah-healthcheck --json`
-  - Otherwise, projects may provide `just health` or `make health` as fallbacks (host‑side). `ah repo check` can try these when the script is absent.
+  - Without `--host`, `ah repo check` runs none of the project's code on the host. If the Dev Containers CLI or the script is missing, it runs nothing and exits with an error that names what is missing and `--host`.
+  - With `--host`, it runs the script directly on the host. When the script is absent, it tries the project's `just health` or `make health` there instead.
+  - _Approved 2026-12-26 by the principles council (q-20261225T105443-37c81e)._ This covers the entrypoint location above, and when `ah repo check` runs code on the host.
 
 - Invocation (inside container):
   - Executable must accept `--json` and default to human‑readable output when omitted.

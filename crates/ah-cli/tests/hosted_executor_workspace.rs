@@ -3979,7 +3979,8 @@ const PROGRAM_SECONDS: u64 = 2;
 /// Install, in the Extension store under `ah_home`, a practice whose role
 /// fragment is a prompt program that takes [`PROGRAM_SECONDS`] and prints
 /// [`SELECTED_MARKER`]. Nothing enables it: only a task request's per-role
-/// selection brings it into a session.
+/// selection brings it into a session. It is recorded as signed by a known
+/// publisher: no other may bring a prompt program or run on an executor.
 fn install_selected_practice(ah_home: &Path) {
     let dir = ah_home.join("extensions/selected-guidance");
     std::fs::create_dir_all(dir.join("prompts")).expect("create the fixture practice");
@@ -4007,6 +4008,16 @@ fn install_selected_practice(ah_home: &Path) {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("make the fixture program executable");
     }
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)
+    .expect("the record of a signed install");
 }
 
 /// Enabled-Practices EP2, hosted placements (`specs/Enabled-Practices.md`

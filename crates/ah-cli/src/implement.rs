@@ -178,7 +178,7 @@ pub struct ImplementArgs {
     #[arg(long)]
     pub no_sandbox: bool,
 
-    /// Working copy mode for filesystem isolation.
+    /// Where the agent works: the current folder or a working copy of its own.
     ///
     /// Accepted values: `auto|cow-overlay|worktree|in-place` (the legacy alias
     /// `isolated` decodes to `auto`). Selects how the agent's workspace is

@@ -143,6 +143,8 @@ pub struct GenericRestTaskManager<C> {
     active_team: Option<String>,
     /// The teams/orgs the user can switch between (the dashboard team switcher).
     available_teams: Vec<TeamRef>,
+    /// Why no task is launched through this manager, if so.
+    launch_refusal: Option<String>,
 }
 
 impl<C> GenericRestTaskManager<C>
@@ -160,7 +162,16 @@ where
             client,
             active_team,
             available_teams: Vec::new(),
+            launch_refusal: None,
         }
+    }
+
+    /// Answer every launch with `refusal`, when there is one, and send none: what
+    /// the user's configuration asks of a launch does not reach the server.
+    #[must_use]
+    pub fn refusing_launches(mut self, refusal: Option<String>) -> Self {
+        self.launch_refusal = refusal;
+        self
     }
 
     /// Get a reference to the underlying client
@@ -1055,10 +1066,21 @@ pub(crate) fn session_event_timestamp_to_datetime(timestamp: u64) -> chrono::Dat
 /// manager's, and (Self-Hosted-Fleet M14) the daemon's when it creates a
 /// launch with a fleet target on a connected server
 /// (`ah_server::fleet_tasks`), so both describe a launch the same way.
-#[must_use]
+///
+/// # Errors
+///
+/// The launch names a sandbox profile a server does not support
+/// ([`crate::agent_executor::server_sandbox_profile_refusal`]). Nothing has
+/// been sent.
 pub fn create_task_request_for_launch(
     params: &TaskLaunchParams,
-) -> ah_rest_api_contract::CreateTaskRequest {
+) -> Result<ah_rest_api_contract::CreateTaskRequest, String> {
+    if let Some(why) = params
+        .sandbox_profile()
+        .and_then(crate::agent_executor::server_sandbox_profile_refusal)
+    {
+        return Err(why);
+    }
     let selector_repo = starting_point_selector_repo(params.starting_point());
     let repository = selector_repo.as_deref().or_else(|| {
         let repository = params.repository();
@@ -1149,7 +1171,7 @@ pub fn create_task_request_for_launch(
         None
     };
 
-    ah_rest_api_contract::CreateTaskRequest {
+    Ok(ah_rest_api_contract::CreateTaskRequest {
         execution_profile: None,
         budget: None,
         org_id: None,
@@ -1191,7 +1213,7 @@ pub fn create_task_request_for_launch(
         origin_front_end: params.origin_front_end().cloned(),
         allowed_tools: None,
         completion_criteria: None,
-    }
+    })
 }
 
 #[async_trait]
@@ -1204,7 +1226,15 @@ where
     }
 
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
-        let request = create_task_request_for_launch(&params);
+        if let Some(refusal) = &self.launch_refusal {
+            return TaskLaunchResult::Failure {
+                error: refusal.clone(),
+            };
+        }
+        let request = match create_task_request_for_launch(&params) {
+            Ok(request) => request,
+            Err(error) => return TaskLaunchResult::Failure { error },
+        };
 
         // Make the API call
         match self.client.create_task(&request).await {
@@ -1697,7 +1727,8 @@ mod tests {
             }
             builder.build().expect("valid task launch params")
         };
-        let disabled = create_task_request_for_launch(&params(Some("disabled")));
+        let disabled =
+            create_task_request_for_launch(&params(Some("disabled"))).expect("a supported profile");
         assert_eq!(
             disabled.sandbox.as_ref().and_then(|sandbox| sandbox.profile.as_deref()),
             Some("disabled"),
@@ -1705,7 +1736,55 @@ mod tests {
             disabled.sandbox
         );
         // Negative control: no request sends no `sandbox` (the default).
-        assert_eq!(create_task_request_for_launch(&params(None)).sandbox, None);
+        let unnamed = create_task_request_for_launch(&params(None)).expect("no profile named");
+        assert_eq!(unnamed.sandbox, None);
+        // `local` is the default, and an empty name is none.
+        for name in ["local", ""] {
+            let request =
+                create_task_request_for_launch(&params(Some(name))).expect("a supported profile");
+            assert_eq!(request.sandbox, None, "{name:?}");
+        }
+        // A profile the server does not support is refused, never left out.
+        for name in ["default-tight", "vm", "team-profile"] {
+            let refused = create_task_request_for_launch(&params(Some(name)));
+            assert!(
+                matches!(&refused, Err(why)
+                    if why.contains(&format!("sandbox.profile {name:?} is not supported"))
+                        && why.contains("nothing was started")),
+                "the client must refuse the profile {name}: {refused:?}"
+            );
+        }
+    }
+
+    /// A manager told why its launches are refused answers with that and sends
+    /// nothing; told nothing, it sends the same task.
+    #[tokio::test]
+    async fn a_refusing_manager_launches_nothing() {
+        for refusal in [Some("refusing to launch: a reason".to_string()), None] {
+            let client = RecordingRestClient::default();
+            let manager =
+                GenericRestTaskManager::new(client.clone()).refusing_launches(refusal.clone());
+            let params = TaskLaunchParams::builder()
+                .starting_point(StartingPoint::FilesystemSnapshot {
+                    snapshot_id: "auto:/workspaces/local-repo".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::InPlace)
+                .description("a task".to_string())
+                .agents(vec![rest_task_manager_test_agent()])
+                .agent_type(AgentSoftware::Claude)
+                .task_id("task-refused-launch".to_string())
+                .build()
+                .expect("valid task launch params");
+            let result = manager.launch_task(params).await;
+            let sent = client.take_requests().len();
+            assert_eq!(sent, usize::from(refusal.is_none()), "sent: {result:?}");
+            if let Some(refusal) = refusal {
+                assert!(
+                    matches!(&result, TaskLaunchResult::Failure { error } if *error == refusal),
+                    "{result:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

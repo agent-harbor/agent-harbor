@@ -2956,8 +2956,12 @@
           version = "0.1.0";
           src = rustWorkspaceSource;
           cargoLock = workspaceCargoLock;
+          # The one binary its outputs ship; the crate's other binaries are
+          # test and fixture tools.
           cargoBuildFlags = [
             "-p"
+            "llm-api-proxy"
+            "--bin"
             "llm-api-proxy"
           ];
           doCheck = false;

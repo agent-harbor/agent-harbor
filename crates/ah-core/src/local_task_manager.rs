@@ -662,6 +662,25 @@ impl PtyStatusClassifier {
 // local task manager is the producer of PTY log events and is best positioned
 // to classify them at the source.
 
+/// The variable of the secret shield's mode (`specs/Outbound-Secret-Shielding.md`).
+const SHIELD_MODE_VARIABLE: &str = config_core::shield_refusal::MODE_VARIABLE;
+
+/// Refuse to open a session in a new terminal window or pane while `mode`, this
+/// process's [`SHIELD_MODE_VARIABLE`], asks for shielding: the window gets the
+/// curated variables of `build_pane_env_vars`, and this one is none of them.
+fn refuse_a_lost_shield_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    use ah_config_types::secret_shielding::SecretShieldMode;
+    if config_core::shield_refusal::mode_of_variable(mode) == Ok(SecretShieldMode::Off) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to launch: {SHIELD_MODE_VARIABLE} is set, and a new terminal window does not \
+         get it, so nothing would be masked there; nothing was started. To go on, unset \
+         {SHIELD_MODE_VARIABLE} for this launch, and set `[secret-shielding]` in the configuration \
+         to keep the shield"
+    ))
+}
+
 /// Returns `true` if the log line indicates the agent is waiting for user input
 /// (login prompt, authentication required, or explicit "waiting for reprompt" messages).
 fn log_indicates_waiting_for_user_input(message: &str) -> bool {
@@ -1874,6 +1893,7 @@ impl GenericLocalTaskManager {
         let output = std::process::Command::new(&ah_path)
             .args(create.args())
             .args(crate::branch_ops::sandbox_arg(runs_in_a_sandbox(params)))
+            .arg(crate::branch_ops::FOR_LAUNCH_OPTION)
             .envs(create.env())
             // The branch-create parent is this long-lived daemon, not the
             // eventual agent. Registration starts an exact PID-bound worker.
@@ -1884,6 +1904,9 @@ impl GenericLocalTaskManager {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("Workspace preparation failed: {}", stderr));
+        }
+        for notice in crate::branch_ops::launch_notices(&output.stderr) {
+            tracing::warn!("{notice}");
         }
 
         let workspace_output: WorkspacePrepareOutput =
@@ -1905,6 +1928,10 @@ impl GenericLocalTaskManager {
                 .map(|b| format!(", task_branch: {}", b))
                 .unwrap_or_default()
         );
+
+        for skipped in &workspace_output.skipped_hooks {
+            tracing::warn!(session_id = params.task_id(), "{skipped}");
+        }
 
         let exec_path = workspace_output.exec_path.clone();
         Ok((exec_path, Some(workspace_output)))
@@ -3470,6 +3497,8 @@ impl TaskManager for GenericLocalTaskManager {
             ));
         }
 
+        refuse_a_lost_shield_mode(std::env::var_os(SHIELD_MODE_VARIABLE).as_deref())?;
+
         // The window's environment is fixed before anything is set up, so a
         // refusal (see `pane_home_with`) leaves no channels or workspace to
         // roll back, and it is read while this process is still in its own
@@ -4576,8 +4605,8 @@ mod tests {
     use super::{
         PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
         log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
-        log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
-        zfs_owned_agent_argv,
+        log_is_user_prompt_line, partial_running_is_stale_artifact, refuse_a_lost_shield_mode,
+        resolve_user_shell, zfs_owned_agent_argv,
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
@@ -4637,6 +4666,21 @@ mod tests {
         }
     }
 
+    /// A session opened in a new terminal window does not get the variable of the
+    /// shield's mode, so one that asks for the shield ends the launch.
+    #[test]
+    fn a_new_terminal_window_is_refused_while_the_variable_asks_for_the_shield() {
+        for mode in ["on", "strict", "ON", "no-such-mode"] {
+            let text = refuse_a_lost_shield_mode(Some(mode.as_ref())).expect_err(mode);
+            assert!(text.contains("AH_SECRET_SHIELD_MODE"), "{mode}: {text}");
+            assert!(text.contains("new terminal window"), "{mode}: {text}");
+            assert!(!text.contains("no-such-mode"), "the value: {text}");
+        }
+        for mode in [None, Some("off"), Some("")] {
+            refuse_a_lost_shield_mode(mode.map(std::ffi::OsStr::new)).expect("asks for nothing");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn zfs_session_command_exec_wrapper_owns_full_agent_lifetime() {
@@ -4649,6 +4693,7 @@ mod tests {
             task_branch: None,
             branch_id: Some("branch-owner".to_string()),
             interpose: None,
+            skipped_hooks: Vec::new(),
         };
         let original = vec!["agent-bin".into(), "--model".into(), "test-model".into()];
         let wrapped =
@@ -5009,6 +5054,7 @@ mod tests {
             task_branch: None,
             branch_id: Some("branch-rollback".to_string()),
             interpose: None,
+            skipped_hooks: Vec::new(),
         };
 
         cleanup_workspace_with_ah(&fake_ah, &workspace)
@@ -5308,6 +5354,48 @@ esac
             !told(&params),
             "a task without a sandbox must not be named as a sandboxed one"
         );
+    }
+
+    /// The command that creates a task session's workspace is told that a
+    /// launch starts in it.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn branch_create_is_told_that_a_task_starts_in_the_branch() {
+        let fixture = GitWorktreeSessionFixture::new("branch_create_is_told_of_the_task_launch");
+        let params = fixture.launch_params("launched-task");
+        super::GenericLocalTaskManager::prepare_workspace_inner(&params, &fixture.repo)
+            .expect("prepare a Git worktree");
+        let args = fixture.dir_path().join("cleanup-argv.log.create");
+        let args = std::fs::read_to_string(args).expect("the command's arguments");
+        assert!(
+            args.lines().any(|arg| arg == crate::branch_ops::FOR_LAUNCH_OPTION),
+            "a task's branch must be asked for as a launch's: {args}"
+        );
+    }
+
+    /// The refusal of a new terminal window comes before anything is prepared for
+    /// the session; without the variable the same session is prepared.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn no_session_is_prepared_for_a_window_that_would_lose_the_shield() {
+        const NAME: &str = "no_session_is_prepared_for_a_window_that_would_lose_the_shield";
+        let (_ah_home, manager) = isolated_local_task_manager(NAME).await;
+        let fixture = GitWorktreeSessionFixture::new(NAME);
+        {
+            let _mode = EnvVarGuard::new("AH_SECRET_SHIELD_MODE", Some("on"));
+            let prepared = manager.prepare_session(fixture.launch_params("shield-lost")).await;
+            let refusal = prepared.err().unwrap_or_default();
+            assert!(
+                refusal.contains("a new terminal window does not get it"),
+                "prepared: {refusal}"
+            );
+            assert!(!fixture.worktrees_dir().exists(), "a worktree was made");
+        }
+        let _mode = EnvVarGuard::new("AH_SECRET_SHIELD_MODE", None);
+        let prepared = manager.prepare_session(fixture.launch_params("shield-none")).await;
+        assert!(prepared.is_ok(), "the control: {:?}", prepared.err());
     }
 
     /// Git-Based-Snapshots.md § Cleanup: a worktree the task manager prepared

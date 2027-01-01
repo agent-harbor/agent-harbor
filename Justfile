@@ -7858,7 +7858,7 @@ stats-test-catalog-json *args:
 # workspace paths to /AH_test_zfs/ and /tmp/. This is a safety measure
 # to prevent accidental damage to production filesystems during testing.
 #
-# The server binds to http://127.0.0.1:8080 with ACP gateway on :8081.
+# The server binds to http://127.0.0.1:8080. The ACP gateway is off.
 start-rest-server-test:
     cargo run -p ah-rest-server --bin ah-rest-server -- --config configs/rest-server-test.toml
 

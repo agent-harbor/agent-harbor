@@ -702,7 +702,8 @@ fn shield_connector_manifest(name: &str, patterns: &[&str]) -> String {
     )
 }
 
-/// Install the connector `name` (with a marker skill) into `root`.
+/// Install the connector `name` (with a marker skill) into `root`, recorded as
+/// signed by a known publisher: a server starts no task with another.
 fn install_shield_connector(root: &Path, name: &str, patterns: &[&str]) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -715,6 +716,16 @@ fn install_shield_connector(root: &Path, name: &str, patterns: &[&str]) {
         dir.join("SKILL.md"),
         format!("---\nname: {name}\n---\n# {name}\n\nmarker-{name}\n"),
     )
+    .unwrap();
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)
     .unwrap();
 }
 

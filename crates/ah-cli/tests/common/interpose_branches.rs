@@ -37,6 +37,9 @@ pub struct SnapshotsDaemon {
     socket: PathBuf,
     log: PathBuf,
     _dir: tempfile::TempDir,
+    /// Holds the interpose runtime directory, beneath the daemon's per-user
+    /// root; removed after the daemon has ended.
+    runtime: tempfile::TempDir,
 }
 
 impl SnapshotsDaemon {
@@ -95,11 +98,29 @@ impl SnapshotsDaemon {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+        // The daemon takes a runtime directory only beneath its per-user root
+        // (`specs/Sandboxing/Privileged-Daemon.md`), and says where that is.
+        let runtime = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&socket)
+            .resolve_user_root()
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                // A short name: a Unix socket path has about 100 bytes (`unix(7)`).
+                tempfile::Builder::new()
+                    .prefix("t-")
+                    .tempdir_in(&root)
+                    .map_err(|error| format!("{}: {error}", root.display()))
+            })
+            .unwrap_or_else(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("no runtime directory beneath the daemon's per-user root: {error}");
+            });
         Self {
             child,
             socket,
             log,
             _dir: dir,
+            runtime,
         }
     }
 
@@ -116,15 +137,15 @@ impl SnapshotsDaemon {
 
 impl SnapshotsDaemon {
     /// The interpose runtime directory every `ah` of this fixture asks the
-    /// supervisor for (`AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT`): inside
-    /// the fixture's own directory, so the session's socket, status files
-    /// and backstore go with the fixture instead of staying in
-    /// `$XDG_RUNTIME_DIR` (an interpose branch outlives the `ah` that made
-    /// it, so nothing else removes them).
+    /// supervisor for (`AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT`): inside a
+    /// directory of the fixture's own beneath the daemon's per-user root, so
+    /// the session's socket, status files and backstore go with the fixture
+    /// instead of staying in that root (an interpose branch outlives the `ah`
+    /// that made it, so nothing else removes them).
     pub fn runtime_hint_env(&self) -> (&'static str, PathBuf) {
         (
             "AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT",
-            self._dir.path().join("rt"),
+            self.runtime.path().join("rt"),
         )
     }
 }

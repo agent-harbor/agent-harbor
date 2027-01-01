@@ -100,13 +100,18 @@ Notable properties:
   trust source.
 - **Path allowlist for unauthenticated access** is hardcoded:
   `/healthz`, `/readyz`, `/version`, `/docs/*`, `/openapi.json`,
-  `/api/v1/openapi.json` (`auth.rs:251`–`257`).
+  `/api/v1/openapi.json` (`auth.rs:653`–`658`).
 - **`requires_auth()` is false when no key/secret is configured**
-  (`auth.rs:234`). The server logs at WARN at start when it is false
-  (`AuthConfig::log_startup_summary`, `auth.rs:259`–`283`, called from
-  `server.rs:1243`). `ah server start` refuses a non-loopback REST bind
-  without authentication (`crates/ah-cli/src/daemon/runtime.rs:2166`–`2171`).
-  ☐ Requirement: the standalone `ah-rest-server` binary (`--bind`) refuses to serve unauthenticated on a non-loopback address too (SEC-856).
+  (`auth.rs:236`). The server logs at WARN at start when it is false
+  (`AuthConfig::log_startup_summary`, `auth.rs:261`–`285`, called from
+  `server.rs:1243`). `ah server start` and the standalone `ah-rest-server`
+  binary both refuse a non-loopback REST bind without authentication, by one
+  rule (`crates/ah-rest-server/src/auth/bind_policy.rs`, called from
+  `crates/ah-cli/src/daemon/runtime.rs` and `crates/ah-rest-server/src/main.rs`).
+  The mock server (`bin/mock_server.rs`) serves loopback only. The ACP
+  gateway (`acp/gateway.rs`) listens only with a login, on loopback too: only a
+  configured key or JWT secret counts, not a multi-tenant deployment
+  (`crates/ah-rest-server/src/auth/listener_auth.rs`).
 
 The middleware is wired in `crates/ah-rest-server/src/server.rs:423`–
 `440` alongside `tenant_middleware`, `rate_limit_middleware`, and
@@ -325,9 +330,8 @@ deployments but needs a retention policy for enterprise.
 | OIDC JWT middleware with JWKS validation                | B     | `crates/ah-rest-server/src/auth.rs`              |
 | Generic per-route RBAC engine                           | C     | absent — needs new crate or addition to existing |
 | K8s/KubeVirt ServiceAccount + Role/RoleBinding gen      | D     | `crates/ah-cloud-vm/src/kubernetes.rs:161`       |
-| Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:284`          |
+| Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:286`          |
 | Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`              |
-| Refuse to serve unauthenticated off loopback (SEC-856)  | minor | `crates/ah-rest-server/src/main.rs`              |
 | K8s adapter drops `danger_accept_invalid_certs(true)`   | minor | `crates/ah-cloud-vm/src/kubernetes.rs:87`        |
 | Audit-log retention / off-host shipping                 | minor | `crates/ah-local-db/src/models.rs`               |
 

@@ -121,6 +121,13 @@ pub struct WorkspacePrepareOutput {
     /// other provider, whose working copy is a directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interpose: Option<InterposeBindingOutput>,
+
+    /// Why each skipped hook was skipped, for the launcher to show: a sandboxed
+    /// session's branch is made without a repository's or workspace's branch
+    /// hook (`specs/Configuration.md` § "[branch] Section"). Omitted when no
+    /// hook was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_hooks: Vec<String>,
 }
 
 /// The interpose binding of a prepared AgentHarborFS interpose branch

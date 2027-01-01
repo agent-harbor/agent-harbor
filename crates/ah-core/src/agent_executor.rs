@@ -262,6 +262,38 @@ pub fn sandbox_profile_selection_args(sandbox_profile: &str) -> Vec<String> {
     }
 }
 
+/// Why a server refuses a task, session or operation that asks for the sandbox
+/// profile `name`, or `None` for a profile it supports: `local`, `disabled`,
+/// or none named.
+///
+/// The one rule and the one sentence of every place that starts work for a
+/// server or asks one for it (`specs/REST-Service/API.md`, `sandbox.profile`).
+/// The names are compared exactly. The server hands a launch the settings of a
+/// sandbox and no other profile's name, so work asking for another profile
+/// would run under `local`.
+#[must_use]
+pub fn server_sandbox_profile_refusal(name: &str) -> Option<String> {
+    if ["", "local", DISABLED_SANDBOX_PROFILE].contains(&name) {
+        return None;
+    }
+    Some(format!(
+        "sandbox.profile {name:?} is not supported by the server, which starts agents and their \
+         operations with the profile \"local\" or \"disabled\" only; nothing was started. Set what \
+         you need in `sandbox` instead, or start the agent with `ah agent start --sandbox-profile`"
+    ))
+}
+
+/// [`server_sandbox_profile_refusal`] for the parameters of an ACP
+/// `session/new`, whose sandbox stands under `_meta.sandbox`. What answers it,
+/// the server's own ACP transport and the `ah acp` bridge to a server, starts
+/// the session without those settings.
+#[must_use]
+pub fn acp_sandbox_profile_refusal(params: &serde_json::Value) -> Option<String> {
+    let profile = params.pointer("/_meta/sandbox/profile").filter(|value| !value.is_null())?;
+    let name = profile.as_str().map_or_else(|| profile.to_string(), str::to_string);
+    server_sandbox_profile_refusal(&name)
+}
+
 /// The file a session's resolved sandbox spec is written to: inside the
 /// session directory (`{base}/recordings/{session_id}/`, `specs/Local-Mode.md`
 /// §3.4), so it lives and is cleaned up with the session.
@@ -3732,5 +3764,54 @@ else:
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
         assert!(args.is_empty(), "Empty paths should produce no args");
+    }
+
+    /// The server's rule lets `disabled` through.
+    #[test]
+    fn the_server_supports_the_sandbox_profile_disabled() {
+        assert_eq!(
+            server_sandbox_profile_refusal("disabled"),
+            None,
+            "the server must support the profile disabled"
+        );
+    }
+
+    /// The server's rule lets exactly `local` through, and a request that names
+    /// no profile, whose agent runs under it.
+    #[test]
+    fn the_server_supports_the_sandbox_profile_local() {
+        assert_eq!(
+            server_sandbox_profile_refusal("local"),
+            None,
+            "the server must support the profile local"
+        );
+        assert_eq!(server_sandbox_profile_refusal(""), None);
+    }
+
+    /// Every other name is refused, the other built-in profiles and a supported
+    /// name in another spelling included; the sentence names it and says that
+    /// nothing was started.
+    #[test]
+    fn the_server_supports_no_other_sandbox_profile() {
+        for name in [
+            "default-tight",
+            "devcontainer",
+            "vm",
+            "none",
+            "my-own",
+            "Local",
+            " local",
+            "Disabled",
+        ] {
+            let Some(why) = server_sandbox_profile_refusal(name) else {
+                panic!("the server must refuse the profile {name:?}");
+            };
+            for needle in [
+                format!("sandbox.profile {name:?} is not supported"),
+                "nothing was started".to_string(),
+            ] {
+                assert!(why.contains(&needle), "{needle:?} is missing: {why}");
+            }
+        }
     }
 }

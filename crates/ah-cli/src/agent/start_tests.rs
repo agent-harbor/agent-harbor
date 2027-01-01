@@ -2761,6 +2761,37 @@ fn capture_test_args(agent: &str, extra: &[&str]) -> AgentStartArgs {
     Wrapper::parse_from(argv).args
 }
 
+/// The launch tells `ah branch create` whether the session will run in a
+/// sandbox, by the spec it resolved: the branch is made before that sandbox is.
+#[test]
+#[serial_test::serial(env)]
+fn a_launch_tells_branch_create_whether_its_session_is_sandboxed() {
+    let _mode = EnvVarGuard::remove("AH_SANDBOX_MODE");
+    let _profile = EnvVarGuard::remove("AH_SANDBOX_PROFILE");
+    for (flags, sandboxed) in [
+        (&[][..], true),
+        // A fork makes its branch from a snapshot.
+        (&["--from-snapshot", "s1"][..], true),
+        (&["--no-sandbox"][..], false),
+    ] {
+        let mut args = capture_test_args("claude", flags);
+        let said = ah_core::branch_ops::FOR_SANDBOX_OPTION;
+        assert_eq!(
+            args.branch_sandbox_arg(),
+            Some(said),
+            "{flags:?}: an unresolved spec counts as a sandbox"
+        );
+        args.sandbox_config = Some(std::sync::Arc::default());
+        let resolved = args.resolve_sandbox_spec(&[]).expect("the spec resolves");
+        args.adopt_sandbox(resolved).expect("the spec is adopted");
+        assert_eq!(
+            args.branch_sandbox_arg(),
+            sandboxed.then_some(said),
+            "{flags:?}"
+        );
+    }
+}
+
 /// The `--agent` spelling of `agent`.
 fn agent_cli_name(agent: AgentSoftware) -> String {
     clap::ValueEnum::to_possible_value(&agent)
@@ -2901,6 +2932,12 @@ fn request_capture_default_wraps_a_launch_with_its_own_endpoint() {
     assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
+/// AntiGravity has no base-URL override, so its `--llm-api` backend is
+/// reached only through the capture wrapper: the launch is wrapped even when
+/// `AH_REQUEST_CAPTURE` turns capture off for the process. An agent with an
+/// override of its own, such as Codex, is captured by default like any launch
+/// with its own endpoint (`specs/LLM-Request-Capture.md` § "When capture
+/// runs"), and the opt-out leaves it unwrapped.
 #[test]
 #[serial_test::serial(env)]
 fn antigravity_custom_llm_api_enables_capture_without_global_env() {
@@ -2944,9 +2981,209 @@ fn antigravity_custom_llm_api_enables_capture_without_global_env() {
         "say hi",
         "--non-interactive",
     ]);
+    assert_eq!(
+        codex.args.custom_llm_api_capture_backend(AgentSoftware::Codex),
+        None,
+        "an agent with its own endpoint override does not need the wrapper to reach it"
+    );
+    assert!(
+        codex.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
+        "a launch with its own endpoint is captured by default"
+    );
+
+    let _off = EnvVarGuard::set("AH_REQUEST_CAPTURE", "0");
+    assert!(
+        antigravity.args.request_capture_should_wrap_agent(AgentSoftware::AntiGravity),
+        "turning capture off does not cut AntiGravity off from its custom backend"
+    );
     assert!(
         !codex.args.request_capture_should_wrap_agent(AgentSoftware::Codex),
-        "agents with native custom endpoint support must retain the normal non-capture launch path"
+        "turning capture off leaves a launch with its own endpoint override unwrapped"
+    );
+}
+
+/// An `agy` launch with `--llm-api` reaches its backend only through the
+/// capture proxy, so one that `--no-monitoring` would leave unwrapped is
+/// refused before the agent starts, naming the flag and the backend
+/// (`specs/LLM-Request-Capture.md` LRC-REQ10). Without `--llm-api`,
+/// `--no-monitoring` launches `agy` unwrapped as before.
+#[test]
+#[serial_test::serial(env)]
+fn antigravity_custom_llm_api_is_refused_with_monitoring_off() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let custom = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "agy",
+        "--llm-api",
+        "http://127.0.0.1:18081/v1",
+        "--no-monitoring",
+        "--prompt",
+        "say hi",
+        "--non-interactive",
+    ]);
+    let refusal = custom
+        .args
+        .capture_route_launch_check(AgentSoftware::AntiGravity)
+        .expect_err("an agy backend reached only through the proxy must not launch unmonitored");
+    let text = format!("{refusal:#}");
+    assert!(
+        text.contains("`--no-monitoring`") && text.contains("http://127.0.0.1:18081/v1"),
+        "the refusal names the flag and the backend: {text}"
+    );
+
+    let plain = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "agy",
+        "--no-monitoring",
+        "--prompt",
+        "say hi",
+        "--non-interactive",
+    ]);
+    plain
+        .args
+        .capture_route_launch_check(AgentSoftware::AntiGravity)
+        .expect("agy without --llm-api launches unmonitored as before");
+}
+
+/// When no capture wrapper can be built on the host, a monitored launch fails
+/// open and runs unwrapped, except an `agy` launch with `--llm-api`, whose
+/// backend only the wrapper reaches: it is refused (LRC-REQ10). The
+/// `llm-api-proxy` named here does not exist, so no wrapper can be built; the
+/// agent binary is a stand-in that only answers `--version`, and nothing is
+/// started.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn antigravity_custom_llm_api_is_refused_without_a_capture_wrapper() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let ah_home = root.path().join("ah-home");
+    let workspace = root.path().join("workspace");
+    let bin = root.path().join("bin");
+    for dir in [&home, &ah_home, &workspace, &bin] {
+        std::fs::create_dir_all(dir).expect("create directory");
+    }
+    let stand_in = bin.join("agy");
+    ah_test_process_tree::write_executable(&stand_in, "#!/bin/sh\necho 'agy 1.0.0'\n")
+        .expect("write stand-in");
+    let shim_placeholder = bin.join("shim");
+    std::fs::write(&shim_placeholder, "").expect("write shim placeholder");
+
+    let _home = EnvVarGuard::set_path("HOME", &home);
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &home);
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+    let _binary = EnvVarGuard::set_path("AH_ANTIGRAVITY_BINARY", &stand_in);
+    let _proxy = EnvVarGuard::set_path("AH_LLM_API_PROXY_BIN", &bin.join("missing-llm-api-proxy"));
+    let _legacy_proxy = EnvVarGuard::remove("LLM_API_PROXY");
+    let _shim = EnvVarGuard::set_path("AH_CMDTRACE_SHIM_PATH", &shim_placeholder);
+    let _capture = EnvVarGuard::remove("AH_REQUEST_CAPTURE");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+    let _routes = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTES");
+    let _out_dir = EnvVarGuard::set_path("AH_REQUEST_CAPTURE_OUT_DIR", &root.path().join("out"));
+    let _socket = EnvVarGuard::set_path("AH_NOTIFICATION_SOCKET", &root.path().join("n.sock"));
+    let _keyring = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+    let _session = EnvVarGuard::remove("AH_SESSION_ID");
+    let _route = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTE");
+    let _backend = EnvVarGuard::remove("AH_REQUEST_CAPTURE_BACKEND");
+    let _patterns = EnvVarGuard::remove("AH_SHIELD_DEPARTMENT_PATTERNS");
+    let _agy_base = EnvVarGuard::remove("AGY_API_BASE_URL");
+    // No lookups of the provider's hosts: the only thing missing for a
+    // wrapper is then the proxy program.
+    let _origins = EnvVarGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9");
+
+    // Interactive on purpose: a one-shot launch is checked for a login first,
+    // which the empty HOME does not have.
+    let launch = |llm_api: Option<&str>| {
+        let mut argv = vec![
+            "cmd",
+            "--agent",
+            "agy",
+            "--home-isolation",
+            "host",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            workspace.to_str().expect("utf-8 workspace"),
+            "--prompt",
+            "hello",
+        ];
+        if let Some(backend) = llm_api {
+            argv.extend(["--llm-api", backend]);
+        }
+        Wrapper::parse_from(argv)
+    };
+    let agent = local_agent_executor(AgentSoftware::AntiGravity).expect("agy executor");
+
+    // Without `--llm-api` the launch fails open: it is prepared unwrapped,
+    // which also shows that no wrapper could be built here.
+    let plain = launch(None);
+    let config = plain
+        .args
+        .build_agent_config(
+            AgentSoftware::AntiGravity,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("agy launch configuration");
+    let (_cmd, wrapped, _shield) = plain
+        .args
+        .prepare_agent_command_with_optional_request_capture(
+            agent.as_ref(),
+            AgentSoftware::AntiGravity,
+            config,
+        )
+        .await
+        .expect("a launch with no backend of its own fails open");
+    assert!(
+        !wrapped,
+        "no capture wrapper can be built with a missing llm-api-proxy"
+    );
+
+    let custom = launch(Some("http://127.0.0.1:9/v1"));
+    let config = custom
+        .args
+        .build_agent_config(
+            AgentSoftware::AntiGravity,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .expect("agy launch configuration");
+    let refusal = custom
+        .args
+        .prepare_agent_command_with_optional_request_capture(
+            agent.as_ref(),
+            AgentSoftware::AntiGravity,
+            config,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| {
+            panic!("an agy backend reached only through the proxy must not fail open")
+        });
+    let text = format!("{refusal:#}");
+    assert!(
+        text.contains("no capture proxy") && text.contains("http://127.0.0.1:9/v1"),
+        "the refusal names the missing proxy and the backend: {text}"
     );
 }
 
@@ -8650,6 +8887,7 @@ async fn test_mcp_config_tilde_expansion() {
         resume_session_file: None,
         resume_recover_cwd: None,
         seed_dir: None,
+        secret_shield_off: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -8814,6 +9052,7 @@ async fn test_mcp_config_absolute_path() {
         resume_session_file: None,
         resume_recover_cwd: None,
         seed_dir: None,
+        secret_shield_off: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -12635,7 +12874,7 @@ pub(super) fn set_test_sandbox(args: &mut AgentStartArgs, profile: &str) {
 /// fields without `Default`. We only override the orchestrator-related
 /// fields per call; everything else is set to safe placeholders that
 /// don't affect `create_vm_orchestrator` or `validate_args`.
-fn vm_orch_test_args(
+pub(super) fn vm_orch_test_args(
     sandbox_type: &str,
     vm_orchestrator: &str,
     vm_guest_os: &str,
@@ -12673,6 +12912,7 @@ fn vm_orch_test_args(
         resume_session_file: None,
         resume_recover_cwd: None,
         seed_dir: None,
+        secret_shield_off: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,

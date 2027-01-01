@@ -478,7 +478,9 @@ Two cases take precedence over the rules above:
 
 - **AntiGravity with `--llm-api`** is wrapped whenever monitoring is on and
   the launch is not nested, whatever `AH_REQUEST_CAPTURE` says. `agy` has no base-URL override, so the
-  capture wrapper is the only way its custom backend is reached.
+  capture wrapper is the only way its custom backend is reached. With
+  `--no-monitoring`, or where no wrapper can be built, the launch is refused
+  ([LRC-REQ10](#lrc-req10)).
 - **Capture never nests.** An agent launched inside a captured session is
   already in the outer proxy's path. The wrapper marks its child with
   `AH_REQUEST_CAPTURE_ACTIVE=1`, and a launch that sees the marker is not
@@ -523,10 +525,34 @@ agent explicitly rather than leaving it to inheritance.
 
 A default that cannot be met fails open, as described under
 [Current Implementation Status](#current-implementation-status): the agent
-launches and the recording reports the degraded profile. The installed
-`agent-harbor` package ships `llm-api-proxy` in `bin/` and the command-trace
-shim in `lib/`, next to `ah`, so the default also works outside a development
-tree.
+launches and the recording reports the degraded profile. A launch that reaches
+its backend only through the wrapper is refused instead
+([LRC-REQ10](#lrc-req10)). The installed `agent-harbor` package ships
+`llm-api-proxy` in `bin/` and the command-trace shim in `lib/`, next to `ah`,
+so the default also works outside a development tree.
+
+<a id="lrc-req10"></a>
+
+#### LRC-REQ10: An `agy` launch with `--llm-api` is refused with `--no-monitoring` and where no capture wrapper can be built `[status:proposed]`
+
+approval: pending
+
+The backend an AntiGravity launch names with `--llm-api` is reached through
+the capture wrapper. `ah agent start` refuses such a launch before the agent
+starts in two cases, and names the backend, the reason and what to change:
+
+- with `--no-monitoring`, which turns the wrapper off;
+- when no capture wrapper can be built on the host (no usable `llm-api-proxy`,
+  command-trace shim, routes, origins, capture directory or socket
+  directory). The fail-open rule above does not apply to this launch.
+
+`AH_REQUEST_CAPTURE` set to `0` does not turn the wrapper off for this launch
+(above), so it is no reason to refuse it.
+
+Verified by `agent::start::tests::antigravity_custom_llm_api_is_refused_with_monitoring_off`,
+`antigravity_custom_llm_api_is_refused_without_a_capture_wrapper` and
+`tests/agent_start_agy_llm_api_unwrapped.rs`
+`an_agy_backend_launch_without_monitoring_is_refused_before_agy_starts` (ah-cli).
 
 #### The wrapper's own log
 
@@ -928,6 +954,8 @@ only by exact method and normalized path, never by prefix. _Design choice, 2026-
 
 ## Outbound Secret Shielding
 
+Secret shielding is a help against accidental disclosure. It doesn't cover every launch or every request, so don't rely on it to keep a secret from a model provider.
+
 The proxy already terminates TLS and parses each provider's request and response
 bodies (above). That makes it the natural place to keep **local project secrets**
 out of LLM traffic. Outbound Secret Shielding is a reversible transform stage on
@@ -1311,8 +1339,9 @@ Monitoring disabled:
 ```
 
 Outbound Secret Shielding depends on the proxy being in the traffic path, so it
-is unavailable when monitoring is disabled; `--secret-shield strict` together
-with `--no-monitoring` is rejected rather than forwarding secrets unshielded.
+is unavailable when monitoring is disabled; a launch with shielding on and
+`--no-monitoring` is refused
+([Outbound-Secret-Shielding](Outbound-Secret-Shielding.md#launches-that-are-refused)).
 
 `--no-monitoring` is therefore not only an escape hatch. It is a way to test
 and document graceful degradation: agents should still launch, but the UI and
@@ -1416,7 +1445,9 @@ health fix-proxy-trust` either way
   monitoring mode (see [Monitoring Capability Model](#monitoring-capability-model)
   for how the recorder knows). An explicitly configured `AH_LLM_API_PROXY_BIN`
   that does not exist counts as unresolved; it is never replaced by another
-  binary. For a **`third_party_no_store` grant this is fail-closed**: a
+  binary. A launch that reaches its backend only through the wrapper
+  (AntiGravity with `--llm-api`) is refused instead ([LRC-REQ10](#lrc-req10)).
+  For a **`third_party_no_store` grant this is fail-closed**: a
   missing shim/route/origin, an unscannable body, a capture-guard bypass, or any
   `degraded` monitoring/shielding event MUST **fail the launch or block the request**
   with a typed error (`third_party_monitoring_required` / `residency_egress_denied`

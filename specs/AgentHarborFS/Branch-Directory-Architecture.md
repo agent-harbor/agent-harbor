@@ -325,18 +325,20 @@ OUTPUT:
   Absolute path to branch directory (e.g., /mnt/agentharborfs/branches/01936f8a...)
 ```
 
-#### Process Isolation
+#### Run a Command in a Branch
 
 ```
 ah agent fs branch enter [OPTIONS] -- <COMMAND> [ARGS...]
 
-DESCRIPTION: Enter a branch with process isolation
+DESCRIPTION: Run a command with the branch's directory as its working directory.
+  It is no protection against untrusted code: run that with `ah agent start`
+  or `ah sandbox`. The command runs on Linux; on another platform it ends with
+  exit code 2 and nothing is run.
 
 OPTIONS:
   --mount <PATH>         Mount point of AgentHarborFS (required)
   --id <BRANCH_ID>       Branch ID
   --name <NAME>          Branch name (alternative to --id)
-  --isolation <MODE>     Isolation mode: sandbox|container (default: sandbox)
   --uid <UID>            Run as user ID (default: current user)
   --gid <GID>            Run as group ID (default: current group)
 
@@ -476,7 +478,7 @@ The interpose mode retains PID-based branch resolution and `branch.bind` as a se
    - Old: `/mnt/agentharborfs/file.txt`
    - New: `/mnt/agentharborfs/branches/0000000000000000/file.txt`
 3. Update shell scripts to use branch paths
-4. For process isolation, use `ah agent fs branch enter` (invokes sandbox)
+4. To run a command in a branch's directory, use `ah agent fs branch enter`; for process isolation, use `ah agent start` or `ah sandbox`
 5. Remove any `branch.bind` control message calls from tooling (message no longer exists)
 
 ### Security Considerations

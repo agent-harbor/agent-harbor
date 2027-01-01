@@ -392,6 +392,19 @@ def t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent() -> int:
         f'[[mcp_servers]]\nname = "probe"\ntype = "stdio"\ncommand = {json.dumps(probe["command"])}\n'
         f'args = {json.dumps(probe["args"])}\n\n[requires]\nmcp = true\n')
 
+    # Signed by a known publisher: with another, neither a launch without a sandbox nor a task starts.
+    # The record names the identity of the files, which `ah` computes when it publishes them (here to a
+    # registry of its own, under an AH_HOME of its own, so that the server's store has nothing of it).
+    published = subprocess.run(
+        [args.ah, "extensions", "--json", "publish", str(ext_dir), "--marketplace", str(root / "registry"),
+         "--as", "fixtures"],
+        env={**server.env, "AH_HOME": str(root / "publisher-home")}, cwd=root, capture_output=True, text=True)
+    if published.returncode != 0:
+        die(2, f"the Extension could not be published: {published.stderr}")
+    identity = json.loads(published.stdout)["versionIdentity"]
+    (ext_dir / ".provenance.toml").write_text(
+        f'source = "marketplace"\ntrust = "known-publisher"\nversion_identity = {json.dumps(identity)}\n')
+
     # Planted: the operator's user configuration (both places Claude Code reads it from).
     for user_config in (server.home / ".claude.json", server.home / ".claude" / ".claude.json"):
         user_config.write_text(json.dumps({"hasCompletedOnboarding": True,

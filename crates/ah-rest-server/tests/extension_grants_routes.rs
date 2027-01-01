@@ -35,6 +35,7 @@ use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::extension_install::link_of;
 use ah_rest_server::plugin_intent_grants::TenantIntentGrants;
 use ah_rest_server::plugin_intents::{IntentLine, decide};
+use ah_rest_server::read_only_roles::READ_ONLY_ROLE_REFUSAL;
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
 use reqwest::StatusCode;
@@ -645,8 +646,13 @@ async fn adding_or_removing_an_extension_needs_the_owner_or_operator_role() {
                 StatusCode::FORBIDDEN,
                 "{role} {method} {path}: {answer}"
             );
+            // A viewer's request is refused before the route.
+            let words = match role {
+                "viewer" => READ_ONLY_ROLE_REFUSAL,
+                _ => "needs the organization owner or operator role",
+            };
             assert!(
-                answer.to_string().contains("needs the organization owner or operator role"),
+                answer.to_string().contains(words),
                 "{role} {method} {path}: {answer}"
             );
             assert_eq!(
@@ -832,10 +838,12 @@ async fn publishing_an_extension_needs_the_owner_or_operator_role() {
                 )
                 .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{role} {what}: {answer}");
+            let words = match role {
+                "viewer" => READ_ONLY_ROLE_REFUSAL,
+                _ => "publishing an Extension needs the organization owner or operator role",
+            };
             assert!(
-                answer.to_string().contains(
-                    "publishing an Extension needs the organization owner or operator role"
-                ),
+                answer.to_string().contains(words),
                 "{role} {what}: {answer}"
             );
             assert_eq!(snapshot(), before, "{role} {what} must write nothing");

@@ -928,6 +928,40 @@ async fn t_ah_rest_job_with_containers_false_cannot_create_a_user_namespace() {
     h.note("PASS");
 }
 
+/// `ah sandbox --via-daemon` tells the person which setting of the daemon
+/// keeps it from starting the job, and runs nothing.
+///
+/// Falsifying mutation: `SandboxJobManager::create` does not ask
+/// `launch_refusal`.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_ah_rest_via_daemon_names_the_daemons_setting() {
+    let mut h = Harness::new("t_ah_rest_via_daemon_names_the_daemons_setting");
+    let mut via = h.ah();
+    let out = via
+        .env("AH_RECORDINGS_DIR", h.state.path().join("recordings"))
+        .args(["sandbox", "--via-daemon", "--", "echo", "the-job-ran"])
+        .stdin(Stdio::null())
+        .reliable_output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    h.note(format!("{:?}\n{stdout}\n{stderr}", out.status));
+    if !h.pid_file().exists() {
+        h.fail("--via-daemon did not start the daemon");
+    }
+    if out.status.success()
+        || stdout.contains("the-job-ran")
+        || !stderr.contains("AH_RECORDINGS_DIR is set for the process")
+    {
+        h.fail(format!("expected a refusal by name:\n{stdout}\n{stderr}"));
+    }
+    h.stop_daemon();
+    h.assert_no_leak();
+    h.note("PASS");
+}
+
 /// A job's launcher runs with its daemon's identity: the daemon's own
 /// database, home, control socket and snapshot daemon, whatever the request
 /// carries. Before this held, the launcher (a second `ah` with a cleared

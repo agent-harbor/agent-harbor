@@ -450,6 +450,37 @@ pub async fn launch(
         Ok(task_id) => task_id,
         Err(response) => return response,
     };
+    // The request carries none of the task's limits into the guest, so a task
+    // that has one is refused here, before a token or a lease exists.
+    if let Err(refusal) = Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+        &state.db,
+        &state.db,
+        &tenant_ctx,
+        verified_task_id.as_deref(),
+        crate::task_limits::Entry::New("a VM or devcontainer session of the task"),
+    ))
+    .await
+    {
+        return refusal.into_response();
+    }
+
+    // Before a lease, a token or a machine is made for it.
+    let refused = match crate::hosted_placement::placement_config_scope(
+        &state,
+        &tenant_ctx,
+        team_ctx.team(),
+        verified_task_id.as_deref(),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(scope) => crate::shield_refusal::refuse_a_placement(&state, &scope).await.err(),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = refused {
+        return error.into_response();
+    }
 
     req.starting_point_selection =
         match validate_starting_point_selection_for_launch(&state, &tenant_ctx, &req).await {

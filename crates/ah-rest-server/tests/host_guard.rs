@@ -5,14 +5,15 @@
 //! (specs/REST-Service/API.md §"Security and Tenancy", **Host**).
 //!
 //! A real `Server` in local single-user mode with no credential, on
-//! `127.0.0.1:0`, with the ACP WebSocket gateway enabled on its own
-//! loopback port. Each request is written over a raw TCP connection, so the
-//! test sets the `Host` header exactly as a page loaded through DNS
-//! rebinding would (its own name), on each surface such a page reaches: a
-//! REST read, a state-changing request, a session-events stream, the
-//! terminal WebSocket and the ACP WebSocket. Controls: the same requests
-//! naming an IP literal, `localhost` or a configured name are answered, and a
-//! request that names no host is not refused for it. No mocks.
+//! `127.0.0.1:0`, and a second one with a key for the ACP WebSocket gateway,
+//! which listens only with a login, on its own loopback port. Each request is
+//! written over a raw TCP connection, so the test sets the `Host` header
+//! exactly as a page loaded through DNS rebinding would (its own name), on
+//! each surface such a page reaches: a REST read, a state-changing request, a
+//! session-events stream, the terminal WebSocket and the ACP WebSocket.
+//! Controls: the same requests naming an IP literal, `localhost` or a
+//! configured name are answered, and a request that names no host is not
+//! refused for it. No mocks.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -24,12 +25,16 @@ use tokio::net::TcpStream;
 /// A rebinding page's own host.
 const HOSTILE: &str = "attacker.example";
 
-/// A started server: its REST and ACP gateway addresses. Dropping the task
-/// handle leaves the runtime to end it with the test.
+/// The login of the server whose ACP gateway is asked.
+const ACP_KEY: &str = "made-up-test-key";
+
+/// The started servers: the REST address of the one without a credential and
+/// the ACP gateway's of the one with a key. Dropping the task handles leaves
+/// the runtime to end them with the test.
 struct Started {
     rest: SocketAddr,
     acp: SocketAddr,
-    _serving: tokio::task::JoinHandle<()>,
+    _serving: [tokio::task::JoinHandle<()>; 2],
 }
 
 async fn start(configure: impl FnOnce(&mut ServerConfig)) -> Started {
@@ -38,21 +43,35 @@ async fn start(configure: impl FnOnce(&mut ServerConfig)) -> Started {
         database_path: "sqlite::memory:".to_string(),
         ..Default::default()
     };
-    config.acp.enabled = true;
-    config.acp.bind_addr = "127.0.0.1:0".parse().unwrap();
     configure(&mut config);
-    let server = Server::new(config).await.expect("server");
-    let acp = server.acp_bind_addr().expect("the ACP gateway is bound");
-    let bound = server.bind().await.expect("bind");
+    let mut with_gateway = config.clone();
+    with_gateway.api_key = Some(ACP_KEY.to_string());
+    with_gateway.acp.enabled = true;
+    with_gateway.acp.bind_addr = "127.0.0.1:0".parse().unwrap();
+
+    let bound = Server::new(config).await.expect("server").bind().await.expect("bind");
     let rest = bound.local_addr();
-    let serving = tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let gateway = Server::new(with_gateway).await.expect("server with the gateway");
+    let acp = gateway.acp_bind_addr().expect("the ACP gateway is bound");
+    let gateway = gateway.bind().await.expect("bind the server with the gateway");
     Started {
         rest,
         acp,
-        _serving: serving,
+        _serving: [bound, gateway].map(|server| {
+            tokio::spawn(async move {
+                let _ = server.serve().await;
+            })
+        }),
     }
+}
+
+/// `request` with the gateway's login.
+fn signed_in(request: String) -> String {
+    request.replacen(
+        "\r\n",
+        &format!("\r\nAuthorization: ApiKey {ACP_KEY}\r\n"),
+        1,
+    )
 }
 
 /// Send `request` (a complete HTTP/1.1 head and body) to `addr` and return
@@ -206,11 +225,14 @@ async fn the_hosts_this_server_answers_to_are_answered() {
         .await,
         404
     );
-    // The ACP gateway answers its own loopback host (101 Switching Protocols:
-    // a local single-user gateway needs no credential).
+    // The ACP gateway answers its own loopback host (101 Switching Protocols).
     let acp_host = format!("127.0.0.1:{}", server.acp.port());
     assert_eq!(
-        status_of(server.acp, upgrade("/acp/v1/connect", &acp_host, None)).await,
+        status_of(
+            server.acp,
+            signed_in(upgrade("/acp/v1/connect", &acp_host, None))
+        )
+        .await,
         101
     );
 }

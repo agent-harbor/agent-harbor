@@ -272,6 +272,9 @@ impl ProcessManager {
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         carry.extend(self.own_copy_places());
+        // A second cover on one place, by another name of it, would hide what
+        // the first one carried.
+        let mut covered = std::collections::HashSet::new();
         for place in places {
             // A place this view does not show needs no cover, and none is
             // created: on a visible host `/tmp` that would create it there.
@@ -288,6 +291,9 @@ impl ProcessManager {
             }
             // What is carried lies below the place, never the place itself.
             let real_place = super::fs_policy::resolved(place);
+            if !covered.insert(real_place.clone()) {
+                continue;
+            }
             let carry: Vec<PathBuf> = carry
                 .iter()
                 .filter(|kept| **kept != *place && **kept != real_place)

@@ -104,6 +104,7 @@ pub mod hook_fast_path;
 pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;
+mod launch_copy;
 pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
@@ -199,6 +200,7 @@ pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
 pub mod session_write;
+pub mod shield_refusal;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;

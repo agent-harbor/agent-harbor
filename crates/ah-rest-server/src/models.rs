@@ -429,6 +429,17 @@ impl StoredExtensionsRequest {
                 request: request.clone(),
             })
     }
+
+    /// The request a session's row holds in its `runtime_config`. A
+    /// configuration that can't be read may have held one.
+    pub(crate) fn of_runtime_config(runtime_config: Option<&str>) -> Option<Self> {
+        match serde_json::from_str::<serde_json::Value>(runtime_config?) {
+            Ok(config) => persisted_extensions_request(config.get("extensions_request")),
+            Err(error) => Some(Self::Unreadable {
+                error: format!("the session's runtime configuration cannot be read: {error}"),
+            }),
+        }
+    }
 }
 
 impl InternalSession {

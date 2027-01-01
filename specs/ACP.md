@@ -10,6 +10,7 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 - **Server:** `ah server` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
 - **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
+- **TCP listener:** the standalone `ah-rest-server` opens a WebSocket ACP listener at `[acp] bind_addr` (default `127.0.0.1:3031`) when its `--config` file sets `[acp] enabled = true`. The server does not start with this listener unless every connection must sign in, on loopback too: a key or JWT secret of the server is set, with an auth policy other than anonymous ([REST-Service/API.md § Security, "Listener"](REST-Service/API.md)).
 - **Provider sessions as ACP agents:** `ah acp agent <provider>` is an ACP **agent** on stdio that drives a provider's cloud or web session underneath ([§ Provider sessions as ACP agents](#provider-sessions-as-acp-agents)).
 
 ### Provider sessions as ACP agents
@@ -215,6 +216,7 @@ error, and no adapter is started.
   - Process isolation, PID limits, network on by default (☐ the code still has it off) and switched off with `allow-network = false`, optional container/VM/KVM allowances per config.
   - Filesystem illusion: paths inside the sandbox match the user’s repo path; build caches are mounted read-only unless explicitly allowed.
   - Interactive read allow-list (dynamic mode) is enforced when configured; approvals flow through ACP permission requests.
+- ☐ Terminal commands of an access point session do not run in the sandbox yet. Until they do, the access point says so when the session starts, in an agent message that is also part of the session's history: “Terminal commands of this session run without a sandbox, with your rights.”
 - Sandbox configuration derives from Harbor policy (config/env/CLI flags) rather than from the downstream ACP agent.
 
 ---
@@ -239,7 +241,7 @@ error, and no adapter is started.
 - **Edits are applied by the server**, not by the downstream agent process:
   - ACP `fs/*` requests are fulfilled directly against the session’s workspace branch.
   - Writes respect the sandboxed working copy (snapshot provider) and are captured in the recorder / change tracker.
-  - Snapshot provider keeps isolation: CoW overlays or worktrees prevent mutation of the user’s original working copy unless `workingCopy=in-place` is explicitly selected.
+  - Unless `workingCopy=in-place` is explicitly selected, the session works in a working copy of its own: a CoW overlay or a worktree. A worktree is a separate checkout of the same repository; it shares the repository’s Git data.
 
 ---
 
@@ -247,6 +249,7 @@ error, and no adapter is started.
 
 - On startup the server probes each downstream agent (`initialize` + `session/new` probe) and collects their `availableModels`.
 - It advertises a combined list where **each modelId is prefixed with the agent name** (from `agentInfo.name`, or executable basename if absent), e.g. `opencode/grok-code-fast-1`.
+- Building the dashboard's agent list starts no program, neither an agent nor its `--version`, when the dashboard opens and at each refresh; it lists each installed agent with its own default model and with the models stored as the person's choice. First-use onboarding and a daemon that starts, which looks for its Manager agent, find agents the same way (proposed, approval pending).
 - When an ACP client requests `session/new` with a prefixed modelId, the server routes to that agent and strips the prefix before forwarding.
 
 ---

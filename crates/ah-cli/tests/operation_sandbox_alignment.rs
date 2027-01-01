@@ -141,8 +141,9 @@ async fn an_operation_runs_under_the_sandbox_its_agents_run_under() {
 /// An operation cannot leave a status of its own for the command's, nor turn
 /// the launcher's record onto another file. Before it fails with status 7, the
 /// program writes a success at the status file's name in every folder it can
-/// reach (its run folder, and the run's root above it, which the default mode
-/// leaves in reach), plants a link to a file of the person's there and
+/// reach (its run folder, and the run's root above it: the test grants the
+/// folder of all runs, which the executor does not, so that the launcher meets
+/// what is planted there), plants a link to a file of the person's there and
 /// directories at the temporary names, and leaves a process behind that writes
 /// a success in its run folder again and again. A second run plants a success at the real
 /// place and takes the root's write permission away, so that the launcher can
@@ -170,11 +171,17 @@ async fn an_operation_cannot_plant_its_commands_status() {
     std::fs::create_dir(&workspace).expect("workspace");
     let victim = scratch.path().join("the-persons-file");
     std::fs::write(&victim, "kept").expect("the person's file");
-    let wrap = sandbox_for(&session_requesting(None), None)
+    let mut wrap = sandbox_for(&session_requesting(None), None)
         .expect("the ah launcher is found")
         .map(in_place)
         .expect("the run is wrapped in ah sandbox");
     let run_root = scratch.path().join("runs");
+    // A granted folder is there before the launch.
+    ah_domain_types::private_dir::ensure_private_dir(&run_root).expect("the folder of the runs");
+    wrap.flags.extend([
+        "--mount-rw".to_string(),
+        run_root.to_string_lossy().into_owned(),
+    ]);
     let run = |name: &'static str, script: String| {
         let (wrap, workspace, run_root) = (wrap.clone(), workspace.clone(), run_root.clone());
         async move {

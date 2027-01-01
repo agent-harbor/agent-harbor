@@ -78,13 +78,13 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
             runtime_type: RuntimeType::Devcontainer,
             images: vec!["ghcr.io/devcontainers/base:ubuntu".to_string()],
             paths: vec![".devcontainer/devcontainer.json".to_string()],
-            sandbox_profiles: vec!["default".to_string(), "disabled".to_string()],
+            sandbox_profiles: vec!["disabled".to_string(), "local".to_string()],
         },
         RuntimeCapability {
             runtime_type: RuntimeType::Local,
             images: vec![],
             paths: vec![],
-            sandbox_profiles: vec!["default".to_string(), "disabled".to_string()],
+            sandbox_profiles: vec!["disabled".to_string(), "local".to_string()],
         },
     ];
 
@@ -527,6 +527,23 @@ pub(crate) async fn list_executors_legacy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every sandbox profile the runtimes advertise is one a task may name.
+    #[tokio::test]
+    async fn an_advertised_sandbox_profile_is_a_supported_one() {
+        let runtimes = list_runtimes().await.expect("the runtimes").0.items;
+        assert!(!runtimes.is_empty());
+        for runtime in runtimes {
+            assert!(!runtime.sandbox_profiles.is_empty(), "{runtime:?}");
+            for name in &runtime.sandbox_profiles {
+                assert_eq!(
+                    ah_core::agent_executor::server_sandbox_profile_refusal(name),
+                    None,
+                    "{runtime:?}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     #[serial_test::parallel(env)]

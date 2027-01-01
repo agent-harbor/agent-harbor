@@ -937,6 +937,10 @@ impl PtyRecorder {
         config: PtyRecorderConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<PtyEvent>)> {
         crate::validate_terminal_dimensions(config.cols, config.rows)?;
+        // No session starts under a third-party grant in this release
+        // (`ah_config_types::third_party_launch`), checked before anything of
+        // the child exists.
+        ah_config_types::third_party_launch::admit_grant_from_env()?;
         let pty_system = portable_pty::native_pty_system();
 
         // Create PTY with specified size

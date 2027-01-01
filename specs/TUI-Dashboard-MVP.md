@@ -17,7 +17,7 @@ to be productive:
 - A clear “needs follow-up prompt” completion cue for tasks that end waiting on reprompt/login
 - Human-meaningful task names on cards (no task-id in compact view)
 - A safe default Codex model selection that works with ChatGPT-account Codex sessions
-- Auto-refreshing agent catalogs so newly published models appear without restarting
+- Auto-refreshing agent catalogs so newly installed agents appear without restarting (proposed, approval pending)
 - Robust task lifecycle transitions and tmux cleanup for long-running daily-driver usage
 - Repository path selection UX that supports manual entry plus directory-level suggestions
 
@@ -28,7 +28,7 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 - Make it obvious when a task needs the next prompt.
 - Make task cards readable and easy to click in typical 80x24 terminals while scaling to 2 columns on wider terminals.
 - Ensure new tasks start with a sensible “best models” default combination.
-- Ensure model lists stay current during long-running dashboard sessions.
+- Ensure the agent list stays current during long-running dashboard sessions.
 - Keep task lifecycle signals accurate (`Running` -> `Completed`/`Failed` -> `Clear`) and avoid tmux orphan accumulation.
 
 ## Non-goals
@@ -77,8 +77,9 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
   first and falls back to other available Codex variants.
 - If the exact default models are unavailable in the local catalog, the UI SHOULD fall back
   to the best available model within the same provider family.
-- Agent/model catalogs SHOULD auto-refresh while the dashboard is open so new provider models
-  appear without restarting.
+- Agent catalogs SHOULD auto-refresh while the dashboard is open so newly installed agents
+  appear without restarting. A refresh starts no program ([ACP.md](ACP.md), "Model Discovery
+  & Routing") (proposed, approval pending).
 
 ### R5: tmux ergonomics (scrollback and selection)
 

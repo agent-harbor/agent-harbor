@@ -117,8 +117,8 @@ fn display_name_for_multiplexer(id: &str) -> String {
 
 /// Detect all supported agents and their availability/auth status.
 ///
-/// Checks for agent binaries in PATH and attempts to determine authentication
-/// status. The Agent Harbor credential registry is consulted before the raw
+/// Checks for agent binaries in PATH, starting none of them, and attempts to
+/// determine authentication status. The Agent Harbor credential registry is consulted before the raw
 /// system files, so an agent Agent Harbor already holds is reported as
 /// satisfied and onboarding does not offer to import it again. Full health
 /// checks remain in ah-cli.
@@ -151,8 +151,7 @@ const ONBOARD_AGENT_DEFS: &[(&str, &[&str], &str)] = &[
 
 /// Run synchronous detection work (file reads, `PATH` lookups, `stat`s) on
 /// Tokio's blocking pool, so a slow or network filesystem never holds the
-/// caller's runtime thread. `get_agent_version` does the same for the version
-/// probe.
+/// caller's runtime thread.
 ///
 /// A panic in `work` is resumed on the caller, as it would have surfaced had
 /// the work run inline. The error is the one other outcome: the runtime shut
@@ -218,7 +217,7 @@ pub async fn detect_agents_in(
 
     let mut detected = Vec::new();
 
-    for (&(id, binaries, display_name), presence) in ONBOARD_AGENT_DEFS.iter().zip(presence) {
+    for (&(id, _, display_name), presence) in ONBOARD_AGENT_DEFS.iter().zip(presence) {
         let available = presence.available;
 
         // Credential provenance, strongest first: a credential the vault sync
@@ -238,17 +237,11 @@ pub async fn detect_agents_in(
             CredentialSource::VaultSynced | CredentialSource::LocalRegistry
         );
 
-        // Get version if available
-        let version = if available {
-            get_agent_version(binaries[0]).await
-        } else {
-            None
-        };
-
         detected.push(DetectedAgent {
             id: id.to_string(),
             display_name: display_name.to_string(),
-            version,
+            // Asking for it would start the agent.
+            version: None,
             available,
             authenticated,
             already_synced,
@@ -439,39 +432,6 @@ fn bounded_version_output(
         );
     }
     result
-}
-
-/// Get agent version if possible.
-async fn get_agent_version(binary: &str) -> Option<String> {
-    // Try common version flags
-    for flag in ["--version", "-v", "version"] {
-        let probe_binary = binary.to_string();
-        let output =
-            tokio::task::spawn_blocking(move || bounded_version_output(&probe_binary, &[flag]))
-                .await;
-        // A binary that hung on one flag is not asked again with the next.
-        if let Ok(Err(ah_proc_contain::bounded_output::BoundedOutputError::TimedOut(_))) = output {
-            return None;
-        }
-        if let Ok(Ok(output)) = output {
-            if output.status.success() {
-                let version_str = String::from_utf8_lossy(&output.stdout);
-                if let Some(version) = extract_version_from_output(&version_str) {
-                    return Some(version);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Extract version number from command output.
-fn extract_version_from_output(output: &str) -> Option<String> {
-    // Look for patterns like "1.2.3" or "v1.2.3"
-    let version_regex = regex::Regex::new(r"v?(\d+\.\d+(?:\.\d+)?)").ok()?;
-    version_regex
-        .captures(output)
-        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -766,24 +726,6 @@ mod tests {
         assert_eq!(display_name_for_multiplexer("screen"), "GNU Screen");
     }
 
-    #[test]
-    #[serial_test::parallel(env)]
-    fn test_extract_version_from_output() {
-        assert_eq!(
-            extract_version_from_output("tmux 3.3a"),
-            Some("3.3".to_string())
-        );
-        assert_eq!(
-            extract_version_from_output("v1.2.3"),
-            Some("1.2.3".to_string())
-        );
-        assert_eq!(
-            extract_version_from_output("version 2.0.1"),
-            Some("2.0.1".to_string())
-        );
-        assert_eq!(extract_version_from_output("no version here"), None);
-    }
-
     // The browser-profile test below uses real Chromium cookie databases in
     // temp directories, found through a temp `HOME`, and the real managed
     // profile resolved through `AGENT_BROWSER_PROFILES_DIR`. No mocks or fakes.
@@ -933,8 +875,7 @@ mod tests {
         assert_eq!(managed.read_cookies(&[".google.com"]).unwrap().len(), 1);
     }
 
-    /// An executable that answers `--version`, which is all detection asks of
-    /// an installed agent.
+    /// A stand-in for an installed agent. Detection only looks for it.
     #[cfg(unix)]
     fn write_agent_shim(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
@@ -1030,6 +971,57 @@ mod tests {
         assert!(!copilot.available);
         assert_eq!(copilot.credential_source, CredentialSource::None);
         assert!(!copilot.already_synced);
+    }
+
+    // Stand-ins for all six agents on PATH, each of which writes a line to a
+    // marker file when it is started, whatever its arguments.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn detecting_the_agents_starts_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        let ah_home = root.path().join("ah-home");
+        for dir in [&home, &bin, &ah_home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let marker = root.path().join("started");
+        for (_, binaries, _) in ONBOARD_AGENT_DEFS {
+            for binary in *binaries {
+                let path = bin.join(binary);
+                let script = format!(
+                    "#!/bin/sh\necho '{binary}' >> '{}'\necho '1.0.0'\n",
+                    marker.display()
+                );
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let _env = EnvGuard::set(&[
+            ("HOME", home.as_path()),
+            ("AH_HOME", ah_home.as_path()),
+            ("PATH", bin.as_path()),
+        ]);
+
+        let agents = detect_agents().await;
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap_or_default(),
+            "",
+            "detecting the agents started one"
+        );
+        assert_eq!(agents.len(), ONBOARD_AGENT_DEFS.len());
+        assert!(
+            agents.iter().all(|agent| agent.available),
+            "vacuity: every stand-in is detected"
+        );
+
+        // The control: a stand-in that is started leaves the marker.
+        let started = bounded_version_output(bin.join("codex").to_str().unwrap(), &["--version"]);
+        assert!(started.is_ok_and(|output| output.status.success()));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "codex\n");
     }
 
     // A user config.toml that moves the registry with `[credentials]
@@ -1131,8 +1123,8 @@ mod tests {
         for dir in [&home, &bin, &ah_home] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        // No agent is installed: an empty PATH directory keeps the run free
-        // of version probes, so only configuration and credential I/O remain.
+        // No agent is installed: the PATH directory is empty, so only
+        // configuration and credential I/O remain.
         let _env = EnvGuard::set(&[
             ("HOME", home.as_path()),
             ("AH_HOME", ah_home.as_path()),

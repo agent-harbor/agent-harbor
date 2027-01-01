@@ -21,8 +21,8 @@ use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_notification_routing::{
-    CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
-    routes_router,
+    CallingUser, NotificationApiState, NotificationRoutesState, OwnNotificationsOnly, TenantId,
+    notifications_router, routes_router,
 };
 use axum::{
     Router, body::Body, extract::Request, http::StatusCode, middleware::Next,
@@ -305,6 +305,9 @@ impl ah_notification_routing::SessionRecipientResolver for SessionHandlesRecipie
 /// names this user as the responder of a `notification.responded` pointer
 /// (Agent Notification Channel M7); A.2's inbox endpoints still accept an
 /// explicit `?recipient_user=` query parameter as the recipient id.
+///
+/// A caller whose role only reads is marked [`OwnNotificationsOnly`]: it
+/// acknowledges what is addressed to it and nothing else.
 async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response::Response {
     let Some(ctx) = req.extensions().get::<TenantContext>().cloned() else {
         // No tenant context means the request bypassed our middleware
@@ -316,6 +319,13 @@ async fn inject_tenant_id(mut req: Request<Body>, next: Next) -> axum::response:
         req.extensions().get::<AuthenticatedTenantPrincipal>(),
         req.extensions().get::<RequestPrincipal>(),
     );
+    let role = req
+        .extensions()
+        .get::<AuthenticatedTenantPrincipal>()
+        .and_then(|principal| principal.role.as_deref());
+    if crate::read_only_roles::only_reads(role) {
+        req.extensions_mut().insert(OwnNotificationsOnly);
+    }
     req.extensions_mut().insert(org_id);
     req.extensions_mut().insert(CallingUser { user_id });
     next.run(req).await

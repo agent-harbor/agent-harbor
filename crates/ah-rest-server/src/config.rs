@@ -175,7 +175,8 @@ pub struct PlatformConfig {
     /// Enable local hosted identity fixture endpoints used by readiness tests.
     /// Defaults to `false` so platform-enabled deployments do not expose the
     /// in-memory signup/signin/SAML/passkey fixture surface unless explicitly
-    /// requested.
+    /// requested. Anyone can sign up there, so a server with it serves on a
+    /// loopback address only (`auth::bind_policy`).
     pub local_identity_fixtures_enabled: bool,
 
     /// URL of the billing service (e.g., Stripe integration proxy).
@@ -635,6 +636,16 @@ pub struct ServerConfig {
     /// [`Self::with_single_owner_postgres`]; never inferred from a URL, so a
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
+
+    /// Whether this server's own executor runs sessions when the server
+    /// serves several people ([`crate::hosted_placement::serves_several_people`])
+    /// and runs them here: `run_tasks_of_other_people` in the `[execution]`
+    /// section of the server's own configuration file, which its administrator
+    /// sets, and nothing else (no variable, user's file, repository, workspace
+    /// or task). Off by default: with it, whoever may start tasks here shares
+    /// the account this server runs as
+    /// ([`crate::hosted_placement::other_peoples_tasks_refusal`]).
+    pub run_tasks_of_other_people: bool,
 
     /// This server as one replica of a hub that several replicas serve from
     /// one database (`specs/Durable-Execution-State-and-HA.md` § 10, FHA-M8);
@@ -1880,6 +1891,7 @@ impl Default for ServerConfig {
             build_info_component: None,
             database_path,
             single_owner_postgres: false,
+            run_tasks_of_other_people: false,
             replica: None,
             enable_cors: false,
             jwt_secret: None,
@@ -2141,7 +2153,7 @@ pub struct AcpConfig {
 
     /// Authentication policy for `authenticate` frames. `InheritRestAuth`
     /// reuses the existing API key / JWT validation in `auth.rs`. `Anonymous`
-    /// is reserved for local, air-gapped developer setups.
+    /// is for stdio only.
     pub auth_policy: AcpAuthPolicy,
 
     /// Maximum concurrent ACP connections (applied at handshake time).
@@ -2209,7 +2221,9 @@ impl AcpConfig {
 pub enum AcpAuthPolicy {
     /// Reuse the existing REST auth guardrails (API key and/or JWT)
     InheritRestAuth,
-    /// Allow unauthenticated connections (intended only for local dev)
+    /// Ask for no login. For stdio only, whose pipe belongs to the program
+    /// that started this one: the gateway refuses to start with this policy on
+    /// a WebSocket or a socket
     Anonymous,
 }
 
@@ -3535,6 +3549,10 @@ pub struct TomlExecutionConfig {
 
     /// Default LLM provider URL
     pub default_llm_provider_url: Option<String>,
+
+    /// Let this server's own executor run the tasks of a deployment that
+    /// serves several people (`ServerConfig::run_tasks_of_other_people`).
+    pub run_tasks_of_other_people: Option<bool>,
 }
 
 /// ACP section of TOML config
@@ -3774,6 +3792,27 @@ impl ServerConfig {
                 "unknown keys in the [server] section, ignored: {}",
                 unknown.join(", ")
             );
+        }
+
+        // A key is a secret someone has to know: an `[auth.api_keys]` entry
+        // whose key is empty, or only white space, is refused, as a named key
+        // is (`NamedApiKeys::new`). Refused rather than skipped, because a
+        // skipped entry would change who can sign in without saying so.
+        if let Some(api_keys) = toml_config.auth.api_keys.as_ref() {
+            if let Some(user_id) = api_keys
+                .iter()
+                .find(|(key, _)| key.trim().is_empty())
+                .map(|(_, user_id)| user_id)
+            {
+                return Err(ConfigError::InvalidValue {
+                    path: path.to_string(),
+                    key: "auth.api_keys".to_string(),
+                    message: format!(
+                        "the key of the entry for user {user_id:?} is empty; an empty key is no \
+                         credential"
+                    ),
+                });
+            }
         }
 
         let mut config = self.merge_toml(&toml_config);
@@ -4022,6 +4061,10 @@ impl ServerConfig {
 
         if let Some(ref url) = toml.execution.default_llm_provider_url {
             config.execution.default_llm_provider_url = Some(url.clone());
+        }
+
+        if let Some(allowed) = toml.execution.run_tasks_of_other_people {
+            config.run_tasks_of_other_people = allowed;
         }
 
         if let Some(inbound_email) = &toml.inbound_email {
@@ -4416,6 +4459,25 @@ mod toml_tests {
         );
         assert!(!merged.execution.sandbox_enabled);
         assert!(!merged.execution.fs_snapshots_enabled);
+    }
+
+    /// The administrator's setting for a server that serves several people
+    /// comes from the `[execution]` section of the server's own configuration
+    /// file, and is off when the file doesn't set it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_setting_for_other_peoples_tasks_comes_from_the_servers_own_file() {
+        let unset: TomlConfig = toml::from_str("[execution]\nsandbox_enabled = true\n").unwrap();
+        assert!(
+            !ServerConfig::default().merge_toml(&unset).run_tasks_of_other_people,
+            "off unless the file sets it"
+        );
+        let set: TomlConfig =
+            toml::from_str("[execution]\nrun_tasks_of_other_people = true\n").unwrap();
+        assert!(
+            ServerConfig::default().merge_toml(&set).run_tasks_of_other_people,
+            "the administrator's setting in the server's own file"
+        );
     }
 
     /// `[workspace-feed] fetch-allow` loads into the sweep's allow-list; a

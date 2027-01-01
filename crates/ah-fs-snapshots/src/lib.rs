@@ -107,7 +107,9 @@ mod git;
 pub use agentharborfs::interpose_session_hints;
 #[cfg(target_os = "linux")]
 pub use agentharborfs::on_demand_fuse_mount_point;
-pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
+pub use agentharborfs::{
+    AgentHarborFsMode, AgentHarborFsProvider, fskit_unavailable_reason, is_interpose_snapshot,
+};
 /// Single source of truth for whether a Windows interpose session
 /// installs the § 5.8 safety-net device map — and therefore whether the
 /// provider mounts a WinFsp volume for it to target at all.

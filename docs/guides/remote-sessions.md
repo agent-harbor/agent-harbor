@@ -28,8 +28,9 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
 - **`--sandbox <profile>`.** Select the sandboxed backend (overlay + a platform
   sandbox profile): the remote agent runs confined by the named profile. A remote
   that cannot apply the profile refuses the launch, naming the profile and the
-  reason, before the agent starts; it never runs the session unconfined. See
-  [`ah task` remote mode knobs](../../specs/CLI/task.md).
+  reason, before the agent starts; it never runs the session unconfined. No
+  remote can apply a profile yet, so every such launch is refused today, with
+  exit code 2. See [`ah task` remote mode knobs](../../specs/CLI/task.md).
 
 `--agentharborfs` and `--sandbox` are mutually exclusive.
 

@@ -2328,6 +2328,46 @@ fn prepare_agentharborfs_session(
     }
 }
 
+/// Whether this daemon switches to a session's account with `sudo`
+/// ([`agent_privilege_wrapper_for`]).
+fn sessions_start_through_sudo() -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            session_identity::unix_daemon_account(),
+            session_identity::UnixDaemonAccount::ServiceAccount
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Refuse an agent whose prepared workspace is an interpose branch (by its
+/// `cleanup_token`) when the interpose library, which the launch loads into the
+/// agent to bind it, is absent, or when the agent starts `through_sudo`, which
+/// drops the variable that loads it. A Windows guest loads it another way.
+fn refuse_unbound_guest_agent(
+    cleanup_token: &str,
+    library: Option<&Path>,
+    through_sudo: bool,
+    workspace: &Path,
+    guest_os: &str,
+) -> anyhow::Result<()> {
+    let needs_library =
+        guest_os != "windows" && cleanup_token.trim().starts_with("agentharborfs:interpose");
+    if needs_library && through_sudo {
+        anyhow::bail!(
+            "refusing to start the agent on an AgentHarborFS interpose branch of {}: this daemon \
+             starts agents through sudo, which does not pass the interpose library on.\n\
+             Name another provider, for example `--fs-snapshots git`.",
+            workspace.display()
+        );
+    }
+    crate::launch_copy::refuse_without_library(!needs_library, library, workspace)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn agentharborfs_interpose_preload_var() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -5689,6 +5729,25 @@ impl LocalServices for InVmLocalServices {
             self.workspace.check_agent_cwd(cwd)?;
         }
         let raw_cwd = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
+        // An ACP agent is started through `ah acp client`, which asks this for
+        // itself. The caller is on another computer: it is told no path of this one.
+        if acp_agent_cmd.is_none() {
+            if let Err(refusal) = crate::shield_refusal::refuse_an_agent_without_the_proxy(
+                raw_cwd.as_deref(),
+                "an executor",
+            ) {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    "execute_agent refused: {refusal:#}"
+                );
+                return Err(PullRpcError::bad_request(
+                    "execute_agent: the settings of the computer that runs the session, or of its \
+                     checkout, ask for secret shielding, which a session placed there does not \
+                     get; nothing was started",
+                ));
+            }
+        }
 
         // SC31: when the host's launch request asked for an AgentHarborFS-
         // backed workspace, materialise a CoW branch and pivot the
@@ -5701,6 +5760,21 @@ impl LocalServices for InVmLocalServices {
         if let (Some((_kind, mode)), Some(ref base_cwd)) = (agentharborfs_request, &raw_cwd) {
             match prepare_agentharborfs_session(base_cwd, mode) {
                 Ok(Some(session)) => {
+                    let token = &session.workspace.cleanup_token;
+                    let shim = crate::sandbox::find_agentharborfs_interpose_shim();
+                    if let Err(refusal) = refuse_unbound_guest_agent(
+                        token,
+                        shim.as_deref(),
+                        sessions_start_through_sudo(),
+                        base_cwd,
+                        std::env::consts::OS,
+                    ) {
+                        let removed = match session.provider.cleanup(token) {
+                            Ok(()) => String::new(),
+                            Err(error) => format!("; its branch could not be removed: {error}"),
+                        };
+                        return Err(PullRpcError::internal(format!("{refusal:#}{removed}")));
+                    }
                     cwd_override = Some(session.workspace.exec_path.clone());
                     info!(
                         component = "in-vm-local-services",
@@ -11855,6 +11929,58 @@ touch '{}'
         );
     }
 
+    /// An `ExecuteAgent` runs its agent without the proxy that masks, so it is
+    /// refused before anything starts while the executor's own settings or those
+    /// of the checkout have secret shielding on. The answer names no path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn execute_agent_is_refused_while_secret_shielding_is_on() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _profile = crate::test_env::TestUserProfile::enter();
+        std::env::remove_var(config_core::shield_refusal::MODE_VARIABLE);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".git")).expect("checkout");
+        std::fs::create_dir_all(checkout.join(".agents")).expect("settings");
+        let marker = dir.path().join("agent-ran");
+        let script = dir.path().join("agent.sh");
+        std::fs::write(&script, format!("touch '{}'\n", marker.display())).expect("script");
+        let script_arg = script.display().to_string();
+        let cwd = checkout.display().to_string();
+        let run = || async {
+            let svc = InVmLocalServices::new();
+            svc.execute_agent(ExecuteAgentRequest {
+                session_id: Some("execute-agent-shielding"),
+                agent: "sh",
+                prompt: Some(&script_arg),
+                cwd: Some(&cwd),
+                model: None,
+                acp_agent_cmd: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: &[],
+                credential_env: &[],
+                output_files: &[],
+                prompt_snapshot: None,
+                session_deadline_unix: None,
+            })
+            .await
+        };
+        for mode in ["on", "strict"] {
+            let settings = format!("[secret-shielding]\nmode = \"{mode}\"\n");
+            std::fs::write(checkout.join(".agents/config.toml"), settings).expect("settings");
+            let refused = run().await.expect_err("nothing masks here");
+            let text = format!("{refused:?}");
+            assert!(text.contains("secret shielding"), "{mode}: {text}");
+            assert!(!text.contains(&cwd), "{mode}: a path: {text}");
+            assert!(!marker.exists(), "{mode}: the agent ran");
+        }
+        // The control: without the shield the same request runs the agent.
+        std::fs::remove_file(checkout.join(".agents/config.toml")).expect("remove");
+        let ran = run().await;
+        assert!(marker.exists(), "the agent did not run: {ran:?}");
+    }
+
     /// A repository whose `.agents/config.toml` names the account the
     /// executor daemon runs as for `agent-session-user` gets its
     /// `ExecuteAgent` refused, with the defined error, before an agent runs:
@@ -14605,6 +14731,38 @@ diff --git a/y b/y
         assert_eq!(last_bytes.load(Ordering::Relaxed), 42);
         // Verify the trigger does NOT eat the sidecar AHR path.
         assert!(ahr.exists(), "sidecar AHR must still be written");
+    }
+
+    /// An agent in a guest starts on an interpose branch only with the library
+    /// that binds it; the other kinds of branch need none.
+    #[test]
+    fn a_guest_agent_on_an_interpose_branch_needs_the_library() {
+        let interpose = "agentharborfs:interpose:agentharborfs-session:abc";
+        let library = Some(Path::new("/lib/shim.so"));
+        let workspace = Path::new("/work/project");
+        let judge = |token, library, os| {
+            super::refuse_unbound_guest_agent(token, library, false, workspace, os)
+        };
+        for os in ["linux", "macos"] {
+            let error = judge(interpose, None, os).expect_err(os).to_string();
+            assert!(error.contains("library was not found"), "{error}");
+            assert!(judge(interpose, library, os).is_ok(), "{os}");
+            assert!(judge("agentharborfs:fuse:b:/mnt", None, os).is_ok(), "{os}");
+        }
+        assert!(judge(interpose, None, "windows").is_ok());
+    }
+
+    #[test]
+    fn a_guest_agent_started_through_sudo_is_refused_an_interpose_branch() {
+        let library = Some(Path::new("/lib/shim.so"));
+        let judge = |token| {
+            super::refuse_unbound_guest_agent(token, library, true, Path::new("/work"), "linux")
+        };
+        let error = judge("agentharborfs:interpose:agentharborfs-session:abc")
+            .expect_err("sudo drops the library")
+            .to_string();
+        assert!(error.contains("starts agents through sudo"), "{error}");
+        assert!(judge("agentharborfs:fuse:b:/mnt").is_ok());
     }
 
     /// `prepare_agentharborfs_session` must NOT panic on a dev box without

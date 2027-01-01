@@ -43,8 +43,10 @@ sandbox_enabled = false
 fs_snapshots_enabled = false
 
 [acp]
-# Agent Client Protocol (ACP) gateway configuration
-enabled = true
+# Agent Client Protocol (ACP) gateway configuration. Off: this configuration
+# has no credential, and the gateway listens only with a login. To use it, set
+# AH_API_KEY and enabled = true.
+enabled = false
 bind_addr = "127.0.0.1:8081"
 
 [rate_limit]

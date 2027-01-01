@@ -26,7 +26,8 @@ pub const ENV_BRANCH_EPHEMERAL_OWNER: &str = "AH_BRANCH_EPHEMERAL_OWNER";
 /// the workspace of a sandboxed session. The command then refuses, before it
 /// runs a hook or copies anything, a workspace whose copy would show a place
 /// that every sandbox hides (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
-/// §5.2). Hidden and internal.
+/// §5.2), and it skips the hooks of the repository and of the workspace
+/// (`specs/Configuration.md` § "[branch] Section"). Hidden and internal.
 pub const FOR_SANDBOX_OPTION: &str = "--for-sandbox";
 
 /// [`FOR_SANDBOX_OPTION`], to pass after [`BranchCreate::args`] for a session
@@ -34,6 +35,27 @@ pub const FOR_SANDBOX_OPTION: &str = "--for-sandbox";
 #[must_use]
 pub fn sandbox_arg(sandboxed: bool) -> Option<&'static str> {
     sandboxed.then_some(FOR_SANDBOX_OPTION)
+}
+
+/// The option by which a launcher tells `ah branch create` that the branch is
+/// the working copy of a program it starts without binding it to the branch.
+/// The command then refuses, before it runs a hook or makes anything, a branch
+/// only bound programs see (`specs/CLI/snapshot.md` § `ah branch create`,
+/// "Working copies of launches"). Hidden and internal.
+pub const FOR_LAUNCH_OPTION: &str = "--for-launch";
+
+/// Starts a line of `ah branch create --for-launch` on stderr that the
+/// launcher passes on to its user ([`launch_notices`]).
+pub const LAUNCH_NOTICE_PREFIX: &str = "launch notice: ";
+
+/// What `ah branch create --for-launch` tells the launcher's user, from its
+/// `stderr`.
+pub fn launch_notices(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix(LAUNCH_NOTICE_PREFIX))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Why AgentHarborFS interpose cannot branch on Windows until WA3d (A6): the
@@ -398,6 +420,13 @@ mod tests {
             create.parse_output(b"not json"),
             Err(BranchOpsError::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn only_the_marked_lines_are_passed_on_to_the_user() {
+        let stderr = format!("warning: other\n{LAUNCH_NOTICE_PREFIX}a worktree\nmore\n");
+        assert_eq!(launch_notices(stderr.as_bytes()), ["a worktree"]);
+        assert!(launch_notices(b"a launch notice: no\n").is_empty());
     }
 
     fn strings(args: Vec<OsString>) -> Vec<String> {

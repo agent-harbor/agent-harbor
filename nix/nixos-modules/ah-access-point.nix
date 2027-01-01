@@ -289,6 +289,8 @@ in
 
           If null, the server binds to 127.0.0.1:port (localhost only).
           Set to "0.0.0.0:port" to bind to all interfaces (requires firewall config).
+          A single-user server then needs a credential (AH_API_KEY or
+          AH_JWT_SECRET in secretsFile); without one it refuses to start.
         '';
       };
 
@@ -449,6 +451,8 @@ in
             surface instead of the real hosted plane. Keep false for production;
             enabling it selects the readiness-fixtures boot branch (used by local
             Incus/readiness topologies), NOT the real forced-RLS hosted plane.
+            Anyone can sign up on it, so with it the server starts on a loopback
+            bindAddress only.
           '';
         };
 
@@ -568,6 +572,9 @@ in
 
             The ACP gateway provides JSON-RPC access to Agent Harbor
             through the Agent Client Protocol specification.
+
+            It listens only with a login: put AH_API_KEY (or AH_JWT_SECRET) in
+            secretsFile, or the server refuses to start with acp.enable.
 
             If null, the gateway uses the default port (3031).
           '';

@@ -4918,6 +4918,7 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    crate::shield_refusal::refuse_a_request(request.secret_shielding.as_ref())?;
     crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
     // A session created here has no contract that records where its sudo
     // settings came from, so its launch would be refused
@@ -4947,6 +4948,16 @@ pub async fn create_session(
             crate::hosted_placement::PLACED_REQUEST_INSTEAD,
         )
         .map_err(ServerError::BadRequest)?;
+    }
+    crate::session_sandbox_over_acp::refuse_restrictions(
+        request.sandbox.as_ref(),
+        request.agent.as_ref(),
+    )?;
+    if let Some(why) = crate::handlers::tasks::sandbox_profile_problem(request.sandbox.as_ref()) {
+        return Err(ServerError::BadRequest(why));
+    }
+    if let Some(sandbox) = &request.sandbox {
+        crate::handlers::tasks::validate_sandbox_posture_for(sandbox, request.agent.as_slice())?;
     }
     // Completion criteria are evaluated by this server's executor only
     // (Task-Completion-Criteria.md TCC-AREQ1, TCC-AREQ9).
@@ -5008,14 +5019,25 @@ pub async fn create_session(
 
     if let Some(task_id) = task_id.as_ref() {
         let task_store = TaskStore::for_database(state.db.as_ref(), &tenant_ctx);
-        if task_store
+        let task = task_store
             .get(&TaskId(task_id.clone()))
             .await
             .map_err(|err| ServerError::Internal(format!("Failed to look up task: {err}")))?
-            .is_none()
-        {
-            return Err(ServerError::TaskNotFound(task_id.clone()));
-        }
+            .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+        // The session is given no limit of the task and may work only in the
+        // task's workspace (`crate::task_limits`).
+        Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+            &state.db,
+            &state.db,
+            &tenant_ctx,
+            Some(task_id),
+            crate::task_limits::Entry::Added {
+                workspace: workspace_path.as_deref(),
+                task_workspace: task.workspace_path.as_deref(),
+                on_executor: hosted,
+            },
+        ))
+        .await?;
     }
 
     // Generate a session ID
@@ -7746,6 +7768,36 @@ async fn create_session_branch_from_request(
         None => return Err(ServerError::SessionNotFound(parent_session_id.to_string())),
     };
 
+    // The limits of the parent's task (`crate::task_limits`): a branch the
+    // task's token starts is new work in the task; a person's branch runs
+    // under what its parent records.
+    let entering = match (&intent, parent_record.as_ref()) {
+        (BranchIntent::WorkInTask { task_id }, _) => Some((
+            Some(task_id.as_str()),
+            crate::task_limits::Entry::New("a branch"),
+        )),
+        (BranchIntent::TimelineFork, Some(record)) => Some((
+            record.task_id.as_deref(),
+            crate::task_limits::Entry::Stored("a branch of this session", record),
+        )),
+        (BranchIntent::TimelineFork, None) => None,
+    };
+    if let Some((task_id, entry)) = entering {
+        Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+            &state.db, &state.db, tenant_ctx, task_id, entry,
+        ))
+        .await?;
+    }
+
+    // A session that leaves repositories of its starting point out is not
+    // started in this release, and neither is a branch of one.
+    Box::pin(crate::admission::refuse_source_leaving_repositories_out(
+        state.db.as_ref(),
+        tenant_ctx,
+        parent_session_id,
+    ))
+    .await?;
+
     // M35 — what this branch owes, applied before any work starts.
     let envelope = resolve_branch_envelope(
         state,
@@ -7787,6 +7839,19 @@ async fn create_session_branch_from_request(
         .await;
     }
     let inherited = branch_inheritance(&parent.session, envelope.as_ref())?;
+    if let Some(why) =
+        crate::handlers::tasks::sandbox_profile_problem(parent.session.sandbox.as_ref())
+    {
+        return Err(ServerError::BadRequest(why));
+    }
+    // The child runs under a copy of the parent's sandbox, maybe with another
+    // agent: refused here, before its workspace is made.
+    if let Some(why) = crate::handlers::tasks::path_lists_problem(
+        parent.session.sandbox.as_ref(),
+        std::slice::from_ref(&inherited.agent),
+    ) {
+        return Err(ServerError::BadRequest(why));
+    }
     let snapshot = resolve_branch_snapshot(state, tenant_ctx, parent_session_id, &request).await?;
     let child_session_id = uuid::Uuid::new_v4().to_string();
     let workspace_path =
@@ -13835,6 +13900,15 @@ mod session_logs_tests {
             origin_front_end: None,
             completion_criteria: None,
         }
+    }
+
+    /// A session request without an agent runs the default one, by its own
+    /// launcher.
+    #[test]
+    fn the_default_agent_of_a_session_is_not_launched_over_acp() {
+        let agent = default_session_agent();
+        assert!(agent.acp_stdio_launch_command.is_none());
+        assert!(agent.agent.software.has_direct_launcher());
     }
 
     fn acp_agent_choice(acp_stdio_launch_command: Option<AcpLaunchCommand>) -> AgentChoice {

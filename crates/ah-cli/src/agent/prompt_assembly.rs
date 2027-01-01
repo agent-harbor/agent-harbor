@@ -186,12 +186,13 @@ impl AgentStartArgs {
         // The task's session set, through the launch's own enablement
         // resolution (floors, `--with`/`--without`, disabled and entitlement
         // clamps, the final step) — the same set the launch materializes.
-        let task_set: Vec<String> = self
-            .resolve_effective_extras()?
-            .map(|(_, _, resolved, _)| {
+        let task_set: Vec<String> = match self.resolve_effective_extras()? {
+            Some((_, resolution, resolved, _)) => {
+                self.refuse_third_party_prompt_programs(&resolution, &resolved)?;
                 resolved.iter().map(|item| item.extra.name().to_string()).collect()
-            })
-            .unwrap_or_default();
+            }
+            None => Vec::new(),
+        };
 
         let store = crate::extensions_resolve::resolution_store_over(
             &config,
@@ -219,6 +220,12 @@ impl AgentStartArgs {
                         ineligible.reason
                     );
                 }
+                // Before any prompt program of theirs runs.
+                self.refuse_third_party_role_additions(
+                    &config.provenance,
+                    &role_set.effective,
+                    &task_set,
+                )?;
                 role_set.effective
             }
             None => task_set.clone(),

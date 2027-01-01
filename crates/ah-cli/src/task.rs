@@ -1157,6 +1157,72 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// Refuse a task whose sandbox settings hide or overlay a place that its
+    /// agent's launch would not apply.
+    ///
+    /// On this machine that is the rule of every launch here. A request to a
+    /// server and a schedule carry no sandbox settings, so there the two flags
+    /// are refused in every mode; what this machine's configuration names is
+    /// about launches on this machine and is no refusal.
+    fn refuse_unapplied_path_lists(&self, route: &TaskExecutionRoute) -> Result<()> {
+        let Some(resolved) = self.resolved_sandbox.as_ref().filter(|r| r.sandboxed()) else {
+            return Ok(());
+        };
+        let what = match (&self.schedule, route) {
+            (Some(_), _) => "a scheduled task",
+            (None, TaskExecutionRoute::Server { .. }) => "a task sent to a server",
+            (None, TaskExecutionRoute::Local) => {
+                return crate::sandbox_selection::refuse_unapplied_path_lists(
+                    resolved,
+                    crate::sandbox_selection::LinuxLocalLaunchPath::AgentStart,
+                )
+                .map_err(Into::into);
+            }
+        };
+        let entries = |paths: &[PathBuf]| -> Vec<String> {
+            paths.iter().map(|path| path.to_string_lossy().into_owned()).collect()
+        };
+        match ah_config_types::sandbox::path_lists_refusal(
+            ah_config_types::sandbox::PathListLauncher::Neither(what),
+            &entries(&self.sandbox_overrides.blacklist),
+            &entries(&self.sandbox_overrides.overlay),
+        ) {
+            Some((key, why)) => {
+                Err(crate::sandbox_selection::conflicting_settings(&resolved.spec, key, why).into())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a task whose flags select a sandbox profile the server it goes to
+    /// does not support: neither its request nor a schedule's carries the name
+    /// (`specs/CLI/sandbox.md`: an explicit selection "is refused while it
+    /// cannot be forwarded"), and neither does one a parent handed over with
+    /// `--resolved-sandbox-spec`. Without such a flag, a profile this machine's
+    /// environment or configuration names is about launches here, as for the
+    /// path lists; a bare `--sandbox` selects it.
+    fn refuse_unsupported_server_profile(&self, route: &TaskExecutionRoute) -> Result<()> {
+        if self.schedule.is_none() && matches!(route, TaskExecutionRoute::Local) {
+            return Ok(());
+        }
+        let Some(resolved) = self.resolved_sandbox.as_ref().filter(|resolved| {
+            self.sandbox_selection.has_selection() || resolved.inherited_from.is_some()
+        }) else {
+            return Ok(());
+        };
+        match ah_core::agent_executor::server_sandbox_profile_refusal(
+            resolved.spec.origin.profile.as_str(),
+        ) {
+            Some(why) => {
+                Err(
+                    crate::sandbox_selection::conflicting_settings(&resolved.spec, "profile", why)
+                        .into(),
+                )
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Decide where this task runs.
     ///
     /// M29: the decision is made from what the CALLER SAID — the `--execution`
@@ -1423,6 +1489,9 @@ impl TaskCreateArgs {
         repo_root: &Path,
         local_daemon: bool,
     ) -> Result<CreateTaskRequest> {
+        // `run` refused this before it started anything. Asked again with the
+        // repository's own configuration: the request below names no sandbox.
+        self.refuse_sandbox_elsewhere(resolved_config)?;
         let mut request = self.build_loop_driver_task_request(
             prompt,
             prepared_workspace,
@@ -1482,6 +1551,13 @@ impl TaskCreateArgs {
         request: &CreateTaskRequest,
         base_url: Option<&str>,
     ) -> Result<CreateTaskResponse> {
+        // Before a local server is started for it.
+        crate::shield_refusal::check_a_launch_on_a_server(
+            base_url.unwrap_or("http://127.0.0.1"),
+            !self.executors.is_empty(),
+            None,
+            None,
+        )?;
         let base_url = match base_url {
             Some(url) => url.to_string(),
             None => self.local_rest_base_url().await?,
@@ -1647,7 +1723,20 @@ impl TaskCreateArgs {
             ],
             "ah task launches its agents in the local sandbox or unsandboxed",
         )?;
+        // The local route hands its agents the spec resolved here. Where they
+        // would refuse it, the task is refused now, before anything is
+        // detached or created. A schedule and a server launch hand none over.
+        if self.schedule.is_none() {
+            self.refuse_local_handover(global_config, repo_override.as_deref(), &priority_config)
+                .await?;
+        }
         self.resolved_sandbox = Some(resolved);
+        // Before the detach decision, which would register a session and start a
+        // child for a task that is then refused.
+        let first_route = self.resolve_execution_route(&priority_config.resolved_json)?;
+        self.refuse_unapplied_path_lists(&first_route)?;
+        self.refuse_unsupported_server_profile(&first_route)?;
+        self.refuse_sandbox_elsewhere(&priority_config.resolved_json)?;
 
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the task is created: a detached
@@ -1796,6 +1885,11 @@ impl TaskCreateArgs {
         // even been read at this point, which is the property this milestone
         // exists to guarantee.
         let execution_route = self.resolve_execution_route(&resolved_config.json)?;
+
+        // Asked again: this route was resolved with the repository's own
+        // configuration, which can name another server.
+        self.refuse_unapplied_path_lists(&execution_route)?;
+        self.refuse_unsupported_server_profile(&execution_route)?;
 
         // `--with`: refuse an unresolvable Extension before any side effect
         // (including a `--dry-run` that would otherwise print a plan that
@@ -2668,6 +2762,74 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// The root of the repository this launch works in, found as
+    /// [`Self::run_in_this_process`] finds it: `--repo` as a registered
+    /// repository, then as a path, else the current directory. `None` outside
+    /// any repository, where that launch fails. The registry is opened only
+    /// for a `--repo`.
+    async fn launch_root(
+        global_config: Option<&str>,
+        repo_override: Option<&str>,
+    ) -> Option<PathBuf> {
+        let registry = match repo_override {
+            Some(_) => Self::try_create_registry(global_config).await.ok().flatten(),
+            None => None,
+        };
+        let path = resolve_repository_path(registry.as_ref(), repo_override).await.ok()?;
+        paths::discover_repo_root(&path)
+    }
+
+    /// Refuse a task whose agent, started on this machine, would refuse the
+    /// spec this command hands it, in the words for the command the person
+    /// gave. The configuration and the route are those of the repository the
+    /// agent will work in, not of the folder this command was started in
+    /// (`started_in`), which stands in outside any repository. A WinRM session
+    /// keeps its own answer: no such session can be opened yet, under any
+    /// configuration.
+    async fn refuse_local_handover(
+        &self,
+        global_config: Option<&str>,
+        repo_override: Option<&str>,
+        started_in: &crate::config::ConfigResult,
+    ) -> Result<()> {
+        use crate::sandbox_selection::{SpecHandover, refuse_handed_over_spec};
+
+        let at_root = match Self::launch_root(global_config, repo_override).await {
+            Some(root) => {
+                let typed = root.to_string_lossy();
+                Some((
+                    crate::config::load_config(Some(&typed), global_config, None)?.effective,
+                    self.load_config(global_config, &root)?.json,
+                ))
+            }
+            None => None,
+        };
+        let (effective, json) = match &at_root {
+            Some((effective, json)) => (effective, json),
+            None => (&started_in.effective, &started_in.resolved_json),
+        };
+        if self.resolve_execution_route(json)? != TaskExecutionRoute::Local {
+            return Ok(());
+        }
+        let refused = |handover| {
+            refuse_handed_over_spec(
+                effective,
+                ah_config_types::policy_floor::SessionPolicy::from_env(),
+                handover,
+            )
+        };
+        let Err(local) = refused(SpecHandover::LocalTask) else {
+            return Ok(());
+        };
+        if self.validate_remote_starting_point_boundary(json)?.is_none() {
+            return Err(local.into());
+        }
+        if self.remote.transport == crate::remote::RemoteTransport::Winrm {
+            return Err(crate::remote::winrm_not_yet_implemented_error().into());
+        }
+        Ok(refused(SpecHandover::RemoteSession)?)
+    }
+
     /// Resolve the remote session, if any, and apply the shared remote
     /// starting-point boundary. This runs early to reject unsupported selectors
     /// before local branch/workspace side effects.
@@ -2697,6 +2859,58 @@ impl TaskCreateArgs {
         )
         .map(Some)
         .map_err(Into::into)
+    }
+
+    /// Refuse a launch whose session runs where the sandbox asked for on this
+    /// command line would not reach it. The one place that decides it, for a
+    /// remote host, a server and a schedule.
+    ///
+    /// - **A remote host** cannot apply a profile yet (`specs/CLI/task.md`
+    ///   § ah ssh / ah winrm, "Mode knobs"). The request is a selection flag: an
+    ///   override shapes the local agent's sandbox there, as a configured
+    ///   `sandbox.profile` or `AH_SANDBOX_PROFILE` does.
+    /// - **A server** is not told the request yet, and applies its own selection
+    ///   (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags).
+    ///   The request is a selection flag, or an override flag unless the same
+    ///   command line asks for no sandbox.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::sandbox_selection::SandboxSelectionRefused`] (exit code 2).
+    fn refuse_sandbox_elsewhere(&self, config_json: &serde_json::Value) -> Result<()> {
+        use crate::remote;
+
+        let selected = self.sandbox_selection.requests_a_sandbox();
+        let overridden =
+            !self.sandbox_overrides.is_empty() && !self.sandbox_selection.has_selection();
+        let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
+        let why = if selected
+            && self.schedule.is_none()
+            && remote::remote_target_spec(&self.remote, &defaults).is_some()
+        {
+            "a remote session cannot run its commands under a sandbox profile yet, so nothing \
+             was started; leave the sandbox out to run them unconfined on the remote host"
+        } else if (selected || overridden) && self.runs_on_a_server(config_json)? {
+            "a server cannot be told the sandbox of a task yet and applies its own, so nothing \
+             was started; leave the sandbox flags out to run the task under the server's sandbox \
+             settings"
+        } else {
+            return Ok(());
+        };
+        let profile = self
+            .resolved_sandbox
+            .as_ref()
+            .map(|resolved| resolved.spec.origin.profile.as_str());
+        Err(crate::sandbox_selection::sandbox_unavailable(profile, why).into())
+    }
+
+    /// Whether a server runs this task: now, or each time its schedule is due.
+    fn runs_on_a_server(&self, config_json: &serde_json::Value) -> Result<bool> {
+        Ok(self.schedule.is_some()
+            || matches!(
+                self.resolve_execution_route(config_json)?,
+                TaskExecutionRoute::Server { .. }
+            ))
     }
 
     /// SSH Remote Sessions (M4): resolve `--remote*` flags (layered over config
@@ -2754,20 +2968,9 @@ impl TaskCreateArgs {
             return Err(crate::remote::winrm_not_yet_implemented_error().into());
         }
 
-        // `--sandbox <profile>` selects the overlay backend and records the
-        // profile, but applying the platform sandbox profile on the remote is
-        // not yet implemented. Surface that clearly rather than silently running
-        // unsandboxed (do NOT fake it).
-        if mode.sandbox_not_yet_applied() {
-            tracing::warn!(
-                profile = mode.sandbox_profile.as_deref().unwrap_or_default(),
-                "`--sandbox <profile>` selected the AgentHarborFS overlay backend, but \
-                 applying the platform sandbox profile on the remote is not yet \
-                 implemented; the session runs in overlay mode WITHOUT the sandbox \
-                 profile (remote-side sandbox application is tracked for a later \
-                 milestone)"
-            );
-        }
+        // `run` refused this before it started anything. Asked again here so
+        // that no other way to this point opens a session without the sandbox.
+        self.refuse_sandbox_elsewhere(config_json)?;
 
         // The AgentHarborFS interpose shim is required only for the overlay/sandbox
         // backends (the agent's forwarded file ops share the daemon's FsCore via

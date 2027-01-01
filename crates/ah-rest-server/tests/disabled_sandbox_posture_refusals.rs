@@ -14,6 +14,10 @@
 //! request (no profile, or `local`) with the same posture keys is accepted as
 //! before.
 //!
+//! Both routes also refuse a hidden or an overlaid place (`blacklist-paths`,
+//! `overlay-paths`) in a sandbox mode that does not apply it, naming the
+//! setting, the entry and the mode that does.
+//!
 //! No mocks: the real server, configuration and handlers; the server is the
 //! read-only dependency set, which starts no task execution (nothing here
 //! needs an agent to run).
@@ -190,6 +194,129 @@ async fn a_session_with_a_disabled_sandbox_and_posture_keys_is_refused_naming_th
         assert!(
             !text.contains(REFUSAL),
             "{sandbox} is not refused for the disabled rule: {status} {text}"
+        );
+    }
+}
+
+/// Both routes refuse `blacklist-paths` and `overlay-paths` in the dynamic mode,
+/// the default, and accept them in the static mode; an empty list is accepted
+/// in either.
+#[cfg(target_os = "linux")] // elsewhere no mode applies them
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_list_the_mode_does_not_apply_is_refused_by_both_routes() {
+    let harness = spawn_server().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    for route in ["/api/v1/tasks", "/api/v1/sessions"] {
+        let body = |sandbox: Value| match route {
+            "/api/v1/tasks" => task_body(workspace.path(), sandbox),
+            _ => json!({ "prompt": "a session", "sandbox": sandbox }),
+        };
+        for key in ["blacklist-paths", "overlay-paths"] {
+            let refusal = format!("sandbox.{key} names");
+            for sandbox in [
+                json!({ key: ["/srv/place"] }),
+                json!({ "mode": "dynamic", key: ["/srv/place"] }),
+            ] {
+                let (status, text) = post(&harness, route, &body(sandbox.clone())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {sandbox}: {text}");
+                for part in [refusal.as_str(), "/srv/place", "the static mode"] {
+                    assert!(text.contains(part), "{route} {sandbox}: {part:?}: {text}");
+                }
+            }
+            for sandbox in [
+                json!({ "mode": "static", key: ["/srv/place"] }),
+                json!({ key: [] }),
+            ] {
+                let (status, text) = post(&harness, route, &body(sandbox.clone())).await;
+                assert!(!text.contains(&refusal), "{route} {sandbox}: {text}");
+                if route == "/api/v1/tasks" {
+                    assert_eq!(status, StatusCode::CREATED, "{sandbox}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// An orchestrated engine starts its sub-sessions itself, without the two
+/// lists, so its task is refused in the static mode as well, naming the
+/// setting. Controls: the same task without the list, and a native one with it,
+/// are not refused for a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orchestrated_task_with_a_path_list_is_refused() {
+    let harness = spawn_server().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    for key in ["blacklist-paths", "overlay-paths"] {
+        for (engine, entries, refused) in [
+            ("agent-harbor", json!(["/srv/place"]), true),
+            ("manager-harness", json!(["/srv/place"]), true),
+            ("agent-harbor", json!([]), false),
+            #[cfg(target_os = "linux")] // elsewhere no mode applies them
+            ("native", json!(["/srv/place"]), false),
+        ] {
+            let sandbox = json!({ "mode": "static", key: entries.clone() });
+            let mut body = task_body(workspace.path(), sandbox);
+            body["taskExecutor"] = json!({ "engine": engine });
+            // An orchestrated task needs a workspace: without one it is turned
+            // down after this rule, so no control starts the loop driver.
+            body.as_object_mut().expect("an object").remove("workspace_path");
+            let (status, text) = post(&harness, "/api/v1/tasks", &body).await;
+            let named = text.contains(&format!("sandbox.{key} names"));
+            assert_eq!(named, refused, "{engine} {key} {entries}: {status} {text}");
+            if refused {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{engine} {key}: {text}");
+                assert!(text.contains("an orchestrated task"), "{engine}: {text}");
+            }
+        }
+    }
+}
+
+/// Both routes refuse a sandbox profile the server does not support, naming it
+/// and what to do instead, also when a task's execution profile names it.
+/// Controls: `local` and `disabled` are not refused for the profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsupported_sandbox_profile_is_refused_by_both_routes() {
+    let harness = spawn_server().await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let task = |name: &str| task_body(workspace.path(), json!({ "profile": name }));
+    let session = |name: &str| json!({ "prompt": "a session", "sandbox": { "profile": name } });
+    let mut by_execution_profile = task("default-tight");
+    let fields = by_execution_profile.as_object_mut().expect("an object");
+    fields.remove("sandbox");
+    fields.insert(
+        "executionProfile".to_string(),
+        json!({ "overrides": { "sandbox-profile": "default-tight" } }),
+    );
+    for (what, route, body) in [
+        ("a task", "/api/v1/tasks", task("default-tight")),
+        (
+            "a task's execution profile",
+            "/api/v1/tasks",
+            by_execution_profile,
+        ),
+        ("a session", "/api/v1/sessions", session("default-tight")),
+    ] {
+        let (status, text) = post(&harness, route, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{what} must be refused the profile: {text}"
+        );
+        for part in [
+            "default-tight",
+            "is not supported by the server",
+            "nothing was started",
+            "ah agent start --sandbox-profile",
+        ] {
+            assert!(text.contains(part), "{what}: {part:?}: {text}");
+        }
+    }
+    for name in ["local", "disabled"] {
+        let (status, text) = post(&harness, "/api/v1/tasks", &task(name)).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {text}");
+        let (_, text) = post(&harness, "/api/v1/sessions", &session(name)).await;
+        assert!(
+            !text.contains("is not supported by the server"),
+            "{name}: {text}"
         );
     }
 }

@@ -1622,9 +1622,11 @@ the socket's place
 §5.4.1).
 
 A recorder's follower socket (the session socket, `AH_CMDTRACE_SESSION_SOCKET`)
-applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
-`DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
-unsandboxed; a sandboxed connection may follow the output and nothing more.
+applies the first rule to every connection: only one the kernel attests
+unsandboxed may follow the output or send `InjectInput`, `Signal`, `PtyResize`
+and `DeliverQuestionAnswer`; any other is closed when it is accepted, before a
+frame. A recording nested in a sandboxed session only probes that the socket
+is served, which such a connection still answers.
 On macOS the kernel answers for the last process that used the peer's end of
 a connection, so Agent Harbor's clients open these sockets close-on-exec and
 never pass a connection on to another process.
@@ -1635,19 +1637,21 @@ with `ENOTCONN` once it has closed). So a command-only client, one that
 connects to send such frames and go, keeps the connection until the recorder
 has answered for them: after its frames it sends `SessionControlAckRequest(id)`
 and reads, discarding any output, until `SessionControlAck` with that id. The
-answer is _applied_ (the connection may steer, and every frame since its
-previous request reached the session), _refused_ (it may not steer; its frames
-were dropped) or _not applied_ (a frame was not, with the reason). A
-connection that cannot be attested is still refused: holding the connection is
-what lets an unsandboxed client be attested, not a way around the
-attestation. The recorder sends the answer only to the connection that asked,
+answer is _applied_ (every frame since its previous request reached the
+session) or _not applied_ (a frame was not, with the reason); a recorder that
+predates the rule above for following also answers _refused_ (the connection
+may not steer; its frames were dropped). A connection that cannot be attested
+is closed at accept, so its client reads the end of the connection without an
+answer: holding the connection is what lets an unsandboxed client be attested,
+not a way around the attestation. The recorder sends the answer only to the connection that asked,
 and only when asked, so a follower that predates it never receives it.
 A recorder that predates the request cannot decode it. The PTY recorder then
 closes the connection, having obeyed the frames, and the passthrough recorder
-(which attests nothing) ignores it; the client sends a `PassthroughPing` just
+ignores it; the client sends a `PassthroughPing` just
 before the request, so that recorder's pong without an answer ends the wait.
-Every wait is bounded (5 s); a command nothing answered for is reported as
-unconfirmed, a refused one as an error.
+Every wait is bounded (5 s); a command nothing answered for (a connection
+closed at accept among them) is reported as unconfirmed, a refused one as an
+error.
 
 Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
 only from its authorised control connection, never from an event producer's

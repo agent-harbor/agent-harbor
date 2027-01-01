@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_rest_server::acp::translator::JsonRpcTranslator;
-use ah_rest_server::config::AcpAuthPolicy;
 use ah_rest_server::config::{AcpConfig, AcpTransportMode};
 use common::acp::spawn_acp_server_with_scenario;
 use futures::{SinkExt, StreamExt};
@@ -175,7 +174,6 @@ async fn acp_authenticate_rpc_uses_payload_tokens() {
 
     let (acp_url, handle) = spawn_acp_server(
         |cfg| {
-            cfg.acp.auth_policy = AcpAuthPolicy::Anonymous;
             cfg.api_key = Some("secret".into());
         },
         None,

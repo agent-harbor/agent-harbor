@@ -75,6 +75,7 @@ pub mod status_bar_gutter;
 pub mod status_bar_template;
 pub mod sudo;
 pub mod telemetry;
+pub mod third_party_launch;
 pub mod ui;
 pub mod upgrades;
 pub mod vcs_activity_metrics;

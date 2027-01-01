@@ -583,24 +583,16 @@ fn a_session_under_a_third_party_grant_is_refused_a_remote_rest_handoff_before_a
 
 async fn refused_under_a_third_party_grant() -> anyhow::Result<()> {
     let mut log = TestLog::new("third-party-grant");
-    let handoff = hand_off(selection(8), &mut log).await?;
-    let errors = handoff.origin_errors().await?;
-    log.record(format!("origin errors: {errors:?}"));
-    assert_eq!(
-        handoff.final_status,
-        SessionStatus::Failed,
-        "the hand-off must be refused"
-    );
+    // This release starts no server under a third-party grant, so nothing is
+    // handed off: the first server the hand-off starts is refused.
+    let refused = match hand_off(selection(8), &mut log).await {
+        Ok(_) => "a server started under the grant".to_string(),
+        Err(error) => format!("{error:#}"),
+    };
+    log.record(format!("refused: {refused}"));
     assert!(
-        errors.iter().any(|message| message.contains("third-party grant")
-            && message.contains("decision 18")
-            && message.contains("not handed off to a remote REST target")),
-        "the refusal names the grant and the rule: {errors:?}"
-    );
-    assert_eq!(
-        handoff.target_sessions().await?,
-        Vec::<String>::new(),
-        "nothing reaches the target"
+        refused.contains("third_party_launch_refused: third_party_native_minimal_v1"),
+        "the refusal names the profile: {refused}"
     );
     Ok(())
 }

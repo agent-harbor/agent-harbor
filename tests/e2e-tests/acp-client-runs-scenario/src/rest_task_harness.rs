@@ -1143,6 +1143,8 @@ impl RestTaskHarness {
         if let Some(secret) = &self.jwt_secret {
             config.jwt_secret = Some(secret.clone());
             config.deployment_mode = DeploymentMode::MultiTenant;
+            // Its sessions run on this server's own executor.
+            config.run_tasks_of_other_people = true;
 
             // MultiTenant mode rejects TENANT-supplied ACP stdio launch commands
             // (anti-RCE). Provision the mock-agent command the OPERATOR way: pin

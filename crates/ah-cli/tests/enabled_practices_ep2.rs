@@ -156,6 +156,21 @@ fn assemble_for(
     })
 }
 
+/// Record that a known publisher signed the Extension at `dir` as it is now.
+#[cfg(unix)]
+fn record_as_signed(dir: &Path) {
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(dir)
+    .expect("the record of a signed install");
+}
+
 /// An isolated home with an Extension store and a repository.
 struct LaunchFixture {
     _temp: tempfile::TempDir,
@@ -186,12 +201,13 @@ impl LaunchFixture {
         self.home.join("extensions")
     }
 
-    /// Install a committed fixture Extension into the store, as
-    /// `ah extensions add` leaves it.
+    /// Install a committed fixture Extension into the store, recorded as signed
+    /// by a known publisher: the prompt program of another doesn't run.
     #[cfg(unix)]
     fn install_fixture(&self, name: &str) -> PathBuf {
         let target = self.store().join(name);
         copy_tree(&fixture_extensions_dir().join(name), &target);
+        record_as_signed(&target);
         target
     }
 
@@ -949,6 +965,7 @@ fn e2e_practices_prompt_assembly_refuses_missing_assets() {
     )
     .expect("failing program");
     set_executable(&program);
+    record_as_signed(&failing.store().join("computed-guidance"));
     failing.write_user(enable);
     let (ok, stderr) = failing.launch(&mut log, "reviewer");
     assert!(!ok, "a failing prompt program refuses the launch");

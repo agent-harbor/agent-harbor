@@ -86,6 +86,27 @@ const META_BRANCH_ID: &str = "agentharborfs.branch.id";
 const META_SOCKET_PATH: &str = "agentharborfs.socket.path";
 #[allow(dead_code)] // Reserved for future use
 const META_SNAPSHOT_ID: &str = "agentharborfs.snapshot.id";
+
+/// Whether `snapshot` was taken of an interpose branch: branched from, it
+/// gives another interpose branch, whatever provider is asked for.
+pub fn is_interpose_snapshot(snapshot: &SnapshotRef) -> bool {
+    snapshot.provider == SnapshotProviderKind::AgentHarborFs
+        && snapshot.meta.contains_key(META_SOCKET_PATH)
+}
+
+/// Why AgentHarborFS cannot use FSKit on this macOS host, or `None` when it
+/// can; `None` on every other platform, which has no FSKit to miss.
+pub fn fskit_unavailable_reason() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_fskit::unavailable_reason()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Metadata key for scoped export path. When set, mount_readonly will only
 /// export the subtree at this path instead of the entire snapshot.
 #[allow(dead_code)] // Reserved for future use
@@ -3308,7 +3329,7 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
         // workspace-passthrough writes land on the host fs outside the
         // daemon's view, so the snapshot doesn't carry content.
         // Detected via the interpose-mode socket-path marker.
-        let is_interpose = snap.meta.contains_key(META_SOCKET_PATH);
+        let is_interpose = is_interpose_snapshot(snap);
         if is_interpose {
             return Ok(ah_fs_snapshots_traits::SnapshotUsage {
                 used_bytes: None,

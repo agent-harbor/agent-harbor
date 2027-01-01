@@ -1495,12 +1495,23 @@ impl Server {
             // A token that carries the Manager claim is refused on the
             // platform routes explicitly (FM23): they sit outside the tenant
             // middleware and its Manager allowlist.
-            app = app.merge(
-                cell.router.clone().layer(axum::middleware::from_fn_with_state(
+            // So are the requests of a role that only reads, but for its reads
+            // and the billing (`read_only_roles`), for the same reason.
+            let platform_router = cell
+                .router
+                .clone()
+                .layer(axum::middleware::from_fn_with_state(
+                    crate::read_only_roles::PlatformRoleGate {
+                        pool: cell.state.pool.clone(),
+                        jwt_config: cell.state.jwt_config.clone(),
+                    },
+                    crate::read_only_roles::refuse_read_only_role_on_platform_router,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
                     AuthConfig::from_server_config(config),
                     crate::manager_consent::refuse_manager_token_on_platform_router,
-                )),
-            );
+                ));
+            app = app.merge(platform_router);
 
             // The front-door layer enforces the normative Worker-Contract behaviors
             // on the DEPLOYABLE origin (audit finding M15-G1): alias hosts
@@ -4860,6 +4871,31 @@ impl Server {
     }
 
     async fn finish_bind(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+        // The rule of `auth::bind_policy` on the address the listener really
+        // has, whoever bound it, before anything is served on it. The binaries
+        // apply it to the address they are asked for too, before they bind.
+        let allowed = listener.local_addr().map_err(ServerError::from).and_then(|bound| {
+            crate::auth::bind_policy::refuse_unauthenticated_non_loopback(
+                "REST server",
+                bound.ip(),
+                crate::auth::listener_auth::rest_requests_must_authenticate(&self.config),
+                "configure a credential (none counts with [platform] \
+                 local_identity_fixtures_enabled), or bind REST to 127.0.0.1/::1",
+            )
+            .map_err(|refusal| ServerError::Internal(refusal.to_string()))
+        });
+        if let Err(primary) = allowed {
+            let hosted_cell = self.hosted_cell.take();
+            let product_pools = self.stop_product_tasks_and_pools();
+            return Err(shutdown_hosted_cell_after_failure(
+                hosted_cell,
+                Some(product_pools),
+                "REST listener address check",
+                primary,
+            )
+            .await);
+        }
+
         // SDS5: the session listener the server bound with its dependencies,
         // whose address its executor already tells the sessions it launches,
         // is served from here on with the main listener. An embedder that
@@ -5595,6 +5631,11 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
 ///   * the enterprise-SSO `sso_secrets_kek` MUST decode to exactly 32 bytes (the
 ///     M15-G2 fail-closed analogue: the dev/test KEK must never serve production).
 fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
+    // Every session a server starts, schedules, forks or resumes would run
+    // under the grant this process holds; this release starts none
+    // (`ah_config_types::third_party_launch`).
+    ah_config_types::third_party_launch::admit_grant_from_env()
+        .map_err(|refused| ServerError::Forbidden(refused.to_string()))?;
     // `[operations.integration-actions]` are the operator's actions, sent with
     // credentials from the server's environment. A multi-tenant server would
     // let every organization invoke them with those credentials, so it
@@ -7173,6 +7214,51 @@ mod tests {
         );
     }
 
+    /// The rule of `auth::bind_policy` looks at the address the listener really
+    /// has: a listener on the IPv4-mapped loopback, which is not a loopback
+    /// address to the rule and which only this host reaches, is refused without
+    /// a credential although the configuration names `127.0.0.1`. Controls:
+    /// with a key the same listener is served, and without one a loopback
+    /// listener is.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_address_really_bound_decides_whether_a_credential_is_needed() {
+        async fn finish(listen_on: &str, key: Option<&str>) -> Result<SocketAddr, String> {
+            let listener = TcpListener::bind(listen_on).await.expect("bind the test listener");
+            let config = ServerConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("address"),
+                api_key: key.map(str::to_string),
+                ..ServerConfig::default()
+            };
+            let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+            let server = Server::with_state(config, deps.into_state()).await.expect("server");
+            server
+                .finish_bind(listener)
+                .await
+                .map(|bound| bound.local_addr())
+                .map_err(|error| error.to_string())
+        }
+        const MAPPED: &str = "[::ffff:127.0.0.1]:0";
+
+        let refused = finish(MAPPED, None).await;
+        assert_eq!(
+            refused,
+            Err(
+                "Internal server error: refusing to bind unauthenticated REST server to \
+                 non-loopback host ::ffff:127.0.0.1; configure a credential (none counts with \
+                 [platform] local_identity_fixtures_enabled), or bind REST to 127.0.0.1/::1"
+                    .to_string()
+            ),
+            "the bound address was not checked"
+        );
+
+        let with_key = finish(MAPPED, Some("made-up-test-key")).await.expect("served with a key");
+        assert_eq!(with_key.ip().to_string(), "::ffff:127.0.0.1");
+        let loopback = finish("127.0.0.1:0", None).await.expect("loopback needs no credential");
+        assert!(loopback.ip().is_loopback());
+    }
+
     /// The sorted names a local server's dependency tasks should carry:
     /// `names`, plus the repository state fetcher, which starts on a server
     /// with a state directory (the project materializer directory, for an
@@ -7302,6 +7388,8 @@ mod tests {
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             enable_cors: true,
+            // The gateway listens only with a login.
+            api_key: Some("made-up-test-key".to_string()),
             acp: {
                 AcpConfig {
                     enabled: true,

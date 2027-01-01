@@ -11,8 +11,119 @@
 //! here to keep `start.rs` within the repository's file-size limit.
 
 use super::*;
+use ah_extensions::floor::ref_identity;
+use ah_extensions::third_party::{self, Help, SetOf};
+use config_core::provenance::Provenance;
 
 impl AgentStartArgs {
+    /// Refuse this launch when its own set has a third-party Extension and the
+    /// session's network can't be limited for it: without a sandbox, in a
+    /// devcontainer or VM, or beside an Extension that asks for the network.
+    /// Returns whether the set has one, for the caller to turn the network off.
+    pub(super) fn refuse_third_party_extensions(
+        &self,
+        resolution: &Provenance,
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
+    ) -> anyhow::Result<bool> {
+        use ah_domain_types::sandbox::SandboxKind;
+
+        let third_party = third_party::third_party_extensions(
+            resolution,
+            resolved.iter().map(|item| item.reference.as_str()),
+            SetOf::Session,
+            &self.installed_extensions(),
+        );
+        if third_party.is_empty() {
+            return Ok(false);
+        }
+        let asking: Vec<&str> = resolved
+            .iter()
+            .filter(|item| third_party::asks_for_the_network(&item.extra.manifest))
+            .map(|item| item.extra.name())
+            .collect();
+        let why = match self.sandbox_kind() {
+            SandboxKind::Disabled => {
+                "the network of a session without a sandbox can't be limited".to_string()
+            }
+            SandboxKind::Vm | SandboxKind::Devcontainer => {
+                "the network of a devcontainer or VM session can't be limited".to_string()
+            }
+            SandboxKind::Local => {
+                if asking.is_empty() {
+                    return Ok(true);
+                }
+                format!("a session with them has no network, which {asking:?} ask(s) for")
+            }
+        };
+        let has_a_program = resolved.iter().any(|item| {
+            third_party.contains(&ref_identity(&item.reference))
+                && third_party::has_a_prompt_program(&item.extra.manifest)
+        });
+        let help = if asking.is_empty() && !has_a_program {
+            Help::LocalSandbox
+        } else {
+            Help::LeaveOut
+        };
+        third_party::refuse(third_party, &why, help)?;
+        Ok(true)
+    }
+
+    /// Refuse this launch when a third-party Extension of its own set has a
+    /// prompt program, whatever its sandbox. Asked before the prompt is
+    /// assembled, which runs the programs.
+    pub(crate) fn refuse_third_party_prompt_programs(
+        &self,
+        resolution: &Provenance,
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
+    ) -> anyhow::Result<()> {
+        let with_a_program = resolved
+            .iter()
+            .filter(|item| third_party::has_a_prompt_program(&item.extra.manifest))
+            .map(|item| item.reference.as_str());
+        let found = third_party::third_party_extensions(
+            resolution,
+            with_a_program,
+            SetOf::Session,
+            &self.installed_extensions(),
+        );
+        third_party::refuse(found, third_party::PROGRAM_NOT_LIMITED, Help::LeaveOut)?;
+        Ok(())
+    }
+
+    /// Refuse this launch when a role's set (`role_set`) adds a third-party
+    /// Extension to the session's own (`task_set`): the session's network is
+    /// limited for its own set only.
+    pub(crate) fn refuse_third_party_role_additions<'a>(
+        &self,
+        resolution: &Provenance,
+        role_set: impl IntoIterator<Item = &'a String>,
+        task_set: &[String],
+    ) -> anyhow::Result<()> {
+        let of_the_task: Vec<String> =
+            task_set.iter().map(|reference| ref_identity(reference)).collect();
+        let added = role_set
+            .into_iter()
+            .map(String::as_str)
+            .filter(|reference| !of_the_task.contains(&ref_identity(reference)));
+        let third_party = third_party::third_party_extensions(
+            resolution,
+            added,
+            SetOf::Role,
+            &self.installed_extensions(),
+        );
+        third_party::refuse(
+            third_party,
+            "the network can't be limited for what only a role adds",
+            Help::LeaveOutOfRoles,
+        )?;
+        Ok(())
+    }
+
+    /// The installed Extensions, without the built-ins.
+    fn installed_extensions(&self) -> crate::agent::extensions_launch::DirExtensionStore {
+        crate::agent::extensions_launch::DirExtensionStore::new(self.extensions_store_roots())
+    }
+
     /// Resolve, translate, materialize, and inject the effective Extension
     /// set at launch (EX4). Returns a teardown guard held for the session, or
     /// `None` when no Extensions are configured/requested (a strict no-op: no
@@ -46,7 +157,7 @@ impl AgentStartArgs {
     )> {
         use crate::agent::extensions_launch::{
             self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
-            trust_tier_for_launch,
+            TrustTier, trust_tier_for_launch,
         };
 
         let unrestricted = || {
@@ -138,12 +249,16 @@ impl AgentStartArgs {
         // egress to exactly those declared hosts (EX8 per-host allowlist,
         // enforced by the sandbox nftables ruleset on Linux); a third-party set
         // with no reachable MCP host keeps the coarse EX7 clamp (network off).
-        // Applied by the caller before sandbox setup.
+        // Applied by the caller before sandbox setup. An installed third-party
+        // Extension gets no network at all for now: a launch that needs one is
+        // refused here, before anything is started or written.
+        let tier = if self.refuse_third_party_extensions(&resolution, &resolved)? {
+            TrustTier::ThirdParty
+        } else {
+            trust_tier_for_launch(&per_scope, &resolution, &resolved)
+        };
         let egress_hosts = extensions_launch::declared_egress_hosts(&resolved);
-        let posture = ExtensionsSandboxPosture::for_tier(
-            trust_tier_for_launch(&per_scope, &resolution, &resolved),
-            egress_hosts,
-        );
+        let posture = ExtensionsSandboxPosture::for_tier(tier, egress_hosts);
         for note in &posture.notes {
             tracing::info!(target: "ah::agent::extensions", "{note}");
         }
@@ -276,7 +391,7 @@ impl AgentStartArgs {
         // its own effective set = `UNION(task session set, role set) \
         // role.without` under a role-scoped root, torn down with the session.
         // Best-effort: a config/role hiccup never fails a launch whose per-task set
-        // already resolved.
+        // already resolved. Only a third-party Extension ends it.
         self.apply_launch_role_extensions(
             &effective,
             agent_software,
@@ -284,7 +399,7 @@ impl AgentStartArgs {
             &root,
             &option_overrides,
             &mut guard,
-        );
+        )?;
 
         Ok((Some(guard), posture, connector_broker_port, resolved))
     }
@@ -303,6 +418,13 @@ impl AgentStartArgs {
     /// Best-effort and side-effect-free beyond logging: a config-load failure or a
     /// malformed CLI selection is logged, never propagated, so it cannot break a
     /// launch whose per-task effective set already resolved.
+    ///
+    /// # Errors
+    ///
+    /// When a role adds a third-party Extension
+    /// ([`Self::refuse_third_party_role_additions`]), or the launch names
+    /// Extensions for a role and the configuration that would tell whose they
+    /// are can't be loaded. Nothing is written for any role then.
     pub(super) fn apply_launch_role_extensions(
         &self,
         task_session: &[String],
@@ -314,7 +436,7 @@ impl AgentStartArgs {
             std::collections::BTreeMap<String, String>,
         >,
         guard: &mut crate::agent::extensions_launch::ExtensionsTeardownGuard,
-    ) {
+    ) -> anyhow::Result<()> {
         use crate::agent::extensions_launch::{self, DirExtensionStore};
         use ah_extensions::enablement::ExtensionFacts;
 
@@ -333,8 +455,11 @@ impl AgentStartArgs {
                     roles
                 }
                 Err(error) => {
-                    if self.role_with_extras.is_empty() && self.role_without_extras.is_empty() {
-                        return;
+                    if !self.role_with_extras.is_empty() {
+                        return Err(error).context("loading config to resolve roles' Extensions");
+                    }
+                    if self.role_without_extras.is_empty() {
+                        return Ok(());
                     }
                     tracing::debug!(
                         target: "ah::agent::extensions",
@@ -359,11 +484,11 @@ impl AgentStartArgs {
                     error = %error,
                     "Invalid --role-with/--role-without selection; skipping per-role Extensions"
                 );
-                return;
+                return Ok(());
             }
         };
         if roles.is_empty() {
-            return;
+            return Ok(());
         }
 
         // Classify an Extension by loading its manifest from the store (an unresolvable
@@ -381,6 +506,12 @@ impl AgentStartArgs {
 
         let resolved =
             crate::role_extensions::resolve_launch_role_extensions(&roles, task_session, facts);
+        let resolution = loaded_config.as_ref().map(|config| config.provenance.clone());
+        self.refuse_third_party_role_additions(
+            &resolution.unwrap_or_default(),
+            resolved.values().flat_map(|out| &out.effective),
+            task_session,
+        )?;
         for (role, out) in &resolved {
             tracing::info!(
                 target: "ah::agent::extensions",
@@ -444,6 +575,7 @@ impl AgentStartArgs {
                 ),
             }
         }
+        Ok(())
     }
 
     /// Resolve every credential target the resolved Extensions declare from the
@@ -855,5 +987,436 @@ mod role_extension_dirs_tests {
             "a review agent that a repository sets must not be trusted"
         );
         assert!(trusted(&reviewers, "planning", &[migrations]));
+    }
+}
+
+/// Which launches a third-party Extension ends, through the launch's own
+/// configuration files, Extension store and sandbox selection.
+#[cfg(test)]
+mod third_party_tests {
+    use super::*;
+    use crate::agent::start::tests::{set_test_sandbox, vm_orch_test_args};
+    use ah_extensions::provenance::{ExtensionProvenance, InstallSource};
+
+    /// A user's profile with installed Extensions, and a repository.
+    struct Machine {
+        user: crate::test_env::TestUserProfile,
+        // Dropped last: it puts the environment back.
+        _env: crate::test_env::EnvSnapshot,
+    }
+
+    impl Machine {
+        /// The Extensions with a host have an MCP server there, the others none.
+        /// A known publisher signed them, but for the `unsigned` ones, for
+        /// `unrecorded`, which has no record of its install, and for
+        /// `unreadable`, whose record is broken. The skill of `changed` was
+        /// written after that.
+        fn new(repo_config: &str) -> Self {
+            let env = crate::test_env::EnvSnapshot::take();
+            let user = crate::test_env::TestUserProfile::enter_with_home();
+            std::env::remove_var("XDG_CONFIG_HOME");
+            let machine = Self { user, _env: env };
+            for (name, host) in [
+                ("own", Some("mcp.own.example")),
+                ("wildcard", Some("*")),
+                ("this-computer", Some("127.0.0.1")),
+                ("an-address", Some("10.0.0.8")),
+                ("unsigned-server", Some("mcp.unsigned.example")),
+                ("skill", None),
+                ("other-skill", None),
+                ("unsigned-skill", None),
+                ("unrecorded", None),
+                ("unreadable", None),
+                ("changed", None),
+            ] {
+                let dir = machine.user.path().join("ah-home/extensions").join(name);
+                std::fs::create_dir_all(&dir).expect("the Extension's folder");
+                let server = host.map_or_else(String::new, |host| {
+                    format!(
+                        "\n[[mcp_servers]]\nname = \"{name}\"\ntype = \"http\"\n\
+                         url = \"https://{host}/mcp\"\n\n[requires]\nmcp = true\n"
+                    )
+                });
+                std::fs::write(
+                    dir.join("extension.toml"),
+                    format!(
+                        "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name}\"\n\n\
+                         [[skills]]\npath = \"SKILL.md\"\n{server}"
+                    ),
+                )
+                .expect("the manifest");
+                std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n"))
+                    .expect("the skill");
+                match name {
+                    "unrecorded" => Ok(()),
+                    "unreadable" => {
+                        let record = ExtensionProvenance::sidecar_path(&dir);
+                        std::fs::write(record, "trust = ").map_err(Into::into)
+                    }
+                    _ if name.starts_with("unsigned") => {
+                        ExtensionProvenance::local_unsigned().write_to_store_dir(&dir)
+                    }
+                    _ => record_as_signed(&dir),
+                }
+                .expect("the record of the install");
+                if name == "changed" {
+                    std::fs::write(dir.join("SKILL.md"), "---\nname: changed\n---\nmore\n")
+                        .expect("the changed skill");
+                }
+            }
+            std::fs::create_dir_all(machine.repo().join(".agents")).expect("the repository");
+            std::fs::write(machine.repo().join(".agents/config.toml"), repo_config)
+                .expect("the repository's configuration");
+            machine
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.user.path().join("repo")
+        }
+
+        fn args(&self, profile: &str, with: &[&str], role_with: &[&str]) -> AgentStartArgs {
+            let mut args = vm_orch_test_args("local", "auto", "linux");
+            set_test_sandbox(&mut args, profile);
+            args.cwd = Some(self.repo());
+            args.with_extras = with.iter().map(|name| name.to_string()).collect();
+            args.role_with_extras = role_with.iter().map(|name| name.to_string()).collect();
+            args
+        }
+
+        /// Apply the Extensions of the launch `args`: whether its network is
+        /// off, or the refusal. No launch here limits it to hosts, and a refused
+        /// one has no role's files.
+        async fn network_is_off(&self, args: &AgentStartArgs) -> Result<bool, String> {
+            let home = self.user.path().join("agent-home");
+            let mut config = AgentLaunchConfig::new(home).working_dir(self.repo());
+            match args.apply_launch_extras(AgentSoftware::Claude, &mut config).await {
+                Ok((_guard, posture, _, _)) => {
+                    assert!(posture.egress_hosts.is_empty(), "{posture:?}");
+                    Ok(posture.clamp_network)
+                }
+                Err(error) => {
+                    assert!(
+                        !self.repo().join(".ah/roles").exists(),
+                        "a refused launch wrote a role's files"
+                    );
+                    Err(format!("{error:#}"))
+                }
+            }
+        }
+    }
+
+    /// Record that a known publisher signed the Extension at `dir` as it is now.
+    fn record_as_signed(dir: &Path) -> anyhow::Result<()> {
+        let identity = ah_extensions::load_extension(dir)?.version_identity().to_string();
+        ExtensionProvenance::known_publisher(InstallSource::Marketplace, "us", identity)
+            .write_to_store_dir(dir)
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(
+        outcome: Result<T, String>,
+        name: &str,
+        why: &str,
+        case: &str,
+    ) -> String {
+        let error = outcome.expect_err(case);
+        assert!(
+            error.contains(&format!("[\"{name}\"] are third-party")) && error.contains(why),
+            "{case}: {error}"
+        );
+        error
+    }
+
+    const NO_NETWORK: &str = "a session with them has no network";
+
+    /// The network of a session isn't opened for a third-party Extension:
+    /// neither to a host it declares, whatever that stands for, nor to one of
+    /// another Extension beside it. The user's own choice of the same
+    /// Extensions stays as it was.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_with_a_third_party_extension_that_asks_for_the_network_is_refused() {
+        for name in ["own", "wildcard", "this-computer", "an-address"] {
+            for config in [
+                format!("[extensions]\ndefault = [\"{name}\"]\n"),
+                format!("[extensions.{name}]\nenabled = true\n"),
+            ] {
+                let machine = Machine::new(&config);
+                let outcome = machine.network_is_off(&machine.args("local", &[], &[])).await;
+                let said = assert_refused(outcome, name, NO_NETWORK, &config);
+                assert!(said.contains("A sandbox doesn't help here"), "{said}");
+                // Without a sandbox its flag isn't offered: it wouldn't help.
+                let open = machine.network_is_off(&machine.args("disabled", &[], &[])).await;
+                let said = assert_refused(open, name, "without a sandbox", &config);
+                assert!(!said.contains("--sandbox-profile"), "{said}");
+            }
+            let machine = Machine::new("");
+            let outcome = machine.network_is_off(&machine.args("local", &[name], &[])).await;
+            assert_eq!(outcome, Ok(false), "the user's own {name}");
+        }
+
+        let machine = Machine::new("");
+        for with in [&["unsigned-server"][..], &["own", "unsigned-server"]] {
+            let outcome = machine.network_is_off(&machine.args("local", with, &[])).await;
+            assert_refused(outcome, "unsigned-server", NO_NETWORK, &format!("{with:?}"));
+        }
+        let beside = machine.args("local", &["own", "unsigned-skill"], &[]);
+        assert_refused(
+            machine.network_is_off(&beside).await,
+            "unsigned-skill",
+            NO_NETWORK,
+            "a third-party Extension without a server, beside one of ours with a server",
+        );
+    }
+
+    /// A third-party Extension that asks for no network runs in the local
+    /// sandbox with the network off. Nothing turns it off without a sandbox.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_third_party_extension_needs_a_sandbox_and_turns_the_network_off() {
+        for (config, with, name) in [
+            ("[extensions]\ndefault = [\"skill\"]\n", &[][..], "skill"),
+            ("[extensions.skill]\nenabled = true\n", &[][..], "skill"),
+            ("", &["unsigned-skill"][..], "unsigned-skill"),
+            ("", &["unrecorded"][..], "unrecorded"),
+            ("", &["unreadable"][..], "unreadable"),
+            ("", &["changed"][..], "changed"),
+        ] {
+            let machine = Machine::new(config);
+            let case = format!("{config:?}, --with {with:?}");
+            let limited = machine.network_is_off(&machine.args("local", with, &[])).await;
+            assert_eq!(limited, Ok(true), "{case}");
+            let unlimited = machine.network_is_off(&machine.args("disabled", with, &[])).await;
+            let said = assert_refused(unlimited, name, "without a sandbox", &case);
+            // Both ways out that it offers: the sandbox (`limited` above), and
+            // the launch without the Extension.
+            for offered in [
+                "`--sandbox-profile local`".to_string(),
+                format!("`--without {name}`"),
+            ] {
+                assert!(said.contains(&offered), "{case}, {offered}: {said}");
+            }
+            let mut args = machine.args("disabled", with, &[]);
+            args.without_extras = vec![name.to_string()];
+            let left_out = machine.network_is_off(&args).await;
+            assert_eq!(left_out, Ok(false), "{case}, --without {name}");
+        }
+        let machine = Machine::new("");
+        for with in [&["own"][..], &["skill"], &[]] {
+            let outcome = machine.network_is_off(&machine.args("disabled", with, &[])).await;
+            assert_eq!(outcome, Ok(false), "no third-party Extension: {with:?}");
+        }
+    }
+
+    /// What comes with Agent Harbor is ours by being built in: it has no record of
+    /// an install, and a launch with it starts without a sandbox, whoever enables
+    /// it. A folder of the same name that somebody put into the store isn't.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_with_a_bundled_extension_starts() {
+        const BUNDLED: &str = "accounting-operations";
+        let enabled = format!("[extensions.{BUNDLED}]\nenabled = true\n");
+        for (config, with) in [("", &[BUNDLED][..]), (enabled.as_str(), &[][..])] {
+            let machine = Machine::new(config);
+            let args = machine.args("disabled", with, &[]);
+            let set = args.resolve_effective_extras().expect("the launch's set");
+            let resolved = set.expect("a launch with an Extension").2;
+            assert!(
+                resolved.iter().any(|item| ref_identity(&item.reference) == BUNDLED),
+                "vacuity: the launch doesn't have it: {config:?}, --with {with:?}"
+            );
+            let outcome = machine.network_is_off(&args).await;
+            assert!(outcome.is_ok(), "{config:?}, --with {with:?}: {outcome:?}");
+        }
+
+        let machine = Machine::new("");
+        let args = machine.args("disabled", &[BUNDLED], &[]);
+        let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            args.extensions_store_roots(),
+        );
+        let names: Vec<String> =
+            store.builtins().entries().map(|entry| entry.name.clone()).collect();
+        assert!(names.iter().any(|name| name == BUNDLED), "{names:?}");
+        let found = third_party::third_party_extensions(
+            &Provenance::default(),
+            names.iter().map(String::as_str),
+            SetOf::Session,
+            &args.installed_extensions(),
+        );
+        assert_eq!(found, Vec::<String>::new(), "of the bundled {names:?}");
+
+        let skill = machine.user.path().join("ah-home/extensions/skill");
+        let shadow = skill.with_file_name(BUNDLED);
+        std::fs::create_dir(&shadow).expect("the folder");
+        std::fs::copy(skill.join("SKILL.md"), shadow.join("SKILL.md")).expect("the skill");
+        let manifest = std::fs::read_to_string(skill.join("extension.toml")).expect("the manifest");
+        std::fs::write(
+            shadow.join("extension.toml"),
+            manifest.replace("name = \"skill\"", &format!("name = \"{BUNDLED}\"")),
+        )
+        .expect("the manifest");
+        assert_refused(
+            machine.network_is_off(&args).await,
+            BUNDLED,
+            "without a sandbox",
+            "a folder in the store with a bundled Extension's name",
+        );
+    }
+
+    /// The configurations and flags that give the role `reviewer` a third-party
+    /// Extension, and its name.
+    const ROLES_WITH_ONE: [(&str, &[&str], &str); 7] = [
+        ("[roles.reviewer]\nwith = [\"skill\"]\n", &[], "skill"),
+        ("[roles.reviewer]\nextensions = [\"skill\"]\n", &[], "skill"),
+        ("[roles]\nreviewer = [[\"skill\"]]\n", &[], "skill"),
+        (
+            "[[review_agents]]\nname = \"reviewer\"\nwith = [\"skill\"]\n",
+            &[],
+            "skill",
+        ),
+        ("", &["reviewer:unsigned-skill"], "unsigned-skill"),
+        ("", &["reviewer:unsigned-server"], "unsigned-server"),
+        ("", &["reviewer:./skill"], "./skill"),
+    ];
+
+    /// A role's files lie in the session's workspace, and the network is limited
+    /// for the session's own set only. So a third-party Extension that a role
+    /// adds ends the launch, with and without a sandbox.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_with_a_role_that_adds_a_third_party_extension_is_refused() {
+        for (config, role_with, name) in ROLES_WITH_ONE {
+            let machine = Machine::new(config);
+            for profile in ["local", "disabled"] {
+                let args = machine.args(profile, &["other-skill"], role_with);
+                assert_refused(
+                    machine.network_is_off(&args).await,
+                    name,
+                    "only a role adds",
+                    &format!("{profile}, {config:?}, --role-with {role_with:?}"),
+                );
+                // The way out that the refusal offers for a plain name.
+                if name != "./skill" {
+                    let mut args = machine.args(profile, &["other-skill"], role_with);
+                    args.role_without_extras = vec![format!("reviewer:{name}")];
+                    let left_out = machine.network_is_off(&args).await;
+                    assert_eq!(left_out, Ok(false), "{config:?}, --role-without {name}");
+                }
+            }
+        }
+        // The user's own choice for a role; and a repository's of what the
+        // session has already.
+        for (config, role_with) in [
+            ("", &["reviewer:skill", "reviewer:own"][..]),
+            ("[roles.reviewer]\nwith = [\"other-skill\"]\n", &[][..]),
+            ("[roles.reviewer]\nwithout = [\"skill\"]\n", &[][..]),
+        ] {
+            let machine = Machine::new(config);
+            let args = machine.args("local", &["other-skill"], role_with);
+            let outcome = machine.network_is_off(&args).await;
+            assert_eq!(outcome, Ok(false), "{config:?}, --role-with {role_with:?}");
+        }
+    }
+
+    /// A launch in a role has the role's Extensions in its prompt, also when the
+    /// session itself has none.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_launch_in_a_role_that_adds_a_third_party_extension_gets_no_prompt() {
+        let prompt =
+            |machine: &Machine, profile: &str, role_with: &[&str]| -> Result<String, String> {
+                let mut args = machine.args(profile, &[], role_with);
+                args.role = Some("reviewer".to_string());
+                let prompt =
+                    args.resolve_prompt_snapshot().map_err(|error| format!("{error:#}"))?;
+                Ok(prompt.expect("the reviewer role has a prompt").role)
+            };
+        for (config, role_with, name) in ROLES_WITH_ONE {
+            let machine = Machine::new(config);
+            for profile in ["local", "disabled", "vm"] {
+                assert_refused(
+                    prompt(&machine, profile, role_with),
+                    name,
+                    "only a role adds",
+                    &format!("{profile}, {config:?}, --role-with {role_with:?}"),
+                );
+            }
+        }
+        let machine = Machine::new("");
+        let own = prompt(&machine, "local", &["reviewer:skill"]);
+        assert_eq!(own, Ok("reviewer".to_string()), "the user's own choice");
+    }
+
+    /// `ah` itself runs a prompt program, without a sandbox and before the
+    /// launch has one. So a third-party Extension that has one ends the launch
+    /// before it runs, also when it asks for no network; one of the user's own
+    /// runs. (A repository can't enable one: the policy floor withholds it.)
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_prompt_program_of_a_third_party_extension_does_not_run() {
+        for (name, refused) in [("unsigned-skill", true), ("skill", false)] {
+            let machine = Machine::new("");
+            let ran = machine.user.path().join("the-program-ran");
+            let dir = machine.user.path().join("ah-home/extensions").join(name);
+            std::fs::write(
+                dir.join("program.sh"),
+                format!("#!/bin/sh\n: > '{}'\necho text\n", ran.display()),
+            )
+            .expect("the program");
+            let manifest = dir.join("extension.toml");
+            let text = std::fs::read_to_string(&manifest).expect("the manifest");
+            let fragment =
+                "\n[[prompt_fragments]]\nid = \"p\"\ntarget = \"base\"\nprogram = \"program.sh\"\n";
+            std::fs::write(&manifest, format!("{text}{fragment}")).expect("the manifest");
+            if !refused {
+                record_as_signed(&dir).expect("the record of the install");
+            }
+            for (role, profile) in [
+                (None, "local"),
+                (Some("reviewer"), "local"),
+                (None, "disabled"),
+                (None, "vm"),
+            ] {
+                let case = format!("{name}, {role:?}, {profile}");
+                let mut args = machine.args(profile, &[name], &[]);
+                args.role = role.map(str::to_string);
+                let outcome = args
+                    .resolve_prompt_snapshot()
+                    .map(|prompt| prompt.is_some())
+                    .map_err(|error| format!("{error:#}"));
+                let program_ran = std::fs::remove_file(&ran).is_ok();
+                assert_eq!(program_ran, !refused, "whether the program ran: {case}");
+                if refused {
+                    assert_refused(outcome, name, third_party::PROGRAM_NOT_LIMITED, &case);
+                } else {
+                    assert_eq!(outcome, Ok(true), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The Extensions delivered to a devcontainer or VM are asked about where
+    /// the bundle is built too, since they may have changed after the launch's
+    /// early check.
+    #[test]
+    #[serial_test::serial(env)]
+    fn no_third_party_extension_is_bundled_for_a_guest() {
+        let machine = Machine::new("");
+        for profile in ["devcontainer", "vm"] {
+            let bundle = |name: &str| {
+                machine
+                    .args(profile, &[name], &[])
+                    .remote_extras_bundle_env(AgentSoftware::Claude)
+                    .map(|bundle| bundle.is_some())
+                    .map_err(|error| format!("{error:#}"))
+            };
+            assert_refused(
+                bundle("unsigned-skill"),
+                "unsigned-skill",
+                "devcontainer or VM",
+                profile,
+            );
+            assert_eq!(bundle("skill"), Ok(true), "{profile}: the bundle has ours");
+        }
     }
 }

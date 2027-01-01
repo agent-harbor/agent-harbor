@@ -104,6 +104,13 @@ jobs:
     env:
       AH_BUILD_CHANNEL: release
     steps:
+      # Fleet pin signing is paused: every run stops here.
+      - name: Refuse to run while fleet pin signing is paused
+        shell: bash
+        run: |
+          echo "::error::fleet pin signing is paused; nothing was built or signed"
+          exit 1
+
       # Item 2: before anything else, so a branch, tag or short SHA never
       # reaches a checkout. A tag fleet-sign/<sha> must name its own commit
       # (GITHUB_SHA, the commit a tag push runs at). REVISION reaches

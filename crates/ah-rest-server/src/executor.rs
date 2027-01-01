@@ -869,9 +869,13 @@ fn remote_rest_create_task_request_for_session(
     })
 }
 
-/// Department SaaS Connectors M7f S2: refuse an image launch that may run
-/// the session in a delegated VM
-/// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]) when the
+/// Refuse an image launch that may run the session in a delegated VM
+/// ([`ProviderNativeImageLauncher::may_run_in_delegated_vm`]) for a session
+/// whose sandbox hides or overlays a place: the launch request carries no
+/// sandbox settings
+/// (`ah_config_types::sandbox::path_lists_refusal`).
+///
+/// Department SaaS Connectors M7f S2: refuse it also when the
 /// connector check before provisioning did not assume that route
 /// (`delegated_vm_checked` is false), so did not refuse the task's
 /// pattern-declaring connectors for it. Reached only when the starting point
@@ -879,15 +883,26 @@ fn remote_rest_create_task_request_for_session(
 fn refuse_unchecked_delegated_vm_launch(
     launcher: &dyn ProviderNativeImageLauncher,
     delegated_vm_checked: bool,
-    session_id: &str,
-    runtime_type: &RuntimeType,
+    session: &Session,
     artifact_kind: StartingPointArtifactKind,
     provider: &str,
     starting_point_id: &str,
 ) -> Result<()> {
-    if delegated_vm_checked
-        || !launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider)
-    {
+    let runtime_type = &session.runtime.runtime_type;
+    if !launcher.may_run_in_delegated_vm(runtime_type, artifact_kind, provider) {
+        return Ok(());
+    }
+    let session_id = &session.id;
+    if let Some(sandbox) = session.sandbox.as_ref() {
+        if let Some((_, why)) = ah_config_types::sandbox::path_lists_refusal(
+            ah_config_types::sandbox::PathListLauncher::Neither("an agent in a cloud VM"),
+            &sandbox.blacklist_paths,
+            &sandbox.overlay_paths,
+        ) {
+            anyhow::bail!("refusing to launch session {session_id}: {why}");
+        }
+    }
+    if delegated_vm_checked {
         return Ok(());
     }
     anyhow::bail!(
@@ -1082,6 +1097,47 @@ pub(crate) fn cli_working_copy_mode(mode: &str) -> &str {
     }
 }
 
+/// Whether `session` gets a Git worktree of its own. Of the working copy modes
+/// only this one always gives another folder: a copy that AgentHarborFS makes by
+/// interposition has the path of its source, and this server, which stands outside
+/// that view, would write into the source.
+pub(crate) fn works_in_its_own_git_worktree(session: &Session) -> bool {
+    cli_working_copy_mode(&session.workspace.snapshot_provider) == "worktree"
+}
+
+/// The folder that an agent is started in, where the files of its session's
+/// Extensions go too.
+struct LaunchFolder<'a> {
+    folder: &'a Path,
+    /// The folders that aren't the session's own: the one that its record names
+    /// before this launch, and its task's.
+    not_its_own: [Option<&'a str>; 2],
+}
+
+impl LaunchFolder<'_> {
+    /// Whether the folder is a Git worktree that was made for this launch. The
+    /// session's mode alone doesn't say so: its worktree may never have been made.
+    fn is_a_git_worktree_of_its_own(&self) -> bool {
+        let Ok(folder) = std::fs::canonicalize(self.folder) else {
+            return false;
+        };
+        let linked = std::fs::read_to_string(folder.join(".git")).is_ok_and(|text| {
+            text.strip_prefix("gitdir:")
+                .and_then(|entry| Path::new(entry.trim()).parent())
+                .is_some_and(|entries| entries.ends_with("worktrees"))
+        });
+        linked
+            && self
+                .not_its_own
+                .iter()
+                .flatten()
+                .all(|other| match std::fs::canonicalize(other) {
+                    Ok(other) => other != folder,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                })
+    }
+}
+
 fn is_agy_acp_launch_command(command: Option<&AcpLaunchCommand>) -> bool {
     let Some(command) = command else {
         return false;
@@ -1205,6 +1261,12 @@ fn session_requests_no_sandbox(session: &Session) -> bool {
         == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE)
 }
 
+/// Whether a task's `sandbox` names the local profile itself. Without a name
+/// the launcher takes the profile that its own configuration selects.
+pub(crate) fn names_the_local_sandbox(config: &ah_rest_api_contract::SandboxConfig) -> bool {
+    config.profile.as_deref() == Some("local")
+}
+
 /// The `ah.sandbox_type` of a session launched on this host: the host's
 /// local sandbox unless the session asked for none, `unrestricted` then
 /// (`specs/OpenTelemetry-Observability-Export.md`, the session context
@@ -1225,13 +1287,30 @@ fn session_sandbox_type(session: &Session) -> &'static str {
 /// nothing, so the launcher resolves its default (`local`); a request naming
 /// `disabled` is `--no-sandbox` alone, since nothing else in it can apply to
 /// an unsandboxed launch.
-fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
+///
+/// # Errors
+///
+/// The session's sandbox names a profile the server does not support
+/// (`handlers::tasks::sandbox_profile_problem`), or hides or overlays a place
+/// its launch would not apply (`handlers::tasks::path_lists_problem`). A stored
+/// sandbox can be older than those rules, and a forked or a spawned session is
+/// given a copy of one.
+fn sandbox_extra_cli_args_for_session(session: &Session) -> anyhow::Result<Vec<String>> {
     if session_requests_no_sandbox(session) {
-        return vec!["--no-sandbox".to_string()];
+        return Ok(vec!["--no-sandbox".to_string()]);
     }
     let Some(ref sandbox_config) = session.sandbox else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    if let Some(why) = crate::handlers::tasks::sandbox_profile_problem(Some(sandbox_config)) {
+        anyhow::bail!("refusing to launch session {}: {why}", session.id);
+    }
+    if let Some(why) = crate::handlers::tasks::path_lists_problem(
+        Some(sandbox_config),
+        std::slice::from_ref(&session.agent),
+    ) {
+        anyhow::bail!("refusing to launch session {}: {why}", session.id);
+    }
 
     let mut args = if uses_launcher_sandbox_semantics(session) {
         vec!["__enable_sandbox".to_string()]
@@ -1242,21 +1321,22 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
         sandbox_config,
     ));
     args.extend(sandbox_posture_cli_args(session, sandbox_config));
-    args
+    Ok(args)
 }
 
 /// The sandbox posture a session's task asked for, as launcher flags: the
+/// local profile, if the task names it (`--sandbox-profile local`, which the
+/// launcher takes over its configuration's and its environment's), the
 /// mode (`--sandbox-mode static`), each `rw-paths` entry (`--mount-rw`), a
 /// read-only workspace (`--read-only-workspace`), each `blacklist-paths` entry
-/// (`--blacklist`) and each `ro-paths` entry (`--mount-ro`).
+/// (`--blacklist`), each `overlay-paths` entry (`--overlay`) and each `ro-paths`
+/// entry (`--mount-ro`).
 ///
-/// `ah agent start` and the direct launchers (`ah claude`, …) accept them;
-/// `ah acp client` does not, so an ACP session gets none, as before (the
-/// server refuses `read-only-workspace`, `blacklist-paths` and `ro-paths` for
-/// one at task creation, `handlers::tasks::validate_sandbox_posture`). Before these were emitted a
-/// task's `mode` and `rw-paths` were stored on the session and never reached
-/// the sandbox, so every launcher session ran in the dynamic posture whatever
-/// the task said (`specs/REST-Service/API.md` documents both keys).
+/// `ah agent start` and the direct launchers (`ah claude`, …) are given them.
+/// An agent over ACP (`ah acp client`) is given none; what is refused for one
+/// is in `handlers::tasks::validate_sandbox_posture` for `POST /tasks` and in
+/// `session_sandbox_over_acp` for `POST /sessions`. The keys are documented in
+/// `specs/REST-Service/API.md`.
 fn sandbox_posture_cli_args(
     session: &Session,
     config: &ah_rest_api_contract::SandboxConfig,
@@ -1265,6 +1345,10 @@ fn sandbox_posture_cli_args(
         return Vec::new();
     }
     let mut args = Vec::new();
+    if names_the_local_sandbox(config) {
+        args.push("--sandbox-profile".to_string());
+        args.push("local".to_string());
+    }
     if config.mode == Some(ah_rest_api_contract::SandboxMode::Static) {
         args.push("--sandbox-mode".to_string());
         args.push("static".to_string());
@@ -1284,6 +1368,10 @@ fn sandbox_posture_cli_args(
         args.push("--blacklist".to_string());
         args.push(path.clone());
     }
+    for path in &config.overlay_paths {
+        args.push("--overlay".to_string());
+        args.push(path.clone());
+    }
     for path in &config.ro_paths {
         args.push("--mount-ro".to_string());
         args.push(path.clone());
@@ -1291,11 +1379,10 @@ fn sandbox_posture_cli_args(
     args
 }
 
-/// Whether a session's agent is launched as `ah acp client`, whose flag
-/// surface has no sandbox posture.
-fn session_launches_through_acp(session: &Session) -> bool {
-    session.agent.acp_stdio_launch_command.is_some()
-        || session.agent.agent.software == AgentSoftware::Acp
+/// Whether a session's agent is launched as `ah acp client`, which is given
+/// no sandbox posture ([`sandbox_posture_cli_args`]).
+pub(crate) fn session_launches_through_acp(session: &Session) -> bool {
+    crate::handlers::tasks::launches_through_acp(&session.agent)
 }
 
 /// The launcher flag that carries a session's tool allow-list
@@ -2952,6 +3039,11 @@ pub struct TaskExecutor {
     /// there every session runs on its organization's executor, and this one
     /// claims nothing — the defence in depth behind per-path placement.
     local_execution_allowed: bool,
+    /// Why this executor starts no session at all, when the deployment serves
+    /// several people and its administrator has not allowed their tasks here
+    /// ([`crate::hosted_placement::other_peoples_tasks_refusal`]); `None` when
+    /// it may.
+    other_peoples_tasks_refusal: Option<String>,
     /// How this executor runs durable operations' EXECUTION sessions — pinned
     /// scripts and registered workflow commands (`crate::operation_execution`):
     /// the command registry, the execution lease and this executor's identity
@@ -3567,6 +3659,7 @@ impl TaskExecutor {
             // the real platform HTTP client via `with_entitlement_source`.
             entitlement_source: Arc::new(ah_extensions::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
+            other_peoples_tasks_refusal: None,
             execution_settings: crate::operation_execution::ExecutionSettings::new(
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
@@ -3832,6 +3925,14 @@ impl TaskExecutor {
         self
     }
 
+    /// Refuse every session this executor would start, with `refusal`, or
+    /// none (`None`). A deployment that serves several people builds its
+    /// executor with [`crate::hosted_placement::other_peoples_tasks_refusal`].
+    pub fn with_other_peoples_tasks_refusal(mut self, refusal: Option<String>) -> Self {
+        self.other_peoples_tasks_refusal = refusal;
+        self
+    }
+
     /// The SQLite file this server keeps its sessions in, when it is one —
     /// see the `session_database_path` field.
     pub fn with_session_database(mut self, path: Option<PathBuf>) -> Self {
@@ -3840,8 +3941,16 @@ impl TaskExecutor {
     }
 
     /// Refuse to start (or resume) a session on this server when the
-    /// deployment runs sessions only on organizations' executors.
+    /// deployment serves several people without its administrator's setting,
+    /// or runs sessions only on organizations' executors. Every start of this
+    /// executor passes here: a created, scheduled or forked session through
+    /// [`Self::start_task`], a resumed one through [`Self::reserve_resumed_task`]
+    /// and [`Self::launch_resumed_task`]. The orchestrated engines, which the
+    /// task handler starts itself, are refused there with the same decision.
     fn ensure_local_execution_allowed(&self, session_id: &str) -> anyhow::Result<()> {
+        if let Some(refusal) = &self.other_peoples_tasks_refusal {
+            anyhow::bail!("{refusal}; session '{session_id}' is not started");
+        }
         if self.local_execution_allowed {
             return Ok(());
         }
@@ -4096,6 +4205,7 @@ impl TaskExecutor {
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
+            other_peoples_tasks_refusal: self.other_peoples_tasks_refusal.clone(),
             execution_settings: self.execution_settings.clone(),
             session_database_path: self.session_database_path.clone(),
             campaign_telemetry: Arc::clone(&self.campaign_telemetry),
@@ -4437,6 +4547,10 @@ impl TaskExecutor {
                 resuming.remove(&reserved_session_id);
             }
         });
+        // Before the recipe copies the session's workspace.
+        if let Some(stored) = self.session_store.get_session(session_id).await? {
+            self.refuse_session_leaving_repositories_out(&stored.session).await?;
+        }
         // A launch that has finished stays listed until the once-a-second
         // sweep (`cleanup_completed_tasks`) joins and removes it, while the
         // session already reads its end. A follow-up's resume waits for that
@@ -5186,6 +5300,9 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // Before anything of the session runs again.
+        self.refuse_session_leaving_repositories_out(&session.session).await?;
+
         // A supervised session this daemon launched or adopted resumes by
         // undoing the mechanism its pause used (thawing its session cgroup,
         // or `SIGCONT` to its process tree), and is `running` only once the
@@ -5364,7 +5481,7 @@ impl TaskExecutor {
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
         // `--no-sandbox` baseline and ran on the host.
-        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session);
+        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session)?;
         extra_cli_args.extend(envelope.args);
         extra_cli_args.extend(allowed_tools_cli_args(&session.session));
         extra_cli_args.extend(account_choice_cli_args(&session.session).with_context(|| {
@@ -5392,13 +5509,29 @@ impl TaskExecutor {
         // launch wrote does not survive a park (`cleanup_session_socket`) or a
         // server restart. A request that cannot be read, or Extensions that can
         // no longer be resolved or materialized, refuse the relaunch.
+        let plan = launch_context.plan.as_ref();
+        let asked_about = self
+            .refuse_third_party_extensions(
+                session_id,
+                &session,
+                &task_config,
+                plan,
+                Some(LaunchFolder {
+                    folder: &launch_config.workspace_path,
+                    not_its_own: [
+                        Some(session.session.workspace.mount_path.as_str()),
+                        launch_context.task_workspace.as_deref(),
+                    ],
+                }),
+            )
+            .await?;
         let mut handed_off_connectors = Vec::new();
         if let Some(extensions_request) = stored_task_extensions_request(&session, session_id)? {
             let (mcp_config, handed_off) = self
                 .consume_task_extras(
                     session_id,
                     &session,
-                    None,
+                    Some(&launch_config.workspace_path),
                     &task_config,
                     &extensions_request,
                 )
@@ -5506,6 +5639,15 @@ impl TaskExecutor {
                 .with_context(|| {
                     format!("refusing to relaunch session {session_id}: its prompt snapshot")
                 })?;
+            self.refuse_third_party_prompt(
+                session_id,
+                &session,
+                &task_config,
+                plan,
+                &snapshot,
+                asked_about.as_ref(),
+            )
+            .await?;
             let path = crate::session_prompt::write_snapshot_file(
                 &rest_child_socket_dir(session_id),
                 &snapshot,
@@ -6135,7 +6277,7 @@ impl TaskExecutor {
     }
 
     /// Process queued tasks by transitioning them to provisioning and starting execution
-    async fn process_queued_tasks(&self) -> Result<()> {
+    pub(crate) async fn process_queued_tasks(&self) -> Result<()> {
         let running_count = self.running_tasks.read().await.len();
 
         if running_count >= self.max_concurrent_tasks {
@@ -6170,6 +6312,22 @@ impl TaskExecutor {
                     internal_session.session.status = SessionStatus::Failed;
                     let _ = self.session_store.update_session(&session.id, &internal_session).await;
 
+                    // The person whose task it is reads why it never started,
+                    // before the status that ends it.
+                    if let Some(refusal) = &self.other_peoples_tasks_refusal {
+                        let _ = self
+                            .session_store
+                            .add_session_event(
+                                &session.id,
+                                SessionEvent::log(
+                                    SessionLogLevel::Error,
+                                    refusal.clone(),
+                                    None,
+                                    chrono::Utc::now().timestamp_millis() as u64,
+                                ),
+                            )
+                            .await;
+                    }
                     // Send status event so clients know the task failed
                     let _ = self
                         .session_store
@@ -6439,16 +6597,22 @@ impl TaskExecutor {
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         from_named_view: bool,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
     ) -> Result<Option<crate::extensions_consume::ServerLaunchRoute>> {
+        // Before provisioning: the configuration of the workspace the task
+        // names, which provisioning copies or uses in place. Third-party
+        // Extensions are asked about here for the routes that hand the session
+        // off while it is provisioned; the launch asks again over the workspace
+        // it got.
+        let task = self.gather_task_config(session_id, internal_session).await?;
+        self.refuse_third_party_extensions(session_id, internal_session, &task, plan, None)
+            .await?;
         let Ok(Some(request)) = stored_task_extensions_request(internal_session, session_id) else {
             // No request, or an unreadable one (consumption refuses that).
             return Ok(None);
         };
         let route = self.connector_check_route(&internal_session.session, from_named_view).await;
         let scope = self.extras_config_scope(session_id, internal_session).await;
-        // Before provisioning: the configuration of the workspace the task
-        // names, which provisioning copies or uses in place.
-        let task = self.gather_task_config(session_id, internal_session).await?;
         crate::extensions_consume::refuse_unlaunchable_task_connector_set(
             &self.db,
             &scope,
@@ -6547,6 +6711,79 @@ impl TaskExecutor {
         })
     }
 
+    /// Refuse to launch a session whose task, or a session it comes from, has a
+    /// third-party Extension ([`crate::third_party_extensions`]). Asked by a
+    /// first launch and by a relaunch, before anything is materialized. Of a
+    /// session that comes from another it returns the names of its requests, for
+    /// [`Self::refuse_third_party_prompt`]. `starts_in` is `None` while the folder
+    /// isn't made yet; it is asked again with the folder before a file is written.
+    async fn refuse_third_party_extensions(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+        task: &crate::task_config::TaskConfigInputs,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
+        starts_in: Option<LaunchFolder<'_>>,
+    ) -> Result<Option<std::collections::BTreeSet<String>>> {
+        use crate::third_party_extensions::{
+            Configuration, network_is_off, origins, stored_requests,
+        };
+
+        let session = &internal_session.session;
+        let refusing = || format!("refusing to launch session {session_id}");
+        let tenant = tenant_context_for_launch(session)?;
+        let record = DbSessionStore::for_database(self.db.as_ref(), &tenant).get(session_id).await;
+        // As in `task_launch_context`: the cache knows the task before the row
+        // is written.
+        let task_id = match record.with_context(refusing)?.and_then(|record| record.task_id) {
+            Some(task_id) => Some(task_id),
+            None => self.session_store.cached_task_binding(session_id).await,
+        };
+        let origins = origins(session);
+        let comes_from_another = !origins.is_empty();
+        let requests = stored_requests(&self.db, &tenant, task_id, origins)
+            .await
+            .with_context(refusing)?;
+        Configuration {
+            db: &self.db,
+            scope: &self.extras_config_scope(session_id, internal_session).await,
+            task: Some(task),
+            entitlement: &self.entitlement_source,
+            network_is_off: network_is_off(session, plan)
+                && starts_in.is_none_or(|folder| folder.is_a_git_worktree_of_its_own()),
+        }
+        .refuse_launch(internal_session.extensions_request.as_ref(), &requests)
+        .await
+        .with_context(refusing)
+        .map(|asked_about| comes_from_another.then_some(asked_about))
+    }
+
+    /// Refuse to launch a session whose role adds a third-party Extension to its
+    /// `prompt`. Those of the task's own set are the launcher's to limit.
+    async fn refuse_third_party_prompt(
+        &self,
+        session_id: &str,
+        internal_session: &crate::models::InternalSession,
+        task: &crate::task_config::TaskConfigInputs,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
+        prompt: &ah_prompt_assembly::PromptSnapshot,
+        asked_about: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<()> {
+        crate::third_party_extensions::Configuration {
+            db: &self.db,
+            scope: &self.extras_config_scope(session_id, internal_session).await,
+            task: Some(task),
+            entitlement: &self.entitlement_source,
+            network_is_off: crate::third_party_extensions::network_is_off(
+                &internal_session.session,
+                plan,
+            ),
+        }
+        .refuse_prompt(prompt, false, asked_about)
+        .await
+        .with_context(|| format!("refusing to launch session {session_id}"))
+    }
+
     /// EX13/EX14: consume a session's structured `ExtensionsRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
     /// ([`crate::extensions_consume::consume_task_extras`]).
@@ -6636,21 +6873,31 @@ impl TaskExecutor {
         }
     }
 
-    /// Read what `session`'s task contributes to its launch: the plan its
-    /// stored launch envelope renders (`tasks.sub_session_launch`, read on
-    /// every launch so it survives a daemon restart) and the task workspace.
-    ///
-    /// Every failure is a refusal to launch, never "no envelope": a session
-    /// that should run sandboxed must not start unsandboxed because a read
-    /// failed.
-    ///
-    /// A launch asks through [`Self::context_for_launch`].
-    async fn task_launch_context(&self, session: &Session) -> Result<TaskLaunchContext> {
-        let tenant = tenant_context_for_launch(session)?;
-        let record = DbSessionStore::for_database(self.db.as_ref(), &tenant)
+    /// The task `session` belongs to and the execution contract it launches
+    /// under: its own (a sub-session's, an operation's) or its task's. A
+    /// failed read is an error, never "no contract".
+    async fn launch_contract(
+        &self,
+        session: &Session,
+        tenant: &TenantContext,
+    ) -> Result<(Option<String>, Option<crate::admission::AdmittedContract>)> {
+        let record = DbSessionStore::for_database(self.db.as_ref(), tenant)
             .get(&session.id)
             .await
             .with_context(|| format!("read session {}'s task", session.id))?;
+        // A stored session is launched, resumed or relaunched only with every
+        // limit of its task (`crate::task_limits`).
+        if let Some(record) = record.as_ref() {
+            Box::pin(crate::task_limits::refuse_work_without_the_tasks_limits(
+                self.admission_database(),
+                self.db.as_ref(),
+                tenant,
+                record.task_id.as_deref(),
+                crate::task_limits::Entry::Stored("this session", record),
+            ))
+            .await
+            .map_err(anyhow::Error::new)?;
+        }
         // The durable row is the authority once it exists. Until it does, the
         // store's cache binding is: a session is published to the cache — from
         // which `process_queued_tasks` claims it — BEFORE its row is written
@@ -6663,14 +6910,6 @@ impl TaskExecutor {
             Some(task_id) => Some(task_id),
             None => self.session_store.cached_task_binding(&session.id).await,
         };
-
-        // The execution contract the session launches under — its own (a
-        // sub-session's, an operation's) or its task's — and a re-check of
-        // the grants it was admitted with against what holds NOW
-        // (`specs/Execution-Profiles.md` § "Admission"). A grant revoked while
-        // the session waited refuses the launch: the persisted contract is a
-        // record of what was admitted, never a grant of its own. A session
-        // admitted before contracts existed has none and launches as before.
         let org_id = tenant.org_id().as_ref().to_string();
         let contract = crate::admission::contract_for_launch(
             self.admission_database(),
@@ -6680,6 +6919,71 @@ impl TaskExecutor {
         )
         .await
         .map_err(anyhow::Error::msg)?;
+        Ok((task_id, contract))
+    }
+
+    /// Refuse to let `session` run again when it lacks a limit
+    /// (`crate::task_limits`) or leaves repositories of its starting point out
+    /// ([`crate::admission::refuse_leaving_repositories_out`]). One without a
+    /// task and without a contract is judged by the sessions it descends from.
+    async fn refuse_session_leaving_repositories_out(&self, session: &Session) -> Result<()> {
+        let tenant = tenant_context_for_launch(session)?;
+        let refused = |reason: String| {
+            anyhow::Error::new(SessionControlRefused {
+                session_id: session.id.clone(),
+                verb: "resumed",
+                reason,
+            })
+        };
+        // A limit refuses before anything was started: the caller hears it as a
+        // refusal, and puts the session's status back.
+        let (task_id, contract) =
+            Box::pin(self.launch_contract(session, &tenant)).await.map_err(|error| {
+                match error.downcast::<crate::error::ServerError>() {
+                    Ok(crate::error::ServerError::BadRequest(reason)) => refused(reason),
+                    Ok(error) => anyhow::Error::new(error),
+                    Err(error) => error,
+                }
+            })?;
+        if task_id.is_some() || contract.is_some() {
+            return crate::admission::refuse_leaving_repositories_out(contract.as_ref())
+                .map_err(|error| refused(error.to_string()));
+        }
+        Box::pin(crate::admission::refuse_source_leaving_repositories_out(
+            self.admission_database(),
+            &tenant,
+            &session.id,
+        ))
+        .await
+        .map_err(|error| match error {
+            crate::error::ServerError::AdmissionRefused { .. } => refused(error.to_string()),
+            error => anyhow::Error::new(error),
+        })
+    }
+
+    /// Read what `session`'s task contributes to its launch: the plan its
+    /// stored launch envelope renders (`tasks.sub_session_launch`, read on
+    /// every launch so it survives a daemon restart) and the task workspace.
+    ///
+    /// Every failure is a refusal to launch, never "no envelope": a session
+    /// that should run sandboxed must not start unsandboxed because a read
+    /// failed.
+    ///
+    /// A launch asks through [`Self::context_for_launch`].
+    async fn task_launch_context(&self, session: &Session) -> Result<TaskLaunchContext> {
+        let tenant = tenant_context_for_launch(session)?;
+        // The execution contract the session launches under — its own (a
+        // sub-session's, an operation's) or its task's — and a re-check of
+        // the grants it was admitted with against what holds NOW
+        // (`specs/Execution-Profiles.md` § "Admission"). A grant revoked while
+        // the session waited refuses the launch: the persisted contract is a
+        // record of what was admitted, never a grant of its own. A session
+        // admitted before contracts existed has none and launches as before.
+        let org_id = tenant.org_id().as_ref().to_string();
+        let (task_id, contract) = self.launch_contract(session, &tenant).await?;
+        // Every launch of a session comes through here, its first one and
+        // each relaunch.
+        crate::admission::refuse_leaving_repositories_out(contract.as_ref())?;
         if let Some(contract) = &contract {
             let refusals =
                 crate::admission::reauthorize(self.admission_database(), &org_id, contract).await;
@@ -7421,7 +7725,12 @@ impl TaskExecutor {
         let from_named_view =
             launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
         let checked_route = match self
-            .refuse_unlaunchable_connector_set(session_id, &internal_session, from_named_view)
+            .refuse_unlaunchable_connector_set(
+                session_id,
+                &internal_session,
+                from_named_view,
+                launch_context.plan.as_ref(),
+            )
             .await
         {
             Ok(route) => route,
@@ -7527,6 +7836,7 @@ impl TaskExecutor {
         // top of it (`provision_workspace`'s `from_named_view`).
         let from_named_view =
             launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
+        let folder_before = internal_session.session.workspace.mount_path.clone();
         let (provisioned_workspace, provisioned_cleanup) = match self
             .provision_workspace_on_checked_route(
                 &mut internal_session.session,
@@ -7576,6 +7886,19 @@ impl TaskExecutor {
                     internal_session.session.task.labels.extend(
                         crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
                     );
+                }
+                // Without a provisioning event the session's record says why.
+                if !needs_async_provisioning {
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            session_id,
+                            SessionEvent::error(
+                                e.to_string(),
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
                 }
                 self.fail_task_start_after_workspace_error(
                     session_id,
@@ -7673,9 +7996,29 @@ impl TaskExecutor {
         };
         let stored_extras = stored_task_extensions_request(&internal_session, session_id);
         let task_extensions_request = stored_extras.as_ref().ok().cloned().flatten();
-        let consumed = match (&stored_extras, task_extensions_request.as_ref()) {
-            (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
-            (Ok(_), Some(extensions_request)) => Some(
+        let asked = self
+            .refuse_third_party_extensions(
+                session_id,
+                &internal_session,
+                &task_config,
+                launch_context.plan.as_ref(),
+                Some(LaunchFolder {
+                    folder: Path::new(&internal_session.session.workspace.mount_path),
+                    not_its_own: [
+                        Some(folder_before.as_str()),
+                        launch_context.task_workspace.as_deref(),
+                    ],
+                }),
+            )
+            .await;
+        let (asked_about, refused) = match asked {
+            Ok(asked_about) => (asked_about, None),
+            Err(error) => (None, Some(error)),
+        };
+        let consumed = match (refused, &stored_extras, task_extensions_request.as_ref()) {
+            (Some(refused), _, _) => Some(Err(refused)),
+            (None, Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
+            (None, Ok(_), Some(extensions_request)) => Some(
                 self.consume_task_extras(
                     session_id,
                     &internal_session,
@@ -7685,7 +8028,7 @@ impl TaskExecutor {
                 )
                 .await,
             ),
-            (Ok(_), None) => None,
+            (None, Ok(_), None) => None,
         };
         let mut extension_mcp_config: Option<PathBuf> = None;
         let mut handed_off_connectors: Vec<PathBuf> = Vec::new();
@@ -7731,7 +8074,7 @@ impl TaskExecutor {
         // unresolved option — refuses the launch like a refused Extension set:
         // a session whose instructions were silently dropped would look
         // configured and not be.
-        let prompt_snapshot = match crate::session_prompt::session_prompt_snapshot(
+        let assembled = crate::session_prompt::session_prompt_snapshot(
             &self.db,
             session_id,
             &internal_session.session,
@@ -7739,8 +8082,22 @@ impl TaskExecutor {
             task_extensions_request.as_ref(),
             &self.entitlement_source,
         )
-        .await
-        {
+        .await;
+        let assembled = match assembled {
+            Ok(Some(prompt)) => self
+                .refuse_third_party_prompt(
+                    session_id,
+                    &internal_session,
+                    &task_config,
+                    launch_context.plan.as_ref(),
+                    &prompt,
+                    asked_about.as_ref(),
+                )
+                .await
+                .map(|()| Some(prompt)),
+            other => other,
+        };
+        let prompt_snapshot = match assembled {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let error = error.context(format!(
@@ -7883,7 +8240,7 @@ impl TaskExecutor {
         // resolver picks its default (`local`) for a task with no `sandbox`;
         // a task naming `sandbox.profile = "disabled"` gets `--no-sandbox`
         // (`sandbox_extra_cli_args_for_session`).
-        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
+        let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session)?;
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         extra_cli_args.extend(account_choice_cli_args(&internal_session.session)?);
         // The Extension MCP servers the agent takes through its launch
@@ -9509,8 +9866,7 @@ impl TaskExecutor {
                     refuse_unchecked_delegated_vm_launch(
                         launcher.as_ref(),
                         delegated_vm_checked,
-                        &session.id,
-                        &session.runtime.runtime_type,
+                        session,
                         *artifact_kind,
                         &provider_ref.provider,
                         selected_starting_point_id,
@@ -9694,8 +10050,7 @@ impl TaskExecutor {
                 refuse_unchecked_delegated_vm_launch(
                     launcher.as_ref(),
                     delegated_vm_checked,
-                    &session.id,
-                    &session.runtime.runtime_type,
+                    session,
                     *clean_artifact_kind,
                     &clean_provider_ref.provider,
                     selected_clean_starting_point_id,
@@ -10052,6 +10407,7 @@ impl TaskExecutor {
         cmd.args(ah_core::branch_ops::sandbox_arg(
             !session_requests_no_sandbox(session),
         ));
+        cmd.arg(ah_core::branch_ops::FOR_LAUNCH_OPTION);
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.
@@ -10070,6 +10426,9 @@ impl TaskExecutor {
                 stderr.trim()
             ));
         }
+        for notice in ah_core::branch_ops::launch_notices(&output.stderr) {
+            warn!(session_id = %session.id, "{notice}");
+        }
 
         // Parse JSON output using the shared WorkspacePrepareOutput type
         let stdout = String::from_utf8(output.stdout)
@@ -10087,6 +10446,22 @@ impl TaskExecutor {
             workspace_output.working_copy,
             workspace_output.provider
         );
+        for skipped in &workspace_output.skipped_hooks {
+            warn!(session_id = %session.id, "{skipped}");
+            // Best effort: the note is for whoever reads the session.
+            let _ = self
+                .session_store
+                .add_session_event(
+                    &session.id,
+                    SessionEvent::log(
+                        SessionLogLevel::Warn,
+                        skipped.clone(),
+                        None,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
 
         // A sub-session that asked for a workspace of its own reads where it is
         // — and how to release it — off its own record, before the agent starts.
@@ -14510,7 +14885,7 @@ fn is_sub_session_for_preparation(
     contract.is_narrowed_from_parent() || !session.parent_session_ids.is_empty()
 }
 
-fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
+pub(crate) fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.org_id.as_deref() {
         Some(org_id) => Ok(TenantContext::new(
             TenantId::new(org_id)

@@ -4413,7 +4413,8 @@ export type DiagnosticCode =
   | 'reported-accounts-not-held'
   | 'named-starting-point-conflicts-with-starting-point'
   | 'session-history-undetermined'
-  | 'named-starting-point-sub-sessions-unsupported';
+  | 'named-starting-point-sub-sessions-unsupported'
+  | 'named-starting-point-leaves-repositories-out';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {

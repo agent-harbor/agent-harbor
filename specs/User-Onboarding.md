@@ -1018,9 +1018,9 @@ multiplexer = "zellij"
 │  Select one or more agents to use with Agent Harbor.│
 │  Credentials synced from your vault are ready.       │
 │                                                      │
-│  ❯ ☑ Claude Code (v1.0) ✓ synced from vault          │
+│  ❯ ☑ Claude Code ✓ synced from vault                 │
 │    ☑ Codex ✓ synced from vault                       │
-│    ☐ Copilot (v1.2.3) ✓ authenticated (local)        │
+│    ☐ Copilot ✓ authenticated (local)                 │
 │    ☐ Gemini ✗ not authenticated [i: import / a: auth]│
 │                                                      │
 │  ↑/↓ navigate  Space toggle  Enter confirm           │
@@ -1040,7 +1040,7 @@ multiplexer = "zellij"
 - **System credential available (`CredentialSource::SystemImportable`):** `" • local credentials found (press i to import)"` in Cyan/Yellow
 - **Not authenticated (`CredentialSource::None`):** `" ✗ not authenticated (press a to authenticate)"` suffix in Yellow, not selectable until authenticated
 - **Not installed:** Gray text with `"(not installed)"` suffix, not selectable
-- **Version:** Displayed in DarkGray when available
+- **Version:** Not shown. `detect_agents()` looks for each agent's executable and starts none of them (proposed, approval pending)
 
 **Smart-Skip Behavior for Already-Synced Credentials:**
 

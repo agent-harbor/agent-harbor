@@ -18,8 +18,10 @@
 //! worktree's `ah`), each repository's build output carrying a per-run
 //! marker. Every session is launched with `POST /api/v1/tasks` naming the
 //! starting point (`executionProfile.namedStartingPoint`); admission computes
-//! the contraction and the executor's dispatch prepares the session's view
-//! through `Preparer::start_session`. The agent is `mock-agent`, held at
+//! the contraction, refuses one that leaves a repository out (such a session
+//! is not started in this release), and the executor's
+//! dispatch prepares an admitted session's view through
+//! `Preparer::start_session`. The agent is `mock-agent`, held at
 //! start until the test has inspected the session.
 //!
 //! The accounts a launch is decided from are the server's (NSP-AREQ12): the
@@ -998,16 +1000,16 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// NSP5 `e2e_nsp5_open_source_only_agent_gets_contracted_view`: an agent
-/// restricted to open-source repositories is admitted on the contracted
-/// view; the session reads no proprietary byte (artifacts included) and
-/// builds a remaining repository; the contract records the exclusion.
-///
-/// Vacuity guard: the session builds `alpha` (its output marker is
-/// written), and the same scan of an unrestricted session's full view finds
-/// the proprietary markers.
+/// restricted to open-source repositories is not started on a view that
+/// leaves the proprietary one out: such a session is not started in this
+/// release, so the launch is refused and nothing is prepared.
 ///
 /// Negative control: the unrestricted agent is admitted on the full
-/// selection (an empty contraction).
+/// selection (an empty contraction), builds `alpha` in its view, and the
+/// content scan finds the proprietary markers there.
+///
+/// Falsifying mutation: removing the refusal from admission
+/// (`named_starting_point_contraction`).
 #[test]
 fn e2e_nsp5_open_source_only_agent_gets_contracted_view() {
     let mut env = Env::new("e2e_nsp5_open_source_only_agent_gets_contracted_view", &[]);
@@ -1019,74 +1021,15 @@ fn e2e_nsp5_open_source_only_agent_gets_contracted_view() {
         let setup = setup(&mut env, &preparer).await;
         let server = &setup.server;
 
-        // --- The restricted agent: admitted on the contracted view. ---
-        let session = post_task(server, &launch(restricted(), json!({})))
-            .await
-            .unwrap_or_else(|refusal| panic!("the restricted agent is refused: {refusal:?}"));
-        let contract = session_contract(server, &session).await;
-        env.log.line(format!(
-            "contract: {}",
-            serde_json::to_string_pretty(&contract).unwrap()
-        ));
-        let record = published_view(&env, server, &session).await;
-        env.log.line(format!("view: {record:?}"));
-        // The session works in the view.
-        let (_, body) = send(
-            reqwest::Method::GET,
-            &server.api(&format!("/sessions/{session}")),
-            None,
+        // --- The restricted agent: refused, and nothing is prepared. ---
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &launch(restricted(), json!({})),
+            "the restricted agent",
         )
         .await;
-        env.log.line(format!("session: {body}"));
-
-        // The session builds a remaining repository.
-        let built = run_in_session(
-            &record,
-            "cd alpha && rm -rf target && sh build.sh && cat target/out.txt",
-        )
-        .await;
-        let [_, alpha_output] = env.markers("alpha");
-        assert!(built.contains(&alpha_output), "alpha was built: {built}");
-
-        let hits = scan(&env, &record, &setup.publication).await;
-        env.log.line(format!("contracted scan: {hits:?}"));
-        for marker in env.markers(PROPRIETARY) {
-            assert!(
-                !found(&hits, &marker),
-                "the proprietary marker {marker} is readable in {:?}",
-                hits.get(&marker)
-            );
-        }
-        for repo in ["alpha", "beta"] {
-            for marker in env.markers(repo) {
-                assert!(
-                    found(&hits, &marker),
-                    "{marker} of {repo} is in the session"
-                );
-            }
-        }
-        // The contract records the exclusion (checked after the content
-        // scan, so admitting on the full view fails the scan first).
-        assert_eq!(record.parked, vec![PROPRIETARY.to_string()]);
-        let contraction = contract.contract.contraction.as_deref().expect("a contraction record");
-        assert_eq!(contraction.starting_point, NAME);
-        assert_eq!(
-            contraction.removed_repositories,
-            vec![PROPRIETARY.to_string()]
-        );
-        assert_eq!(contraction.remaining_repositories, vec!["alpha", "beta"]);
-        assert_eq!(
-            contraction.removed_artifacts,
-            vec![setup.publication.member_artifacts[PROPRIETARY].clone()]
-        );
-        assert!(
-            contraction.removal_reasons[PROPRIETARY].contains("acp:oss-only"),
-            "{contraction:?}"
-        );
-        assert!(contraction.reason.as_deref().is_some_and(|r| r.contains(PROPRIETARY)));
-        let policy = contract.contract.llm_policy.as_ref().expect("the policy was resolved");
-        assert_eq!(policy.governed_repositories, vec!["alpha", "beta"]);
-        assert_eq!(policy.associated_account.as_deref(), Some("oss-only"));
+        assert_nothing_prepared(&env);
 
         // --- Negative control and vacuity guard: the unrestricted agent. ---
         let full = post_task(server, &launch(unrestricted(), json!({})))
@@ -1107,7 +1050,15 @@ fn e2e_nsp5_open_source_only_agent_gets_contracted_view() {
             assert!(found(&full_hits, &marker), "the full view holds {marker}");
         }
 
-        finish(&mut env, server, &[&session, &full]).await;
+        let built = run_in_session(
+            &full_record,
+            "cd alpha && rm -rf target && sh build.sh && cat target/out.txt",
+        )
+        .await;
+        let [_, alpha_output] = env.markers("alpha");
+        assert!(built.contains(&alpha_output), "alpha was built: {built}");
+
+        finish(&mut env, server, &[&full]).await;
     });
 }
 
@@ -1199,31 +1150,25 @@ fn e2e_nsp5_explicit_refusal_is_available() {
         assert_eq!(offered.remaining_repositories, vec!["alpha", "beta"]);
         assert!(offered.removal_reasons.contains_key(PROPRIETARY));
 
-        // Negative control: accepting the offer admits the session.
-        let session = post_task(
+        // Negative control: accepting the offer is not refused as declined.
+        refused_for_leaving_out(
+            &mut env,
             server,
             &launch(restricted(), json!({ "contraction": "accept" })),
+            "the accepted offer",
         )
-        .await
-        .unwrap_or_else(|refusal| panic!("accepting the offer is refused: {refusal:?}"));
-        let contract = session_contract(server, &session).await;
-        assert_eq!(
-            contract.contract.contraction.as_deref().expect("record").removed_repositories,
-            offered.removed_repositories
-        );
-        published_view(&env, server, &session).await;
-        finish(&mut env, server, &[&session]).await;
+        .await;
     });
 }
 
 /// NSP5 `e2e_nsp5_history_rule_on_contracted_views`: a fork of a session
 /// that read the proprietary repository is refused on the contracted view
-/// by RAR3's history rule; a fork of a session that never saw it, and a
-/// fresh session, are admitted.
+/// by RAR3's history rule; that rule does not refuse a fork of a session that
+/// never saw it.
 ///
 /// Vacuity guard: the first session is asserted to have read a file of the
 /// proprietary repository. Negative control: the fork of the session that
-/// never saw it is admitted.
+/// never saw it is refused only for what its session would leave out.
 #[test]
 fn e2e_nsp5_history_rule_on_contracted_views() {
     let mut env = Env::new("e2e_nsp5_history_rule_on_contracted_views", &[]);
@@ -1249,11 +1194,10 @@ fn e2e_nsp5_history_rule_on_contracted_views() {
             session_contract(server, &seen).await.contract.llm_policy.expect("policy");
         assert!(seen_policy.governed_repositories.contains(&PROPRIETARY.to_string()));
 
-        // A fresh restricted session: admitted on the contracted view.
-        let fresh = post_task(server, &launch(restricted(), json!({})))
+        // An ordinary session of the open repositories, which never saw it.
+        let fresh = post_task(server, &plain("open", None))
             .await
-            .unwrap_or_else(|refusal| panic!("a fresh session is refused: {refusal:?}"));
-        published_view(&env, server, &fresh).await;
+            .unwrap_or_else(|refusal| panic!("a fresh ordinary session is refused: {refusal:?}"));
 
         // The fork of the session that saw gamma: refused.
         let (status, body) = post_task(
@@ -1276,32 +1220,28 @@ fn e2e_nsp5_history_rule_on_contracted_views() {
             "{body}"
         );
 
-        // Negative control: the fork of the session that never saw it.
-        let fork = post_task(
+        // Negative control: the history rule does not refuse the fork of the
+        // session that never saw it.
+        refused_for_leaving_out(
+            &mut env,
             server,
             &launch(restricted(), json!({ "inheritsFromSession": fresh })),
+            "the fork of a clean session",
         )
-        .await
-        .unwrap_or_else(|refusal| panic!("the fork of a clean session is refused: {refusal:?}"));
-        let fork_contract = session_contract(server, &fork).await;
-        assert_eq!(
-            fork_contract.contract.llm_policy.expect("policy").governed_repositories,
-            vec!["alpha", "beta"]
-        );
-        published_view(&env, server, &fork).await;
-        finish(&mut env, server, &[&seen, &fresh, &fork]).await;
+        .await;
+        finish(&mut env, server, &[&seen, &fresh]).await;
     });
 }
 
 /// NSP5 `e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui`: the
 /// contraction record appears in the REST session representation (the
 /// session's admitted contract), the CLI (`ah session contract`, the
-/// worktree's `ah`) and the TUI session view's renderer, with the same
-/// removed repositories and reasons. The WebUI's rendering of the same record
-/// is the Playwright test `nsp5_contraction` (it renders this record's
-/// shape from the same REST route).
+/// worktree's `ah`) and the TUI session view's renderer, which also shows an
+/// offered contraction's removed repositories and reasons. The WebUI's
+/// rendering of the same record is the Playwright test `nsp5_contraction` (it
+/// renders this record's shape from the same REST route).
 ///
-/// Vacuity guard: each surface lists at least one removed repository.
+/// Vacuity guard: the offered record holds a removed repository.
 #[test]
 fn e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui() {
     let mut env = Env::new("e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui", &[]);
@@ -1312,16 +1252,15 @@ fn e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui() {
         let _release = ReleaseAll(&preparer);
         let setup = setup(&mut env, &preparer).await;
         let server = &setup.server;
-        let session = post_task(server, &launch(restricted(), json!({})))
+        let session = post_task(server, &launch(unrestricted(), json!({})))
             .await
-            .unwrap_or_else(|refusal| panic!("the restricted agent is refused: {refusal:?}"));
+            .unwrap_or_else(|refusal| panic!("the unrestricted agent is refused: {refusal:?}"));
 
         // REST.
         let contract = session_contract(server, &session).await;
         let record = contract.contract.contraction.as_deref().expect("record").clone();
-        assert_eq!(record.removed_repositories, vec![PROPRIETARY.to_string()]);
-        let reason = record.removal_reasons[PROPRIETARY].clone();
-        let expected = format!("removed {PROPRIETARY}: {reason}");
+        assert!(record.removed_repositories.is_empty(), "{record:?}");
+        let expected = "full selection: nothing removed";
 
         // CLI: the worktree's own `ah`.
         let output = Command::new(&env.ah)
@@ -1341,13 +1280,38 @@ fn e2e_nsp5_contraction_is_visible_in_cli_rest_and_ui() {
             "{cli} {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(cli.contains(&expected), "the CLI shows {expected:?}: {cli}");
-        assert!(cli.contains("remaining alpha, beta"), "{cli}");
+        assert!(cli.contains(expected), "the CLI shows {expected:?}: {cli}");
+        assert!(cli.contains("remaining alpha, beta, gamma"), "{cli}");
 
-        // TUI: the session view's renderer over the record the TUI fetches.
+        // TUI: the session view's renderer over the record the TUI fetches,
+        // and over the record of a contraction, which only an offer carries
+        // while a session that leaves a repository out is refused.
         let tui = ah_tui::view_model::session_contraction::contraction_lines(&record).join("\n");
         env.log.line(format!("tui: {tui}"));
-        assert!(tui.contains(&expected), "the TUI shows {expected:?}: {tui}");
+        assert!(tui.contains(expected), "the TUI shows {expected:?}: {tui}");
+        let (status, body) = post_task(
+            server,
+            &launch(restricted(), json!({ "contraction": "decline" })),
+        )
+        .await
+        .map(|session| panic!("a declined contraction was admitted as {session}"))
+        .unwrap_err();
+        let declined = refused_with(status, &body, "contraction-declined");
+        let offered: ah_rest_api_contract::ContractContraction = serde_json::from_str(
+            declined["message"]
+                .as_str()
+                .and_then(|message| message.split_once("offer: "))
+                .expect("the offer is in the refusal")
+                .1,
+        )
+        .expect("the offer is a contraction record");
+        let removed = format!(
+            "removed {PROPRIETARY}: {}",
+            offered.removal_reasons[PROPRIETARY]
+        );
+        let tui = ah_tui::view_model::session_contraction::contraction_lines(&offered).join("\n");
+        env.log.line(format!("tui of the offer: {tui}"));
+        assert!(tui.contains(&removed), "the TUI shows {removed:?}: {tui}");
 
         published_view(&env, server, &session).await;
         finish(&mut env, server, &[&session]).await;
@@ -1380,32 +1344,40 @@ fn assert_nothing_prepared(env: &Env) {
     assert!(instances.is_empty(), "{instances:?}");
 }
 
-/// The proprietary repository is unreadable in `record`'s view and the open
-/// ones are readable (the marker scan), and the view parks it.
-async fn assert_contracted_view(
+/// The code of a refusal of what a session would leave out.
+const LEAVES_REPOSITORIES_OUT: &str = "named-starting-point-leaves-repositories-out";
+
+/// `request`, which the agent is admissible on without the proprietary
+/// repository only, is refused for what its session would leave out, naming
+/// the repository, and for nothing else: every other rule of admission let
+/// it through.
+async fn refused_for_leaving_out(
     env: &mut Env,
-    record: &InstanceRecord,
-    publication: &Publication,
+    server: &RunningServer,
+    request: &Value,
     what: &str,
 ) {
-    let hits = scan(env, record, publication).await;
-    env.log.line(format!("{what} scan: {hits:?}"));
-    for marker in env.markers(PROPRIETARY) {
-        assert!(
-            !found(&hits, &marker),
-            "{what}: the proprietary marker {marker} is readable in {:?}",
-            hits.get(&marker)
-        );
-    }
-    for repo in ["alpha", "beta"] {
-        for marker in env.markers(repo) {
-            assert!(
-                found(&hits, &marker),
-                "{what}: {marker} of {repo} is in the session"
-            );
-        }
-    }
-    assert_eq!(record.parked, vec![PROPRIETARY.to_string()], "{what}");
+    let (status, body) = post_task(server, request)
+        .await
+        .map(|session| {
+            panic!("{what}: a session leaving {PROPRIETARY} out was admitted: {session}")
+        })
+        .unwrap_err();
+    env.log.line(format!("{what}: {status} {body}"));
+    let diagnostic = refused_with(status, &body, LEAVES_REPOSITORIES_OUT);
+    assert_eq!(
+        diagnostic["field"], "executionProfile.namedStartingPoint",
+        "{what}: {body}"
+    );
+    assert!(
+        diagnostic["message"].as_str().unwrap_or_default().contains(PROPRIETARY),
+        "{what}: the refusal names the repository: {body}"
+    );
+    assert_eq!(
+        body["diagnostics"].as_array().map(Vec::len),
+        Some(1),
+        "{what}: refused for another reason as well: {body}"
+    );
 }
 
 /// NSP-AREQ12 `e2e_nsp5_hosted_launch_without_accounts_is_refused`: the
@@ -1415,8 +1387,8 @@ async fn assert_contracted_view(
 /// label, and nothing is prepared.
 ///
 /// Negative control: once the registry holds the restricted account, the
-/// same launch (reporting nothing) is admitted on the contracted view, which
-/// the marker scan confirms.
+/// same launch (reporting nothing) is decided from it, and refused only for
+/// what its session would leave out.
 #[test]
 fn e2e_nsp5_hosted_launch_without_accounts_is_refused() {
     let mut env = Env::new("e2e_nsp5_hosted_launch_without_accounts_is_refused", &[]);
@@ -1450,26 +1422,22 @@ fn e2e_nsp5_hosted_launch_without_accounts_is_refused() {
 
         // Negative control: the registry now holds the restricted account.
         env.hold_accounts(&["oss-only"]).await;
-        let session = post_task(server, &launch(Value::Null, json!({})))
-            .await
-            .unwrap_or_else(|refusal| panic!("a server-determined launch is refused: {refusal:?}"));
-        let contract = session_contract(server, &session).await;
-        let contraction = contract.contract.contraction.as_deref().expect("a contraction record");
-        assert_eq!(
-            contraction.removed_repositories,
-            vec![PROPRIETARY.to_string()]
-        );
-        let record = published_view(&env, server, &session).await;
-        assert_contracted_view(&mut env, &record, &setup.publication, "server-determined").await;
-        finish(&mut env, server, &[&session]).await;
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &launch(Value::Null, json!({})),
+            "server-determined",
+        )
+        .await;
     });
 }
 
 /// NSP-AREQ12 `e2e_nsp5_misreported_accounts_cannot_widen_the_view`: the
 /// server holds only the restricted account, and the caller reports the
 /// permissive `company` (with the `anthropic` provider) beside it, and a
-/// permissive provider for the restricted one. The launch is admitted on the
-/// contracted view (the marker scan finds no proprietary byte); a launch
+/// permissive provider for the restricted one. The launch is not decided on the
+/// full selection: it is refused for the proprietary repository its session
+/// would leave out; a launch
 /// reporting only the account the server does not hold is refused
 /// (`reported-accounts-not-held`).
 ///
@@ -1490,19 +1458,13 @@ fn e2e_nsp5_misreported_accounts_cannot_widen_the_view() {
             { "agent": "acp", "name": "company", "provider": "anthropic" },
             { "agent": "acp", "name": "oss-only", "provider": "anthropic" },
         ]);
-        let session = post_task(server, &launch(misreported, json!({})))
-            .await
-            .unwrap_or_else(|refusal| panic!("the misreporting launch is refused: {refusal:?}"));
-        let record = published_view(&env, server, &session).await;
-        assert_contracted_view(&mut env, &record, &setup.publication, "misreported").await;
-        let contract = session_contract(server, &session).await;
-        let contraction = contract.contract.contraction.as_deref().expect("a contraction record");
-        assert_eq!(
-            contraction.removed_repositories,
-            vec![PROPRIETARY.to_string()]
-        );
-        let policy = contract.contract.llm_policy.as_ref().expect("the policy was resolved");
-        assert_eq!(policy.associated_account.as_deref(), Some("oss-only"));
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &launch(misreported, json!({})),
+            "misreported",
+        )
+        .await;
 
         // Only an account the server does not hold: refused.
         let (status, body) = post_task(server, &launch(unrestricted(), json!({})))
@@ -1523,7 +1485,7 @@ fn e2e_nsp5_misreported_accounts_cannot_widen_the_view() {
         for marker in env.markers(PROPRIETARY) {
             assert!(found(&full_hits, &marker), "the full view holds {marker}");
         }
-        finish(&mut env, server, &[&session, &full]).await;
+        finish(&mut env, server, &[&full]).await;
     });
 }
 
@@ -1535,8 +1497,7 @@ fn e2e_nsp5_misreported_accounts_cannot_widen_the_view() {
 ///
 /// Vacuity guard: the parent is asserted to have read a file of the
 /// proprietary repository. Negative control: a fork of a session that never
-/// saw it is admitted, governed by the open repositories only, and works in a
-/// contracted view of its own (marker scan), not in its parent's workspace.
+/// saw it is refused only for what its session would leave out.
 #[test]
 fn e2e_nsp5_hidden_fork_keeps_its_history() {
     let mut env = Env::new("e2e_nsp5_hidden_fork_keeps_its_history", &[]);
@@ -1557,10 +1518,9 @@ fn e2e_nsp5_hidden_fork_keeps_its_history() {
             read.contains(&env.source_marker(PROPRIETARY)),
             "it read gamma: {read}"
         );
-        let fresh = post_task(server, &launch(restricted(), json!({})))
+        let fresh = post_task(server, &plain("open", None))
             .await
-            .unwrap_or_else(|refusal| panic!("a fresh session is refused: {refusal:?}"));
-        published_view(&env, server, &fresh).await;
+            .unwrap_or_else(|refusal| panic!("a fresh ordinary session is refused: {refusal:?}"));
 
         let fork_of = |parent: &str| {
             let mut request = launch(restricted(), json!({}));
@@ -1578,20 +1538,16 @@ fn e2e_nsp5_hidden_fork_keeps_its_history() {
             "{body}"
         );
 
-        // Negative control: the fork of the session that never saw it.
-        let fork = post_task(server, &fork_of(&fresh)).await.unwrap_or_else(|refusal| {
-            panic!("the fork of a clean session is refused: {refusal:?}")
-        });
-        let fork_contract = session_contract(server, &fork).await;
-        assert_eq!(
-            fork_contract.contract.llm_policy.expect("policy").governed_repositories,
-            vec!["alpha", "beta"]
-        );
-        // The fork works in a view prepared from its own contraction record,
-        // not in its parent's workspace.
-        let fork_record = published_view(&env, server, &fork).await;
-        assert_contracted_view(&mut env, &fork_record, &setup.publication, "fork").await;
-        finish(&mut env, server, &[&seen, &fresh, &fork]).await;
+        // Negative control: the history rule does not refuse the fork of the
+        // session that never saw it.
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &fork_of(&fresh),
+            "the hidden fork of a clean session",
+        )
+        .await;
+        finish(&mut env, server, &[&seen, &fresh]).await;
     });
 }
 
@@ -1664,7 +1620,7 @@ fn under(mut request: Value, parent: &str) -> Value {
 /// and nothing is prepared.
 ///
 /// Negative control: the same launch without the other starting point is
-/// admitted on the contracted view (marker scan).
+/// refused only for what its session would leave out.
 #[test]
 fn e2e_nsp5_named_launch_with_another_starting_point_is_refused() {
     let mut env = Env::new(
@@ -1714,23 +1670,23 @@ fn e2e_nsp5_named_launch_with_another_starting_point_is_refused() {
         assert_nothing_prepared(&env);
 
         // Negative control: the same launch without the other starting point.
-        let session = post_task(server, &launch(restricted(), json!({})))
-            .await
-            .unwrap_or_else(|refusal| panic!("the plain named launch is refused: {refusal:?}"));
-        let record = published_view(&env, server, &session).await;
-        assert_contracted_view(&mut env, &record, &setup.publication, "named").await;
-        finish(&mut env, server, &[&session]).await;
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &launch(restricted(), json!({})),
+            "the plain named launch",
+        )
+        .await;
     });
 }
 
 /// NSP-AREQ12 `e2e_nsp5_named_launch_with_a_repository_works_in_its_view`: a
 /// launch from the named starting point whose request also names a
 /// repository (`repo.url`) that has a recorded starting point is admitted,
-/// and its session works in its contracted view: the executor runs no
-/// starting-point selection on top of the view, so the recorded starting
-/// point is not selected (the session reports no `startingPointSelection`)
-/// and the session completes in the view, where the marker scan finds no
-/// proprietary byte.
+/// and its session works in its view: the executor runs no starting-point
+/// selection on top of the view, so the recorded starting point is not
+/// selected (the session reports no `startingPointSelection`) and the session
+/// completes in the view.
 ///
 /// Vacuity guard: the recorded starting point is one the automatic
 /// selection picks for that repository (a `clean-build` record of it, the
@@ -1751,13 +1707,13 @@ fn e2e_nsp5_named_launch_with_a_repository_works_in_its_view() {
         let server = &setup.server;
         record_starting_point(server).await;
 
-        let mut request = launch(restricted(), json!({}));
+        let mut request = launch(unrestricted(), json!({}));
         request["repo"] = json!({ "mode": "git", "url": RECORDED_REPOSITORY });
         let session = post_task(server, &request)
             .await
             .unwrap_or_else(|refusal| panic!("the named launch with repo.url: {refusal:?}"));
         let record = published_view(&env, server, &session).await;
-        assert_contracted_view(&mut env, &record, &setup.publication, "repo.url").await;
+        assert!(record.parked.is_empty(), "{record:?}");
         finish(&mut env, server, &[&session]).await;
         let (status, body) = send(
             reqwest::Method::GET,
@@ -1790,8 +1746,7 @@ fn e2e_nsp5_named_launch_with_a_repository_works_in_its_view() {
 /// Vacuity guard: S1 is asserted to have read a file of the proprietary
 /// repository, and S2's contract is asserted not to hold it (one level of
 /// lineage would admit S3). Negative control: the same chain from a session
-/// that never saw it is admitted, governed by the open repositories, in a
-/// contracted view (marker scan).
+/// that never saw it is refused only for what its session would leave out.
 #[test]
 fn e2e_nsp5_grandparent_history_is_inherited() {
     let mut env = Env::new("e2e_nsp5_grandparent_history_is_inherited", &[]);
@@ -1839,24 +1794,20 @@ fn e2e_nsp5_grandparent_history_is_inherited() {
         );
 
         // Negative control: the same chain from a session that never saw it.
-        let f1 = post_task(server, &launch(restricted(), json!({})))
+        let f1 = post_task(server, &plain("open", None))
             .await
-            .unwrap_or_else(|refusal| panic!("a fresh session is refused: {refusal:?}"));
-        published_view(&env, server, &f1).await;
+            .unwrap_or_else(|refusal| panic!("a fresh ordinary session is refused: {refusal:?}"));
         let f2 = post_task(server, &plain("open", Some(&f1)))
             .await
             .unwrap_or_else(|refusal| panic!("the ordinary child is refused: {refusal:?}"));
-        let f3 = post_task(server, &under(launch(restricted(), json!({})), &f2))
-            .await
-            .unwrap_or_else(|refusal| panic!("the clean grandchild is refused: {refusal:?}"));
-        let f3_contract = session_contract(server, &f3).await;
-        assert_eq!(
-            f3_contract.contract.llm_policy.expect("policy").governed_repositories,
-            vec!["alpha", "beta"]
-        );
-        let f3_record = published_view(&env, server, &f3).await;
-        assert_contracted_view(&mut env, &f3_record, &setup.publication, "grandchild").await;
-        finish(&mut env, server, &[&s1, &s2, &f1, &f2, &f3]).await;
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &under(launch(restricted(), json!({})), &f2),
+            "the clean grandchild",
+        )
+        .await;
+        finish(&mut env, server, &[&s1, &s2, &f1, &f2]).await;
     });
 }
 
@@ -1871,8 +1822,8 @@ fn e2e_nsp5_grandparent_history_is_inherited() {
 ///
 /// Vacuity guard: U's contract is asserted to record no policy, contraction
 /// or closure. Negative control: a launch recorded under an ordinary task
-/// whose lineage is all determinable (K' under a fresh named session) is
-/// admitted on the contracted view.
+/// whose lineage is all determinable (K' under a fresh ordinary session) is
+/// refused only for what its session would leave out.
 #[test]
 fn e2e_nsp5_undetermined_ancestor_history_is_refused() {
     let mut env = Env::new("e2e_nsp5_undetermined_ancestor_history_is_refused", &[]);
@@ -1917,19 +1868,20 @@ fn e2e_nsp5_undetermined_ancestor_history_is_refused() {
         assert_nothing_prepared(&env);
 
         // Negative control: a determinable lineage.
-        let fresh = post_task(server, &launch(restricted(), json!({})))
+        let fresh = post_task(server, &plain("open", None))
             .await
-            .unwrap_or_else(|refusal| panic!("a fresh session is refused: {refusal:?}"));
-        published_view(&env, server, &fresh).await;
+            .unwrap_or_else(|refusal| panic!("a fresh ordinary session is refused: {refusal:?}"));
         let known = post_task(server, &plain("open", Some(&fresh)))
             .await
             .unwrap_or_else(|refusal| panic!("the ordinary child is refused: {refusal:?}"));
-        let admitted = post_task(server, &under(launch(restricted(), json!({})), &known))
-            .await
-            .unwrap_or_else(|refusal| panic!("a determinable lineage is refused: {refusal:?}"));
-        let record = published_view(&env, server, &admitted).await;
-        assert_contracted_view(&mut env, &record, &setup.publication, "determinable").await;
-        finish(&mut env, server, &[&u, &k, &fresh, &known, &admitted]).await;
+        refused_for_leaving_out(
+            &mut env,
+            server,
+            &under(launch(restricted(), json!({})), &known),
+            "a determinable lineage",
+        )
+        .await;
+        finish(&mut env, server, &[&u, &k, &fresh, &known]).await;
     });
 }
 
@@ -2036,7 +1988,7 @@ const SUB_SESSIONS_UNSUPPORTED: &str = "named-starting-point-sub-sessions-unsupp
 /// session (`parentSessionId`) is admitted, but an SDK sub-session of it is
 /// refused, because its ancestry reaches the named session.
 ///
-/// Vacuity guard: the named session's contract records the contraction and
+/// Vacuity guard: the named session's contract records its (empty) contraction and
 /// its view is published (the session is running), and the plain
 /// intermediate's own contract records none.
 ///
@@ -2059,17 +2011,13 @@ fn e2e_nsp5_sub_session_under_named_session_is_refused() {
         let server = &setup.server;
         let launch_dir = env.dir().join("launch");
 
-        // The named session, running in its contracted view.
-        let (task, named) = post_task_ids(server, &launch(restricted(), json!({}))).await;
+        // The named session, running in its view of the full selection.
+        let (task, named) = post_task_ids(server, &launch(unrestricted(), json!({}))).await;
         let contract = session_contract(server, &named).await;
-        assert_eq!(
-            contract
-                .contract
-                .contraction
-                .as_deref()
-                .expect("a contraction")
-                .removed_repositories,
-            vec![PROPRIETARY.to_string()]
+        let contraction = contract.contract.contraction.as_deref().expect("a contraction");
+        assert!(
+            contraction.removed_repositories.is_empty(),
+            "{contraction:?}"
         );
         published_view(&env, server, &named).await;
         let before = tree(&launch_dir);

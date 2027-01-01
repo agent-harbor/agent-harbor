@@ -1342,7 +1342,8 @@ fn e2e_config_explain_security_reports_branch_hooks() {
     );
 }
 
-/// With a session sandbox active, an untrusted repo-scope post-create is confined
+/// In a process that is in an agent's sandbox already, an untrusted repo-scope
+/// post-create is not skipped. It is confined
 /// by `sandbox-exec` to the branch `exec_path`: an in-branch write succeeds while
 /// an escape write to the (sibling) source workspace is denied. macOS only.
 #[cfg(target_os = "macos")]
@@ -1395,6 +1396,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1") // consent so the hook runs
         .env("AH_SANDBOX_MODE", "local") // activate session-sandbox confinement
+        .env("AH_AGENT_SANDBOX", "1") // what every sandbox launcher sets
         .current_dir(&repo_path)
         .reliable_output()
         .expect("run confined post-create");

@@ -662,6 +662,8 @@ async fn run() -> Result<()> {
         Err(error) => return Err(error),
     };
 
+    ah_cli::shield_refusal::note_the_config_flag(&config_result);
+
     // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
     // flag) is one of the two opt-ins to continuous snapshots; launches and
     // `ah agent fs snapshot` read it from here. Not the merged value: the flags
@@ -677,6 +679,13 @@ async fn run() -> Result<()> {
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
         ),
+    );
+
+    // The files this process read its settings from, `--config` included: a
+    // server reads them again before an operation of a sandboxed task starts
+    // (`ah_rest_server::operation_execution::hub_key_file_setting`).
+    ah_rest_server::operation_execution::hub_key_file_setting::note_server_config_paths(
+        &config_result.paths,
     );
 
     // Resolve the effective static-syscall-interception method (CLI > env >
@@ -1165,6 +1174,7 @@ async fn run() -> Result<()> {
                 // below is built from them, so they are applied first. (The
                 // recorder applies them again: idempotent.)
                 ah_tui::runner_adopt::apply(&mut args)?;
+                ah_cli::shield_refusal::refuse_a_recorded_agent(&args.command)?;
                 // A runner that adopted a detached launch's session is the
                 // runner that ends it, so it settles the launch (the report,
                 // `session.finished`, the row) when its agent ends, and owns

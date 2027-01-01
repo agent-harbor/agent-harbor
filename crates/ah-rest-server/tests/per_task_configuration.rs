@@ -119,7 +119,8 @@ fn workspace(
 
 /// Write an Extension `name` whose skill interpolates a `greeting` option
 /// (default `hello`), so the option a task's configuration sets is
-/// observable in what the daemon materializes.
+/// observable in what the daemon materializes. It is recorded as signed by a
+/// known publisher: a server starts no task with another.
 fn write_option_extra(root: &Path, name: &str) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -136,6 +137,16 @@ fn write_option_extra(root: &Path, name: &str) {
         dir.join("SKILL.md"),
         format!("---\nname: {name}\n---\n# {name}\n\ngreeting = ${{options.greeting}}\n"),
     )
+    .unwrap();
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)
     .unwrap();
 }
 

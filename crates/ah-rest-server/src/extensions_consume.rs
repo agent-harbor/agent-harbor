@@ -160,7 +160,7 @@ pub struct ConsumedExtensions {
 /// the session's team and workspace layers when it has them
 /// ([`crate::config::DbLayerSelectors::for_session`]), so an Extension a DB
 /// workspace value enables reaches that workspace's sessions and no other's.
-async fn merged_config_for_session(
+pub(crate) async fn merged_config_for_session(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
     task: Option<&crate::task_config::TaskConfigInputs>,
@@ -219,7 +219,7 @@ fn role_selection(request: &RoleExtensionsRequest) -> RoleSelection {
 }
 
 /// Every role's selection on a task request, by role.
-fn role_selections(request: &ExtensionsRequest) -> BTreeMap<String, RoleSelection> {
+pub(crate) fn role_selections(request: &ExtensionsRequest) -> BTreeMap<String, RoleSelection> {
     request
         .roles
         .iter()
@@ -870,7 +870,7 @@ pub(crate) struct ResolvedSessionSet {
 /// Resolve the session's set: merge its configuration, run the shared EX12
 /// resolver with the entitlement clamp pre-resolved off the async worker,
 /// refuse a refused paid Extension, and run the final enablement step.
-async fn resolve_session_set(
+pub(crate) async fn resolve_session_set(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
     task: Option<&crate::task_config::TaskConfigInputs>,

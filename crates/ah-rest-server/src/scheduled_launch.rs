@@ -447,6 +447,100 @@ fn launch_dispatch_error(error: ServerError) -> DispatchError {
 mod tests {
     use super::*;
 
+    /// On a server for several people, without its administrator's setting,
+    /// a scheduled fire of a `manager-harness` task, which the task handler
+    /// starts itself, is rejected with the refusal, naming the setting. (A
+    /// native scheduled task is a queued session the executor refuses when it
+    /// would start it, as every queued session.)
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_scheduled_task_on_a_server_for_several_people_is_refused() {
+        use ah_domain_types::scheduled_task::{
+            ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec,
+            ScheduleTrigger, ScheduledTaskStatus,
+        };
+        use chrono::Utc;
+        let mut state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        let payload = serde_json::json!({
+            "prompt": "a scheduled orchestrated task",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "agents": [{
+                "type": "claude",
+                "version": "latest",
+                "count": 1,
+                "settings": { "model": "sonnet" },
+            }],
+            "output": { "format": "text", "flavor": "native" },
+            "taskExecutor": { "engine": "manager-harness" },
+        });
+        let task = ScheduledTask {
+            id: "stk-several-people".into(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.into(),
+            name: "several people".into(),
+            description: None,
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            schedule: ScheduleSpec {
+                trigger: ScheduleTrigger::Cron {
+                    expression: "@daily".into(),
+                },
+                timezone: "UTC".into(),
+                jitter_secs: 0,
+                natural_language_hint: None,
+            },
+            target: ScheduledTaskSpec::Task {
+                task_payload_json: payload,
+            },
+            concurrency_policy: ConcurrencyPolicy::Forbid,
+            misfire_policy: MisfirePolicy::RunOnce,
+            history_retention: HistoryRetention::default(),
+            next_fire_at: None,
+            last_fire_at: None,
+            last_run_state: None,
+            consecutive_failure_count: 0,
+            timeout_secs: None,
+            notify_on_failure: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
+        };
+        let run = ScheduledTaskRun {
+            id: "run-several-people".into(),
+            scheduled_task_id: "stk-several-people".into(),
+            org_id: ah_local_db::DEFAULT_TENANT_ID.into(),
+            fire_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            state: RunState::Pending,
+            target_session_id: None,
+            target_task_id: None,
+            error: None,
+            skipped_reason: None,
+            failure_reason: None,
+            metadata_json: None,
+            created_at: Utc::now(),
+        };
+        let refused = AdmittingFireDispatcher::new(state)
+            .dispatch(&task, &run)
+            .await
+            .err()
+            .map(|error| format!("{error:?}"))
+            .unwrap_or_default();
+        assert!(
+            refused.contains(crate::hosted_placement::RUN_TASKS_OF_OTHER_PEOPLE_KEY),
+            "a scheduled fire must be refused, naming the setting: {refused:?}"
+        );
+    }
+
     /// Both placement refusals record `NoMatchingExecutor` with what was
     /// unmet; other launch errors reject the fire. The single-user form is
     /// also driven end to end (`scheduler_defects_e2e.rs`,
@@ -483,5 +577,187 @@ mod tests {
         );
         let other = launch_dispatch_error(ServerError::TaskNotFound("task".into()));
         assert_eq!(other.failure_reason(), None, "{other:?}");
+    }
+
+    /// A schedule's stored task is judged when it fires, however old it is: one
+    /// that hides or overlays a place its launch would not apply is rejected
+    /// with the refusal that names the setting. Control: without the list the
+    /// fire is not rejected for it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fire_whose_launch_would_not_apply_a_path_list_is_rejected() {
+        use ah_domain_types::scheduled_task::{
+            ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec,
+            ScheduleTrigger, ScheduledTaskStatus,
+        };
+        let state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        let dispatcher = AdmittingFireDispatcher::new(state);
+        let now = chrono::Utc::now();
+        for key in ["blacklist-paths", "overlay-paths", ""] {
+            let mut sandbox = serde_json::json!({ "mode": "dynamic" });
+            if !key.is_empty() {
+                sandbox[key] = serde_json::json!(["/srv/place"]);
+            }
+            let payload = serde_json::json!({
+                "prompt": "a scheduled task",
+                "repo": { "mode": "none" },
+                "runtime": { "type": "local" },
+                "agents": [{
+                    "type": "claude",
+                    "version": "latest",
+                    "count": 1,
+                    "settings": { "model": "sonnet" },
+                }],
+                "output": { "format": "text", "flavor": "native" },
+                "sandbox": sandbox,
+            });
+            let task = ScheduledTask {
+                id: uuid::Uuid::now_v7().to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                name: format!("path-lists-{key}"),
+                description: None,
+                status: ScheduledTaskStatus::Enabled,
+                paused_until: None,
+                schedule: ScheduleSpec {
+                    trigger: ScheduleTrigger::Cron {
+                        expression: "0 * * * *".into(),
+                    },
+                    timezone: "UTC".into(),
+                    jitter_secs: 0,
+                    natural_language_hint: None,
+                },
+                target: ScheduledTaskSpec::Task {
+                    task_payload_json: payload.clone(),
+                },
+                concurrency_policy: ConcurrencyPolicy::Forbid,
+                misfire_policy: MisfirePolicy::RunOnce,
+                history_retention: HistoryRetention::default(),
+                next_fire_at: None,
+                last_fire_at: None,
+                last_run_state: None,
+                consecutive_failure_count: 0,
+                timeout_secs: None,
+                notify_on_failure: false,
+                created_at: now,
+                updated_at: now,
+                workspace_uid: None,
+                repository_id: None,
+                owner: None,
+                retired_at: None,
+            };
+            let run = ScheduledTaskRun {
+                id: uuid::Uuid::now_v7().to_string(),
+                scheduled_task_id: task.id.clone(),
+                org_id: task.org_id.clone(),
+                fire_at: now,
+                started_at: None,
+                ended_at: None,
+                state: RunState::Pending,
+                target_session_id: None,
+                target_task_id: None,
+                error: None,
+                skipped_reason: None,
+                failure_reason: None,
+                metadata_json: None,
+                created_at: now,
+            };
+            let fired = dispatcher.launch(&task, &run, &payload).await;
+            let rejected = matches!(&fired, Err(DispatchError::Rejected(why))
+                if why.contains(&format!("sandbox.{key} names \"/srv/place\"")));
+            assert_eq!(rejected, !key.is_empty(), "{key:?} fired: {fired:?}");
+        }
+    }
+
+    /// A schedule's stored task is judged when it fires, however old it is: one
+    /// that names a sandbox profile the server does not support is rejected with
+    /// the refusal that names it. Control: under `local` the fire is not
+    /// rejected for the profile.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_fire_under_an_unsupported_sandbox_profile_is_rejected() {
+        use ah_domain_types::scheduled_task::{
+            ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec,
+            ScheduleTrigger, ScheduledTaskStatus,
+        };
+        let state =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies")
+                .into_state();
+        let dispatcher = AdmittingFireDispatcher::new(state);
+        let now = chrono::Utc::now();
+        for (name, supported) in [("default-tight", false), ("local", true)] {
+            let payload = serde_json::json!({
+                "prompt": "a scheduled task",
+                "repo": { "mode": "none" },
+                "runtime": { "type": "local" },
+                "agents": [{
+                    "type": "claude",
+                    "version": "latest",
+                    "count": 1,
+                    "settings": { "model": "sonnet" },
+                }],
+                "output": { "format": "text", "flavor": "native" },
+                "sandbox": { "profile": name },
+            });
+            let task = ScheduledTask {
+                id: uuid::Uuid::now_v7().to_string(),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                name: format!("profile-{name}"),
+                description: None,
+                status: ScheduledTaskStatus::Enabled,
+                paused_until: None,
+                schedule: ScheduleSpec {
+                    trigger: ScheduleTrigger::Cron {
+                        expression: "0 * * * *".into(),
+                    },
+                    timezone: "UTC".into(),
+                    jitter_secs: 0,
+                    natural_language_hint: None,
+                },
+                target: ScheduledTaskSpec::Task {
+                    task_payload_json: payload.clone(),
+                },
+                concurrency_policy: ConcurrencyPolicy::Forbid,
+                misfire_policy: MisfirePolicy::RunOnce,
+                history_retention: HistoryRetention::default(),
+                next_fire_at: None,
+                last_fire_at: None,
+                last_run_state: None,
+                consecutive_failure_count: 0,
+                timeout_secs: None,
+                notify_on_failure: false,
+                created_at: now,
+                updated_at: now,
+                workspace_uid: None,
+                repository_id: None,
+                owner: None,
+                retired_at: None,
+            };
+            let run = ScheduledTaskRun {
+                id: uuid::Uuid::now_v7().to_string(),
+                scheduled_task_id: task.id.clone(),
+                org_id: task.org_id.clone(),
+                fire_at: now,
+                started_at: None,
+                ended_at: None,
+                state: RunState::Pending,
+                target_session_id: None,
+                target_task_id: None,
+                error: None,
+                skipped_reason: None,
+                failure_reason: None,
+                metadata_json: None,
+                created_at: now,
+            };
+            let fired = dispatcher.launch(&task, &run, &payload).await;
+            let rejected = matches!(&fired, Err(DispatchError::Rejected(why))
+                if why.contains(&format!("sandbox.profile {name:?} is not supported")));
+            assert_eq!(rejected, !supported, "the profile {name} fired: {fired:?}");
+        }
     }
 }

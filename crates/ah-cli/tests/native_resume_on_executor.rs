@@ -92,6 +92,7 @@ mod oss_hub_harness;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use ah_rest_api_contract::NATIVE_SESSION_RESUME_UNAVAILABLE;
 use anyhow::{Context, Result, ensure};
 use archived_session_fixture::{
     BlockingProxy, FIRST_MARKER, LAST_MARKER, MOCK_REPLY, NATIVE_SESSION, REQUIRE_REAL_CLAUDE_ENV,
@@ -183,6 +184,7 @@ fn requests_carrying(mock: &ScenarioMockLlm, probe: &str) -> Vec<Value> {
 /// FSA7b verification: a native session resumed in place on the enrolled
 /// executor whose store holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the route is not available in this release (Fleet-Session-Archive.md §5)"]
 async fn an_enrolled_executor_resumes_a_native_session_in_place() -> Result<()> {
     let test = "an_enrolled_executor_resumes_a_native_session_in_place";
     let Some(claude) = real_binary_or_skip("claude", REQUIRE_REAL_CLAUDE_ENV, test) else {
@@ -453,6 +455,7 @@ impl Drop for LiveOwner {
 /// and nothing is placed; an unknown id and a session a live process owns are
 /// refused by the executor, named, and no agent turn is taken for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the route is not available in this release (Fleet-Session-Archive.md §5)"]
 async fn refusals_name_the_native_session_and_run_nothing() -> Result<()> {
     let test = "refusals_name_the_native_session_and_run_nothing";
     let Some(claude) = real_binary_or_skip("claude", REQUIRE_REAL_CLAUDE_ENV, test) else {
@@ -812,6 +815,7 @@ impl Drop for LiveCodexOwner {
 /// history in the continuation's recording), and the same thread is refused
 /// while a real `codex` holds its writer lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the route is not available in this release (Fleet-Session-Archive.md §5)"]
 async fn an_enrolled_executor_resumes_a_codex_session_in_place() -> Result<()> {
     let test = "an_enrolled_executor_resumes_a_codex_session_in_place";
     let Some(codex) = real_binary_or_skip("codex", REQUIRE_REAL_CODEX_ENV, test) else {
@@ -976,10 +980,10 @@ async fn an_enrolled_executor_resumes_a_codex_session_in_place() -> Result<()> {
     Ok(())
 }
 
-/// The client refuses what a native resume cannot honour before asking the
-/// server: a malformed `--native`, no enrolled executor, and the flags of an
-/// archived resume that have no meaning in place. No server is needed: the
-/// refusal comes first.
+/// The client refuses `--native` before asking the server, whatever the other
+/// flags say: in place, a native session is not resumed in this release, and it
+/// says so in the server's words. What the argument parser refuses it still
+/// refuses first. No server is needed.
 #[test]
 fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
     let mut log = TestLog::create(SUITE, "client-refusals")?;
@@ -1001,19 +1005,19 @@ fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
     for (extra, needle) in [
         (
             vec!["--native", "claude-code", "--executor", "e"],
-            "<agent>:<native-session-id>",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec!["--native", "goose:11111111-2222-4333-8444-555555555555"],
-            "claude-code or codex",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec!["--native", "codex:../../etc/passwd", "--executor", "e"],
-            "not a native session id",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec!["--native", &native, "--non-interactive", "--message", "m"],
-            "--executor <executor>",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec![
@@ -1025,11 +1029,11 @@ fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
                 "--message",
                 "m",
             ],
-            "--executor <executor>",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec!["--native", &native, "--executor", "e", "--message", "m"],
-            "--non-interactive",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec![
@@ -1043,7 +1047,7 @@ fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
                 "--message",
                 "m",
             ],
-            "--cwd cannot be used with --native",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec![
@@ -1056,7 +1060,7 @@ fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
                 "--message",
                 "m",
             ],
-            "--no-launch cannot be used with --native",
+            NATIVE_SESSION_RESUME_UNAVAILABLE,
         ),
         (
             vec!["--native", &native, "--agent", "codex", "--executor", "e"],
@@ -1071,7 +1075,7 @@ fn the_client_refuses_what_an_in_place_resume_cannot_do() -> Result<()> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = world.ah("client", &args, &mut log)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure!(
+        assert!(
             !output.status.success() && stderr.contains(needle),
             "{extra:?} is refused saying {needle:?}: {stderr}; {}",
             log.context()

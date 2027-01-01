@@ -432,6 +432,21 @@ pub struct ConfigResult {
     pub builtin_defaults: Vec<(String, String)>,
 }
 
+impl ConfigResult {
+    /// This resolution with what came of its DB workspace layer. One that was
+    /// not read may hold a pin, so it binds like an unreadable file.
+    fn with_db_workspace(
+        mut self,
+        layer: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
+    ) -> Self {
+        if let Some(source) = layer.as_ref().and_then(|layer| layer.unread()) {
+            self.effective.bind(source);
+        }
+        self.db_workspace = layer;
+        self
+    }
+}
+
 /// The fragment label of the built-in defaults layer.
 const BUILTIN_DEFAULTS_FRAGMENT: &str = "built-in defaults (ah-lib)";
 
@@ -503,6 +518,10 @@ pub struct WorkspaceResolution {
     pub workspace: Workspace,
     /// Its configuration source, and the layer read from it.
     pub source: WorkspaceSource,
+    /// Whether this machine has an enrollment record of it that could not be
+    /// read or interpreted. The workspace file is untrusted then, without the
+    /// pins it has at its enrolled revision.
+    pub enrollment_unread: bool,
 }
 
 impl WorkspaceResolution {
@@ -516,17 +535,27 @@ impl WorkspaceResolution {
     pub fn resolve(start: &Path, enrolled: Option<&EnrolledSource>) -> Option<Self> {
         let workspace = ah_core::workspace::detect_workspace(start)?;
         let source = ah_core::workspace_source::resolve_workspace_source(&workspace, enrolled);
-        Some(Self { workspace, source })
+        Some(Self {
+            workspace,
+            source,
+            enrollment_unread: false,
+        })
     }
 
     /// Detect the workspace at `start` and resolve its configuration source
     /// against the workspace's enrollment record.
     pub fn detect(start: &Path) -> Option<Self> {
         let workspace = ah_core::workspace::detect_workspace(start)?;
-        let enrolled = enrollment_record(&workspace);
+        let record = enrollment_record(&workspace);
+        let enrollment_unread = record.is_err();
+        let enrolled = record.unwrap_or_default();
         let source =
             ah_core::workspace_source::resolve_workspace_source(&workspace, enrolled.as_ref());
-        Some(Self { workspace, source })
+        Some(Self {
+            workspace,
+            source,
+            enrollment_unread,
+        })
     }
 }
 
@@ -536,10 +565,10 @@ impl WorkspaceResolution {
 /// local enrollment record of the workspace's `.ah-workspace` identity
 /// ([`crate::workspace_enrollment::local_enrollment`]), written by
 /// `ah workspace enroll`/`register`/`unenroll` and never by anything inside the
-/// checkout. A workspace without a record — unenrolled, revoked, or one whose
-/// record cannot be read — gets `None`, and every workspace-file revision of it
-/// is untrusted.
-fn enrollment_record(workspace: &Workspace) -> Option<EnrolledSource> {
+/// checkout. A workspace without a record, or with a revoked one, gets `None`,
+/// and every workspace-file revision of it is untrusted. So is it where the
+/// record cannot be read or interpreted, which is an error here.
+fn enrollment_record(workspace: &Workspace) -> Result<Option<EnrolledSource>> {
     crate::workspace_enrollment::local_enrollment(workspace)
 }
 
@@ -799,7 +828,12 @@ fn resolve_task_layers(
         injected,
     )?;
     let workspace = match (task.workspace, task.source) {
-        (Some(workspace), Some(source)) => Some(WorkspaceResolution { workspace, source }),
+        (Some(workspace), Some(source)) => Some(WorkspaceResolution {
+            workspace,
+            source,
+            // The daemon read the record, and resolves no task without it.
+            enrollment_unread: false,
+        }),
         _ => None,
     };
     if let Some(resolution) = &workspace {
@@ -843,10 +877,7 @@ pub fn load_config_in_workspace(
         .as_ref()
         .is_some_and(|selection| !selection.injected.is_empty() || selection.workspace.is_some());
     if builtin.is_none() && !db_changes {
-        return Ok(ConfigResult {
-            db_workspace: selection.map(|selection| selection.layer),
-            ..first
-        });
+        return Ok(first.with_db_workspace(selection.map(|selection| selection.layer)));
     }
     let mut layers = injected.to_vec();
     let mut builtin_defaults = Vec::new();
@@ -863,10 +894,10 @@ pub fn load_config_in_workspace(
     };
     let second = resolve_layers(repo_path, cli_config, cli_overrides, &layers, workspace)?;
     Ok(ConfigResult {
-        db_workspace,
         builtin_defaults,
         ..second
-    })
+    }
+    .with_db_workspace(db_workspace))
 }
 
 /// One resolution of every layer: [`load_config_in_workspace`] without the DB
@@ -1002,7 +1033,32 @@ fn config_result_from_resolved(
     // The layers themselves, for the catalogs that merge named entries across
     // them (sandbox profiles, execution profiles), taken before `resolved` is
     // consumed.
-    let effective = resolved.sandbox_effective_config();
+    let mut effective = resolved.sandbox_effective_config();
+    // A workspace source that could not be read has no layer whose error the
+    // loader reports.
+    if let Some(source) = workspace
+        .as_ref()
+        .map(|resolution| &resolution.source)
+        .filter(|source| matches!(source.outcome, SourceOutcome::Failed(_)))
+    {
+        effective.bind(
+            ah_config_types::sandbox_profiles::BindingSource::Unreadable {
+                scope: config_core::Scope::WorkspaceFile.policy_tag().to_string(),
+                origin: format!("{} source, {}", source.kind, source.origin),
+            },
+        );
+    }
+    if let Some(resolution) = workspace.as_ref().filter(|resolution| resolution.enrollment_unread) {
+        effective.bind(
+            ah_config_types::sandbox_profiles::BindingSource::Unreadable {
+                scope: config_core::Scope::WorkspaceFile.policy_tag().to_string(),
+                origin: format!(
+                    "this machine's enrollment record of {}",
+                    resolution.workspace.id
+                ),
+            },
+        );
+    }
     Ok(ConfigResult {
         config,
         provenance: resolved.provenance,
@@ -1439,6 +1495,120 @@ mod tests {
             log_dir: Some("/tmp/ah-logs".to_string()),
             log_file: Some("agent-harbor-test.log".to_string()),
         }
+    }
+
+    /// A workspace's configuration file that does not parse counts as unread: at
+    /// the revision its enrollment accepted, at another one, and without an
+    /// enrollment.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_broken_workspace_file_counts_at_every_revision() {
+        use ah_config_types::sandbox_profiles::BindingSource;
+        use config_core::Scope;
+        use config_core::workspace_file::{
+            LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
+        };
+        use std::fs;
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _profile = crate::test_env::TestUserProfile::enter();
+        let root = tempfile::tempdir().expect("workspace root");
+        let file = root.path().join(WORKSPACE_FILE_PATH);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("create the folder");
+        fs::write(&file, "editor = [unterminated").expect("write the workspace file");
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=test-user",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "workspace file",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let resolve = |revision: Option<SourceRevision>| {
+            let enrolled = revision.map(|revision| EnrolledSource {
+                locator: SourceLocator {
+                    repository: ".".to_string(),
+                    path: WORKSPACE_FILE_PATH.to_string(),
+                },
+                revision,
+            });
+            WorkspaceResolution::resolve(root.path(), enrolled.as_ref())
+                .expect("the workspace is detected")
+        };
+        let counts = |revision: Option<SourceRevision>| {
+            let config = load_config_in_workspace(None, None, None, &[], Some(resolve(revision)))
+                .expect("a broken workspace file is no error");
+            config.effective.binding().iter().any(|source| {
+                matches!(source, BindingSource::Unreadable { scope, .. }
+                    if scope == Scope::WorkspaceFile.policy_tag())
+            })
+        };
+        let committed = match resolve(None).source.layer().map(|layer| &layer.loaded_revision) {
+            Some(LoadedRevision::Commit(revision)) => revision.clone(),
+            other => panic!("the workspace file is committed: {other:?}"),
+        };
+        let another = SourceRevision::parse(&"1".repeat(40)).expect("a commit id");
+        for (what, revision) in [
+            ("at its enrolled revision", Some(committed)),
+            ("at another revision", Some(another)),
+            ("without an enrollment", None),
+        ] {
+            assert!(counts(revision), "a broken workspace file counts {what}");
+        }
+    }
+
+    /// An enrollment record that is there and cannot be read counts, by itself:
+    /// the workspace file has lost the pins of its enrolled revision. A
+    /// workspace without a record is known to be unenrolled.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_an_enrollment_record_that_cannot_be_read_counts() {
+        use ah_config_types::sandbox_profiles::BindingSource;
+        use std::fs;
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let profile = crate::test_env::TestUserProfile::enter();
+        let root = tempfile::tempdir().expect("workspace root");
+        fs::write(
+            root.path().join(".ah-workspace"),
+            "id = \"ws_01J0000000000000000000000A\"\n",
+        )
+        .expect("write the marker");
+        let counts = || {
+            let workspace =
+                WorkspaceResolution::detect(root.path()).expect("the workspace is detected");
+            let config = load_config_in_workspace(None, None, None, &[], Some(workspace))
+                .expect("an unread record is no error");
+            config.effective.binding().iter().any(|source| {
+                matches!(source, BindingSource::Unreadable { origin, .. }
+                    if origin.contains("enrollment record"))
+            })
+        };
+        assert!(!counts(), "without a record nothing is unread");
+        // A SQLite header, so that no key is looked for, and no database.
+        let mut broken = b"SQLite format 3\0".to_vec();
+        broken.resize(4096, b'x');
+        fs::write(profile.path().join("ah-home").join("daemon.sqlite"), broken)
+            .expect("write the broken database");
+        assert!(
+            counts(),
+            "the first read of an enrollment record counts when it fails"
+        );
     }
 
     /// Tests Config struct deserializes from JSON with all fields.

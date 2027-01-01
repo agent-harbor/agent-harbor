@@ -954,6 +954,10 @@ itself, so no pointer is added.
 `/respond` refuses a bare `Acknowledge` on a notification that expects a
 response ([Response payload types](#response-payload-types)).
 
+A caller whose organization role only reads may `/acknowledge` a notification addressed to
+them as a user and no other (`403`;
+[Organizations and Teams](Organizations-and-Teams.md#roles-that-only-read)).
+
 `/acknowledge` moves a delivery to `acknowledged`, a terminal delivery state.
 It moves that delivery only: a notification with `expect_response=true` keeps
 waiting for its response, and its failover and its other deliveries go on.

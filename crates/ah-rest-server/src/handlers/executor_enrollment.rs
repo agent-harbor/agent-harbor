@@ -698,7 +698,8 @@ async fn deny_in_tx(
 /// ([`mint_bootstrap_token`]):
 ///
 /// * **Permission** — `executor.self_enroll`, which every member role holds,
-///   not `executor.admin`/`ManageExecutors` (§2.4.5).
+///   not `executor.admin`/`ManageExecutors` (§2.4.5). A role that only reads
+///   does not get here on a multi-tenant server (`crate::read_only_roles`).
 /// * **Scope** — the resulting executor is owner-scoped: the owner rides on the
 ///   minted token and is written onto `issued_svids` at redemption, and
 ///   placement only considers the executor for that user's own sessions until

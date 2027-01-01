@@ -691,7 +691,7 @@ Diagnostics surface detection notes and the final decision in `ah doctor` and ve
 
 2. Working copy mode:
    - Cow‑overlay: mount/bind so the agent sees the workspace at the original repo path with CoW isolation
-   - Worktree: run agent in the provider’s workspace directory (isolated)
+   - Worktree: run agent in the provider’s workspace directory (a separate checkout of the same repository, sharing its Git data)
    - In‑Place: run directly in the original working copy (no isolation), while still allowing snapshots when supported
 
 ## Rationale: Typed options vs. “stringly” options

@@ -26,8 +26,8 @@ ah agent fs branch create --from <SNAPSHOT_ID> [--name <NAME>] --mount <MOUNT>
 Create a new writable branch from the specified snapshot.
 
 ah agent fs branch enter --branch <BRANCH_ID> --mount <MOUNT> -- <COMMAND> [ARGS...]
-Enter a branch by launching a sandboxed process with the branch directory as root.
-Uses the sandbox infrastructure (see sandboxing specs for each platform).
+Run a command with the branch's directory as its working directory.
+It is no protection against untrusted code: run that with `ah agent start` or `ah sandbox`. The command runs on Linux; on another platform it ends with exit code 2 and nothing is run.
 
 ah agent fs branch list --mount <MOUNT>
 List all branches for the volume.
@@ -67,11 +67,7 @@ Notes:
 - snapshot list: requests `FsCore::snapshot_list()`; outputs array of `{ id, name }`.
 - branch create: requests `FsCore::branch_create_from_snapshot(snapshot_id, name)`; outputs `{ id, name, parent }`.
 - branch list: requests `FsCore::branch_list()`; outputs array of `{ id, name, parent }`.
-- branch enter: launches a sandboxed process with `<MOUNT>/branches/<BRANCH_ID>/` as root:
-  - Linux: Via sandbox infrastructure with user namespaces (see [Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md))
-  - macOS: Via sandbox infrastructure (see [Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md))
-  - Windows: Maps branch to drive letter or uses container isolation
-  - The sandbox ensures the process sees only the branch's filesystem view
+- branch enter: starts the command with `<MOUNT>/branches/<BRANCH_ID>/` as its working directory. Relative paths name the branch's files; an absolute path is not looked up below that directory. It is no protection against untrusted code: run that with `ah agent start` or `ah sandbox`. The command runs on Linux; on another platform it ends with exit code 2 and nothing is run.
 - backstore create-ramdisk: requests `backstore.create_ramdisk(fs, size_mb, opts)`; outputs `{ mount, supports_native_snapshots }`.
 - backstore attach: requests `backstore.attach_hostfs(root)`; outputs `{ root }`.
 - backstore status: requests `backstore.status()`; outputs `{ kind, root_or_mount, supports_native_snapshots }`.
@@ -142,7 +138,7 @@ Notes:
   - `ah agent fs branch create --mount /mnt/aw --from 01HV... --name task-123 > branch.json`
   - `ah agent fs branch enter --mount /mnt/aw --branch $(jq -r .id branch.json) -- bash`
 
-- Run a command in a branch (sandboxed):
+- Run a command in a branch:
   - `ah agent fs branch enter --mount /mnt/aw --branch 01HW... -- bash -lc "make test"`
 
 ### Security Considerations

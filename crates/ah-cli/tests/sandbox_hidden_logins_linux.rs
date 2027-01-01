@@ -5,7 +5,7 @@
 //! host (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.2): the homes it
 //! manages for agents, and the credential registry where the host's
 //! configuration puts it. And the launches it refuses because they name a
-//! credential folder, or copy a workspace that holds a hidden place.
+//! credential folder or `/`, or copy a workspace that holds a hidden place.
 //!
 //! Each case runs the real `ah` binary, `ah sandbox` and `ah agent start`, on
 //! a planted login. A small shell script reads the login and reports yes or
@@ -450,8 +450,8 @@ impl Harness {
         }
     }
 
-    /// [`Self::check_with`] in static mode with the narrower host view of
-    /// [`NARROW`], with both launchers. The configuration must hold it.
+    /// [`Self::check_with`] with the profile `narrow` ([`NARROW`]), with both
+    /// launchers. The configuration must hold it.
     fn check_narrow(&self, probes: &[Probe], prepare: &dyn Fn(&mut Command)) {
         // The stand-in agent lies outside that view, so the launch is given it.
         let agents = self.path("bin");
@@ -1108,7 +1108,9 @@ fn a_writable_grant_of_logins_is_refused() {
 
 #[test]
 fn an_overlay_grant_of_logins_is_refused() {
-    refused_with_flag("grant-overlay", "--overlay", &BOTH, &[]);
+    // Only the static mode takes an overlay at all.
+    let more = ["--sandbox-mode", "static"];
+    refused_with_flag("grant-overlay", "--overlay", &BOTH, &more);
 }
 
 /// `ah sandbox` has no read-only grants.
@@ -1124,6 +1126,369 @@ fn a_grant_of_logins_is_refused_in_static_mode() {
         "--mount-rw",
         &BOTH,
         &["--sandbox-mode", "static"],
+    );
+}
+
+/// The command itself refuses, before it prepares anything. The launcher below
+/// it would refuse with the second half of the sentence alone.
+const WHOLE_TREE: &str = "the sandbox is not started: a sandbox cannot be given";
+
+/// Give a link to `/` with `flag` to `ah agent start`, which refuses before it
+/// asks for its cgroup.
+fn link_to_the_whole_tree_refused(test: &str, flag: &str, more: &[&str]) {
+    let harness = Harness::new(test, true);
+    let root = harness.path("to-root");
+    std::os::unix::fs::symlink("/", &root).expect("link");
+    let mut flags = vec![flag, root.to_str().expect("a UTF-8 path")];
+    flags.extend(more);
+    harness.refused(Launcher::AgentStart, &flags, WHOLE_TREE, &|_| ());
+}
+
+#[test]
+fn a_writable_link_to_the_whole_tree_is_refused() {
+    link_to_the_whole_tree_refused("root-rw", "--mount-rw", &[]);
+}
+
+#[test]
+fn an_overlay_link_to_the_whole_tree_is_refused() {
+    // Only the static mode takes an overlay at all.
+    link_to_the_whole_tree_refused("root-overlay", "--overlay", &STATIC);
+}
+
+#[test]
+fn a_read_only_link_to_the_whole_tree_is_refused() {
+    link_to_the_whole_tree_refused("root-ro", "--mount-ro", &[]);
+}
+
+/// `ah sandbox` asks for its cgroup first, so this needs a user systemd
+/// manager. It has no read-only grants.
+#[test]
+fn ah_sandbox_refuses_a_link_to_the_whole_tree() {
+    let harness = Harness::new("root-sandbox", true);
+    let root = harness.path("to-root");
+    std::os::unix::fs::symlink("/", &root).expect("link");
+    let given = root.to_str().expect("a UTF-8 path");
+    // Only the static mode takes an overlay at all.
+    let overlay = ["--overlay", given, "--sandbox-mode", "static"];
+    for flags in [&["--mount-rw", given][..], &overlay] {
+        harness.refused(Launcher::Sandbox, flags, WHOLE_TREE, &|_| ());
+    }
+    for (key, mode) in [("rw-paths", "dynamic"), ("overlay-paths", "static")] {
+        harness.configure(&format!("[sandbox]\nmode = {mode:?}\n{key} = [{root:?}]\n"));
+        harness.refused(Launcher::Sandbox, &[], WHOLE_TREE, &|_| ());
+    }
+}
+
+/// A link in `/tmp` to the home is no second view of it: what the sandbox
+/// hides in the home is hidden under the link's name too, and the rest of the
+/// home is there. A sandbox has a `/tmp` of its own, in which the link is made
+/// again.
+#[test]
+fn a_link_in_tmp_to_the_home_shows_nothing_hidden() {
+    let harness = Harness::new("tmp-link", true);
+    let beside = tempfile::Builder::new()
+        .prefix("ah-hidden-logins-")
+        .tempdir_in("/tmp")
+        .expect("folder in /tmp");
+    let link = beside.path().join("to-home");
+    std::os::unix::fs::symlink(harness.path("home"), &link).expect("link");
+    let key = Path::new(".ssh/id_test");
+    let file = Path::new("project/file");
+    for planted in [key, file] {
+        plant(&harness.path("home").join(planted));
+    }
+    let probes = [
+        Probe::hidden("key", &harness.path("home").join(key)),
+        Probe::hidden("key-by-link", &link.join(key)),
+        Probe::open("file-by-link", &link.join(file)),
+    ];
+    let given = link.to_str().expect("a UTF-8 path");
+    harness.check(&BOTH, &["--mount-rw", given], &probes);
+}
+
+/// The same where only a part of the home is given, so that in the default mode
+/// the rest of it lies on the throwaway layer: a link in `/tmp` to `~/.config`
+/// shows no login below it, by either name, and what is written by the link's
+/// name arrives outside.
+///
+/// Falsifying mutation: attach a clone under the link's name instead of making
+/// the link again (`kept_below`).
+#[test]
+fn a_link_in_tmp_to_a_part_of_the_home_shows_nothing_hidden() {
+    let harness = Harness::new("tmp-link-part", true);
+    let beside = tempfile::Builder::new()
+        .prefix("ah-hidden-logins-")
+        .tempdir_in("/tmp")
+        .expect("folder in /tmp");
+    let folder = harness.path("home/.config");
+    let link = beside.path().join("to-config");
+    std::os::unix::fs::symlink(&folder, &link).expect("link");
+    let (key, file) = (Path::new("gcloud/key"), Path::new("tool/file"));
+    for planted in [key, file] {
+        plant(&folder.join(planted));
+    }
+    let probes = [
+        Probe::hidden("key", &folder.join(key)),
+        Probe::hidden("key-by-link", &link.join(key)),
+        Probe::open("file-by-link", &link.join(file)),
+    ];
+    let given = link.to_str().expect("a UTF-8 path");
+    for mode in [Vec::new(), STATIC.to_vec()] {
+        let mut flags = vec!["--mount-rw", given];
+        flags.extend(&mode);
+        harness.check(&BOTH, &flags, &probes);
+        for launcher in BOTH {
+            let name = format!("tool/written-{launcher:?}-{}", mode.len());
+            let script = format!("echo x > {}", quoted(&link.join(&name)));
+            harness.launch(launcher, &harness.workspace(), &flags, &script);
+            if !folder.join(&name).is_file() {
+                harness.fail(format!("{launcher:?} {flags:?}: {name} did not arrive"));
+            }
+        }
+    }
+}
+
+/// A folder given by a link in `/tmp` stays there when the sandbox hides the
+/// folder around it: by `--blacklist`, and by the narrower host view.
+#[test]
+fn a_link_in_tmp_keeps_its_folder_below_a_hidden_one() {
+    let harness = Harness::new("tmp-link-below-hidden", true);
+    let beside = tempfile::Builder::new()
+        .prefix("ah-hidden-logins-")
+        .tempdir_in("/tmp")
+        .expect("folder in /tmp");
+    let link = beside.path().join("to-own");
+    let around = harness.path("home/around");
+    std::os::unix::fs::symlink(around.join("own"), &link).expect("link");
+    let other = around.join("other/file");
+    plant(&around.join("own/file"));
+    plant(&other);
+    let probes = [
+        Probe::open("own-by-link", &link.join("file")),
+        Probe::hidden("other", &other),
+    ];
+    let given = link.to_str().expect("a UTF-8 path");
+    let hidden = around.canonicalize().expect("resolve the folder");
+    let hidden = hidden.to_str().expect("a UTF-8 path");
+    let flags = [
+        STATIC[0],
+        STATIC[1],
+        "--blacklist",
+        hidden,
+        "--mount-rw",
+        given,
+    ];
+    harness.check(&BOTH, &flags, &probes);
+    harness.configure(NARROW);
+    let narrow = ["--sandbox-profile", "narrow", "--mount-rw", given];
+    harness.check(&[Launcher::Sandbox], &narrow, &probes);
+}
+
+/// A folder that the launch is given and also told to hide ends the start with
+/// both launchers: named by its path, through a link, or by a link in it that
+/// leads around it, by each flag and by the settings. Controls: a folder below
+/// it is shown without the rest, and one around it with the hidden one covered.
+#[test]
+fn a_grant_of_a_blacklisted_folder_is_refused() {
+    let harness = Harness::new("grant-blacklisted", true);
+    let below = harness.path("srv/finance/open");
+    plant(&below.join("file"));
+    plant(&harness.path("srv/finance/secret"));
+    plant(&harness.path("srv/file"));
+    let srv = harness.path("srv").canonicalize().expect("resolve the folder");
+    let hidden = srv.join("finance");
+    let around = harness.path("to-srv");
+    std::os::unix::fs::symlink(&srv, &around).expect("link");
+    let to_hidden = harness.path("to-finance");
+    std::os::unix::fs::symlink(&hidden, &to_hidden).expect("link");
+    let up = hidden.join("up");
+    std::os::unix::fs::symlink(&srv, &up).expect("link");
+    let text = |path: &Path| path.to_str().expect("a UTF-8 path").to_string();
+    let listed = text(&hidden);
+    let flags = |flag: &str, path: &Path| -> Vec<String> {
+        let mut flags = STATIC.map(String::from).to_vec();
+        flags.extend(["--blacklist", &listed, flag, &text(path)].map(String::from));
+        flags
+    };
+    let refused = "`--blacklist` or `blacklist-paths` hides it";
+    for launcher in BOTH {
+        for (flag, path) in [
+            ("--mount-rw", &hidden),
+            ("--mount-rw", &to_hidden),
+            ("--mount-rw", &up),
+            ("--overlay", &hidden),
+        ] {
+            let flags = flags(flag, path);
+            let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+            harness.refused(launcher, &flags, refused, &|_| ());
+        }
+        harness.configure(&format!(
+            "[sandbox]\nmode = \"static\"\nblacklist-paths = [{listed:?}]\nrw-paths = [{listed:?}]\n"
+        ));
+        harness.refused(launcher, &[], refused, &|_| ());
+        harness.configure("");
+    }
+    let read_only = flags("--mount-ro", &hidden);
+    let read_only: Vec<&str> = read_only.iter().map(String::as_str).collect();
+    harness.refused(Launcher::AgentStart, &read_only, refused, &|_| ());
+
+    let secret = Probe::hidden("secret", &hidden.join("secret"));
+    let given = flags("--mount-rw", &below);
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
+    harness.check(
+        &BOTH,
+        &given,
+        &[Probe::open("below", &below.join("file")), secret],
+    );
+    let given = flags("--mount-rw", &around);
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
+    harness.check(
+        &BOTH,
+        &given,
+        &[
+            Probe::open("around", &around.join("file")),
+            Probe::hidden("secret", &hidden.join("secret")),
+            Probe::hidden("secret-by-link", &around.join("finance/secret")),
+        ],
+    );
+}
+
+/// So does a folder that is a data source the launch is not granted, and the
+/// error names the source.
+#[test]
+fn a_grant_of_an_ungranted_data_source_is_refused() {
+    let harness = Harness::new("grant-data-source", true);
+    let source = harness.path("srv/finance");
+    plant(&source.join("file"));
+    let source = source.canonicalize().expect("resolve the folder");
+    harness.configure(&format!(
+        "[data-sources.\"directory:finance\"]\npath = {source:?}\n"
+    ));
+    let given = source.to_str().expect("a UTF-8 path");
+    for launcher in BOTH {
+        harness.refused(
+            launcher,
+            &["--mount-rw", given],
+            "it is the data source directory:finance",
+            &|_| (),
+        );
+    }
+}
+
+/// The refusal does not count what the launch adds itself: with the whole home
+/// folder blacklisted the agent starts, and its own managed home in it is shown.
+#[test]
+fn an_agent_starts_with_its_managed_home_in_a_blacklisted_folder() {
+    let harness = Harness::new("own-home-blacklisted", false);
+    let home = harness.path("home");
+    let own = home.join(".agent-harbor/agents/claude/own-login");
+    let secret = home.join("private/file");
+    plant(&own);
+    plant(&secret);
+    let hidden = home.canonicalize().expect("resolve the folder");
+    let hidden = hidden.to_str().expect("a UTF-8 path");
+    harness.check(
+        &[Launcher::AgentStart],
+        &[STATIC[0], STATIC[1], "--blacklist", hidden],
+        &[Probe::open("own", &own), Probe::hidden("secret", &secret)],
+    );
+}
+
+/// The control of the refusals above: an ordinary folder is given by the same
+/// flags, through a link where the flag takes one, and the command runs.
+#[test]
+fn an_ordinary_folder_is_given_through_a_link() {
+    let harness = Harness::new("ordinary-link", true);
+    let folder = harness.path("ordinary");
+    let seen = folder.join("file");
+    plant(&seen);
+    let link = harness.path("to-folder");
+    std::os::unix::fs::symlink(&folder, &link).expect("link");
+    let folder = folder.canonicalize().expect("resolve the folder");
+    let probes = [Probe::open("seen", &seen)];
+    let link = link.to_str().expect("a UTF-8 path");
+    harness.check(&BOTH, &["--mount-rw", link], &probes);
+    let overlay = ["--overlay", link, "--sandbox-mode", "static"];
+    harness.check(&BOTH, &overlay, &probes);
+    let folder = folder.to_str().expect("a UTF-8 path");
+    harness.check(&[Launcher::AgentStart], &["--mount-ro", folder], &probes);
+}
+
+/// `rw-paths` and `overlay-paths` of a configuration are given like the flags.
+#[test]
+fn a_configured_link_to_the_whole_tree_is_refused() {
+    let harness = Harness::new("root-configured", true);
+    let root = harness.path("to-root");
+    std::os::unix::fs::symlink("/", &root).expect("link");
+    for (key, mode) in [("rw-paths", "dynamic"), ("overlay-paths", "static")] {
+        harness.configure(&format!("[sandbox]\nmode = {mode:?}\n{key} = [{root:?}]\n"));
+        harness.refused(Launcher::AgentStart, &[], WHOLE_TREE, &|_| ());
+    }
+}
+
+/// `--cwd` is a grant too: the working directory is writable.
+#[test]
+fn a_working_directory_link_to_the_whole_tree_is_refused() {
+    let harness = Harness::new("root-cwd", true);
+    let root = harness.path("to-root");
+    std::os::unix::fs::symlink("/", &root).expect("link");
+    let ran = harness.path("ran");
+    let script = format!(": > {}", quoted(&ran));
+    let output = harness.agent_start(&root, &[], &script).reliable_output().expect("ah");
+    harness.check_refusal(Launcher::AgentStart, &["--cwd"], &ran, &output, WHOLE_TREE);
+}
+
+/// The Cargo registry that the default mode shares with the host stays hidden in
+/// a data source that the launch is not granted. The control: it is there when
+/// no data source holds it.
+///
+/// Falsifying mutation: leave out the question to `tool_cache_is_hidden` where
+/// the shared build caches are bound.
+#[test]
+fn a_shared_build_cache_in_an_ungranted_data_source_is_hidden() {
+    let harness = Harness::new("shared-cache-data-source", true);
+    let source = harness.path("srv/finance");
+    plant(&source.join("registry/file"));
+    let source = source.canonicalize().expect("resolve the folder");
+    let file = source.join("registry/file");
+    let check = |probe: Probe| {
+        harness.check_with(&BOTH, &[], &[probe], &|command| {
+            command.env("CARGO_HOME", &source);
+        });
+    };
+    check(Probe::open("registry", &file));
+    harness.configure(&format!(
+        "[data-sources.\"directory:finance\"]\npath = {source:?}\n"
+    ));
+    check(Probe::hidden("registry", &file));
+}
+
+/// The same registry stays hidden in the default mode when a narrower host view
+/// leaves its folder out. The controls: it is there with the whole host view,
+/// and when the launch is given the folder.
+///
+/// Falsifying mutation: leave `args.host_view_hidden` out of the question to
+/// `tool_cache_is_hidden` where the shared build caches are bound.
+#[test]
+fn a_shared_build_cache_outside_the_host_view_is_hidden() {
+    let harness = Harness::new("shared-cache-narrow", true);
+    let cargo = harness.path("srv/cargo");
+    let file = cargo.join("registry/file");
+    plant(&file);
+    let name_cache = |command: &mut Command| {
+        command.env("CARGO_HOME", &cargo);
+    };
+    let shown = [Probe::open("registry", &file)];
+    harness.check_with(&BOTH, &[], &shown, &name_cache);
+
+    harness.configure(&NARROW.replace("static", "dynamic"));
+    harness.check_narrow(&[Probe::hidden("registry", &file)], &name_cache);
+    let given = cargo.to_str().expect("a UTF-8 path");
+    harness.check_with(
+        &[Launcher::Sandbox],
+        &["--sandbox-profile", "narrow", "--mount-rw", given],
+        &shown,
+        &name_cache,
     );
 }
 
@@ -1276,9 +1641,11 @@ fn shown_cache(harness: &Harness) -> (PathBuf, Probe) {
 /// the host's network: what the view hides does not depend on the network,
 /// and with the network at `none` `ah agent start` reaches its model through
 /// the egress filter, which this host view cannot always start
-/// ([`the_narrow_view_with_the_egress_filter_is_refused_or_hides`]).
-const NARROW: &str =
-    "[sandbox-profiles.narrow]\nhost-view = \"system\"\nmode = \"static\"\nnetwork = \"host\"\n";
+/// ([`the_narrow_view_with_the_egress_filter_is_refused_or_hides`]). It takes
+/// any override, since some cases add `--mount-rw` to it: a profile that does
+/// not say so is `tighten-only` and refuses a flag that widens it.
+const NARROW: &str = "[sandbox-profiles.narrow]\noverrides = \"any\"\n\
+     host-view = \"system\"\nmode = \"static\"\nnetwork = \"host\"\n";
 
 /// [`NARROW`] with the network at `none`.
 const NARROW_FILTERED: &str =
@@ -1326,6 +1693,103 @@ fn a_tool_cache_in_a_hidden_folder_is_hidden() {
             command.env("CARGO_HOME", &own);
         },
     );
+}
+
+/// A tool cache in a folder that `--blacklist` or `blacklist-paths` hides
+/// stays hidden, with both launchers: `kept/.cargo`, by that name, below the
+/// folder `kept` in the list, and a cache that is itself in the list. Control:
+/// the same caches are shown when nothing hides them.
+#[test]
+fn a_tool_cache_by_flag_or_setting_blacklisted_is_hidden() {
+    let harness = Harness::new("caches-blacklisted", true);
+    let kept = harness.path("kept");
+    let named = kept.join(".cargo");
+    let default = harness.path("home/.rustup");
+    let (login, other) = (named.join("login"), default.join("login"));
+    plant(&login);
+    plant(&other);
+    let name_cache = |command: &mut Command| {
+        command.env("CARGO_HOME", &named);
+    };
+    let shown = [Probe::open("named", &login), Probe::open("default", &other)];
+    harness.check_with(&BOTH, &STATIC, &shown, &name_cache);
+
+    let probes = [
+        Probe::hidden("named", &login),
+        Probe::hidden("default", &other),
+    ];
+    let lists = [&kept, &default].map(|path| path.to_str().expect("a UTF-8 path"));
+    let flags = [
+        &STATIC[..],
+        &["--blacklist", lists[0], "--blacklist", lists[1]],
+    ]
+    .concat();
+    harness.check_with(&BOTH, &flags, &probes, &name_cache);
+    harness.configure(&format!("[sandbox]\nblacklist-paths = {lists:?}\n"));
+    harness.check_with(&BOTH, &STATIC, &probes, &name_cache);
+}
+
+/// A tool cache that is a link stays shown when the host view leaves out both
+/// the link and the place it leads to, and is hidden when that place is
+/// blacklisted as well.
+#[test]
+fn a_linked_tool_cache_outside_the_host_view_is_shown_unless_blacklisted() {
+    let harness = Harness::new("cache-link-both-outside", true);
+    harness.configure(NARROW);
+    let cache = harness.path("data/cargo");
+    plant(&cache.join("file"));
+    let linked = harness.path("home/.cargo");
+    std::os::unix::fs::symlink(&cache, &linked).expect("link");
+    harness.check_narrow(&[Probe::open("shown", &linked.join("file"))], &|_| ());
+    let hidden = cache.canonicalize().expect("resolve the folder");
+    let narrow = [
+        "--sandbox-profile",
+        "narrow",
+        "--blacklist",
+        hidden.to_str().expect("a UTF-8 path"),
+    ];
+    harness.check(
+        &[Launcher::Sandbox],
+        &narrow,
+        &[Probe::hidden("blacklisted", &linked.join("file"))],
+    );
+}
+
+/// An overlay that the command line names stays out when a link leads it into
+/// a blacklisted folder, and one line on standard error says so.
+#[test]
+fn a_named_overlay_led_into_a_blacklisted_folder_is_left_out_and_named() {
+    let harness = Harness::new("overlay-link-blacklisted", true);
+    let folder = harness.path("data/hidden");
+    let file = folder.join("own/file");
+    plant(&file);
+    let linked = harness.path("home/to-own");
+    std::os::unix::fs::symlink(folder.join("own"), &linked).expect("link");
+    let hidden = folder.canonicalize().expect("resolve the folder");
+    let named = linked.to_str().expect("a UTF-8 path");
+    let flags = [
+        STATIC[0],
+        STATIC[1],
+        "--blacklist",
+        hidden.to_str().expect("a UTF-8 path"),
+        "--overlay",
+        named,
+    ];
+    let probes = [
+        Probe::hidden("by-its-place", &file),
+        Probe::hidden("by-its-link", &linked.join("file")),
+    ];
+    harness.check_outside(&probes, &|_| ());
+    for launcher in BOTH {
+        let workspace = harness.workspace();
+        let report = workspace.join("report");
+        let output = harness.launch(launcher, &workspace, &flags, &script(&probes, &report));
+        harness.compare(launcher, &output, &report, &probes);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !said.contains(&format!("the overlay {named} is left out")) {
+            harness.fail(format!("{launcher:?}: the overlay is not named: {said}"));
+        }
+    }
 }
 
 /// A tool cache in the state that every sandbox hides stays hidden: in the
@@ -1388,6 +1852,89 @@ fn a_tool_cache_that_a_hidden_folder_links_to_is_hidden_by_that_name() {
         ],
         &|command| {
             command.env("CARGO_HOME", &linked).env("XDG_CACHE_HOME", &shown);
+        },
+    );
+}
+
+/// A tool cache that a link leads into a blacklisted folder is hidden with that
+/// folder, by the link's name and by its own.
+#[test]
+fn a_tool_cache_that_leads_into_a_blacklisted_folder_is_hidden() {
+    let harness = Harness::new("cache-link-blacklisted", true);
+    let folder = harness.path("data/hidden");
+    let file = folder.join("cache/file");
+    plant(&file);
+    let linked = harness.path("home/linked-cache");
+    std::os::unix::fs::symlink(folder.join("cache"), &linked).expect("link");
+    let (shown, shown_probe) = shown_cache(&harness);
+    let hidden = folder.canonicalize().expect("resolve the folder");
+    let hidden = hidden.to_str().expect("a UTF-8 path");
+    harness.check_with(
+        &BOTH,
+        &[STATIC[0], STATIC[1], "--blacklist", hidden],
+        &[
+            shown_probe,
+            Probe::hidden("cache-by-its-place", &file),
+            Probe::hidden("cache-by-its-link", &linked.join("file")),
+        ],
+        &|command| {
+            command.env("CARGO_HOME", &linked).env("XDG_CACHE_HOME", &shown);
+        },
+    );
+}
+
+/// A tool cache that lies in a blacklisted folder is hidden with it.
+#[test]
+fn a_tool_cache_in_a_blacklisted_folder_is_hidden() {
+    let harness = Harness::new("cache-blacklisted", true);
+    let folder = harness.path("data/hidden");
+    let cache = folder.join("cache");
+    plant(&cache.join("file"));
+    let (shown, shown_probe) = shown_cache(&harness);
+    let hidden = folder.canonicalize().expect("resolve the folder");
+    let hidden = hidden.to_str().expect("a UTF-8 path");
+    harness.check_with(
+        &BOTH,
+        &[STATIC[0], STATIC[1], "--blacklist", hidden],
+        &[
+            shown_probe,
+            Probe::hidden("cache-in-the-folder", &cache.join("file")),
+        ],
+        &|command| {
+            command.env("CARGO_HOME", &cache).env("XDG_CACHE_HOME", &shown);
+        },
+    );
+}
+
+/// A tool cache that a link in a folder given to the launch leads into what the
+/// host view leaves out is hidden. One that lies there by its own name is shown.
+#[test]
+fn a_tool_cache_that_leads_out_of_the_host_view_is_hidden() {
+    let harness = Harness::new("cache-link-narrow", true);
+    harness.configure(NARROW);
+    let file = harness.path("data/cache/file");
+    plant(&file);
+    let given = harness.path("given");
+    std::fs::create_dir_all(&given).expect("folder");
+    let linked = given.join("cache");
+    std::os::unix::fs::symlink(harness.path("data/cache"), &linked).expect("link");
+    let ordinary = harness.path("home/ordinary-cache");
+    plant(&ordinary.join("file"));
+    harness.check_with(
+        &[Launcher::Sandbox],
+        &[
+            "--sandbox-profile",
+            "narrow",
+            "--mount-rw",
+            given.to_str().expect("a UTF-8 path"),
+        ],
+        &[
+            Probe::open("ordinary-cache", &ordinary.join("file")),
+            Probe::hidden("left-out-by-its-place", &file),
+            Probe::hidden("left-out-by-its-link", &linked.join("file")),
+        ],
+        &|command| {
+            command.env("CARGO_HOME", &linked).env("XDG_CACHE_HOME", &ordinary);
         },
     );
 }
@@ -1859,6 +2406,15 @@ const IN_A_CREDENTIAL_FOLDER: &str = "a credential folder that every sandbox hid
 /// Grant a credential folder, a folder in one and a link to that with `flag`.
 /// The home is made up, and so is what lies in it.
 fn credential_folder_refused_with_flag(test: &str, flag: &str, launchers: &[Launcher]) {
+    credential_folder_refused_with_flags(test, flag, launchers, &[]);
+}
+
+fn credential_folder_refused_with_flags(
+    test: &str,
+    flag: &str,
+    launchers: &[Launcher],
+    more: &[&str],
+) {
     let harness = Harness::new(test, true);
     let folder = harness.path("home/.kube");
     let inner = folder.join("cluster");
@@ -1867,7 +2423,8 @@ fn credential_folder_refused_with_flag(test: &str, flag: &str, launchers: &[Laun
     std::os::unix::fs::symlink(&inner, &link).expect("link");
     for launcher in launchers {
         for place in [&folder, &inner, &link] {
-            let flags = [flag, place.to_str().expect("a UTF-8 path")];
+            let mut flags = vec![flag, place.to_str().expect("a UTF-8 path")];
+            flags.extend(more);
             harness.refused(*launcher, &flags, IN_A_CREDENTIAL_FOLDER, &|_| ());
         }
     }
@@ -1880,7 +2437,9 @@ fn a_writable_grant_of_a_credential_folder_is_refused() {
 
 #[test]
 fn an_overlay_grant_of_a_credential_folder_is_refused() {
-    credential_folder_refused_with_flag("credential-overlay", "--overlay", &BOTH);
+    // Only the static mode takes an overlay at all.
+    let more = ["--sandbox-mode", "static"];
+    credential_folder_refused_with_flags("credential-overlay", "--overlay", &BOTH, &more);
 }
 
 /// `ah sandbox` has no read-only grants.

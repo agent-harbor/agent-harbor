@@ -703,7 +703,11 @@ It is therefore gated on a distinct verb, `executor.self_enroll` (§3.4.1),
 granted to ordinary members by default, and the resulting executor is created
 **owner-scoped**: placement only considers it for sessions whose requesting
 principal is its enrolling user, unless the user (or an admin acting on the
-tenant's policy) explicitly widens it with `ah login share --team <id>`. On a
+tenant's policy) explicitly widens it with `ah login share --team <id>`. The
+organization roles `viewer` and `billing_admin` only read
+([Organizations and Teams](Organizations-and-Teams.md#roles-that-only-read)),
+so a member with one of them enrolls no machine: the request answers `403`.
+On a
 single-user deployment a request that carries no user id is the deployment
 owner: the owner key and every named per-host key (`AH_API_KEYS_DIR`)
 authenticate that way. A machine such a request self-enrolls is bound to the

@@ -307,6 +307,16 @@ skills = true
          tool.\n"
     );
     std::fs::write(skills_dir.join(format!("{EXTRA_NAME}.md")), skill_md).context("write skill")?;
+    // Recorded as signed: a launch without a sandbox is refused with another.
+    ah_extensions::provenance::ExtensionProvenance::known_publisher(
+        ah_extensions::provenance::InstallSource::Marketplace,
+        "fixtures",
+        ah_extensions::load_extension(&dir)
+            .expect("a fixture Extension")
+            .version_identity()
+            .to_string(),
+    )
+    .write_to_store_dir(&dir)?;
     Ok(())
 }
 
